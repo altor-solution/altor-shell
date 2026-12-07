@@ -1,30 +1,1128 @@
-//! The Hosts page: list, search, editor and connect. The hooks below are called by `main`, `ssh_session` and
-//! `app_ctx`; each stays a no-op until the page fills it.
-#![allow(dead_code)]
+//! The Hosts page and the sidebar Groups list: list, search, editor and connect, over the hosts and groups kept in
+//! the open vault. The hooks below are called by `main`, `ssh_session` and `app_ctx`.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
-use altor_shell_core::ssh::{HostId, OsId};
+use altor_shell_core::ssh::{ConnKey, HostId, OsId, Target, parse_quick_connect};
+use altor_shell_core::vault::{AuthMethod, Group, Host, Item, ItemData, VaultError};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
+use crate::overlay::{self, Anchor};
+use crate::ssh_session::{self, ConnectSpec, HostAuth};
+use crate::tabs::Status;
+use crate::{GroupChoice, HostCard, HostSection, HostsBridge, MenuRow, Nav, Ov, Page, SideRow, StatItem, Tone};
 
-pub fn install(_ctx: &Rc<AppCtx>) {}
+/// How often tab states are compared with what the lists show.
+const POLL: Duration = Duration::from_millis(500);
+/// Group icon tints cycle through this many colours.
+const GROUP_TINTS: usize = 4;
+const DEFAULT_PORT: u16 = 22;
+/// Menu row id for "no group".
+const NO_GROUP: &str = "-";
+
+// ---------------------------------------------------------------------------------------------
+// Plain data and the rules over it
+
+struct GroupRec {
+    id: String,
+    name: String,
+    parent: Option<String>,
+}
+
+struct HostRec {
+    id: String,
+    label: String,
+    address: String,
+    port: u16,
+    user: String,
+    group: Option<String>,
+    os: String,
+}
+
+/// Avatar tints, as the integers the `.slint` side maps to theme colours.
+const TINT_SLATE: i32 = 0;
+const TINT_ORANGE: i32 = 1;
+const TINT_PINK: i32 = 2;
+
+/// Avatar letter and tint for a host: its operating system's monogram, or the label's first letter when the system
+/// is not known yet or has no monogram of its own.
+fn avatar(os: &str, label: &str) -> (String, i32) {
+    let known = match os.to_ascii_lowercase().as_str() {
+        "ubuntu" => Some(("U", TINT_ORANGE)),
+        "debian" => Some(("D", TINT_PINK)),
+        "alpine" => Some(("A", TINT_SLATE)),
+        "centos" => Some(("C", TINT_SLATE)),
+        "fedora" => Some(("F", TINT_SLATE)),
+        "arch" => Some(("A", TINT_SLATE)),
+        "rhel" => Some(("R", TINT_SLATE)),
+        "macos" => Some(("M", TINT_SLATE)),
+        "linux" => Some(("L", TINT_SLATE)),
+        _ => None,
+    };
+    match known {
+        Some((letter, tint)) => (letter.to_string(), tint),
+        None => (label.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect()), TINT_SLATE),
+    }
+}
+
+/// What is stored in `Host.os` for a detected system; empty when nothing usable was detected.
+fn os_key(os: &OsId) -> String {
+    match os {
+        OsId::Ubuntu => "ubuntu".into(),
+        OsId::Debian => "debian".into(),
+        OsId::Alpine => "alpine".into(),
+        OsId::Centos => "centos".into(),
+        OsId::Fedora => "fedora".into(),
+        OsId::Arch => "arch".into(),
+        OsId::Rhel => "rhel".into(),
+        OsId::Macos => "macos".into(),
+        OsId::Linux => "linux".into(),
+        OsId::Other(id) => id.clone(),
+        OsId::Unknown => String::new(),
+    }
+}
+
+/// `user@host[:port]`, without the port when it is the default.
+fn address_line(h: &HostRec) -> String {
+    let port = if h.port == DEFAULT_PORT { String::new() } else { format!(":{}", h.port) };
+    if h.user.is_empty() { format!("{}{port}", h.address) } else { format!("{}@{}{port}", h.user, h.address) }
+}
+
+/// Case-insensitive match of a search text against label, address and user; an empty text matches everything.
+fn matches(h: &HostRec, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || [&h.label, &h.address, &h.user].iter().any(|f| f.to_lowercase().contains(&q))
+}
+
+/// Groups as a tree: children of each parent sorted by name. A group whose parent does not exist (or that sits in a
+/// loop of synced data) is listed at the top level so it never disappears.
+struct Tree {
+    children: HashMap<Option<usize>, Vec<usize>>,
+    roots: Vec<usize>,
+}
+
+fn build_tree(groups: &[GroupRec]) -> Tree {
+    let index: HashMap<&str, usize> = groups.iter().enumerate().map(|(i, g)| (g.id.as_str(), i)).collect();
+    let mut children: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+    for (i, g) in groups.iter().enumerate() {
+        let parent = g.parent.as_deref().and_then(|p| index.get(p).copied()).filter(|&p| p != i);
+        children.entry(parent).or_default().push(i);
+    }
+    for list in children.values_mut() {
+        list.sort_by_key(|&i| (groups[i].name.to_lowercase(), groups[i].id.clone()));
+    }
+    let roots = children.get(&None).cloned().unwrap_or_default();
+    let mut tree = Tree { children, roots };
+    // Groups only reachable through a loop are not under any root: promote the first of each loop.
+    let mut seen = HashSet::new();
+    tree.walk(&mut |_, i| {
+        seen.insert(i);
+        true
+    });
+    for i in 0..groups.len() {
+        if !seen.contains(&i) {
+            tree.roots.push(i);
+            tree.walk_from(i, 0, &mut HashSet::new(), &mut |_, j| {
+                seen.insert(j);
+                true
+            });
+        }
+    }
+    tree
+}
+
+impl Tree {
+    /// Visits every group depth first with its depth; `visit` returns false to skip the group's subgroups.
+    fn walk(&self, visit: &mut dyn FnMut(usize, usize) -> bool) {
+        let mut seen = HashSet::new();
+        for &root in &self.roots {
+            self.walk_from(root, 0, &mut seen, visit);
+        }
+    }
+
+    fn walk_from(&self, i: usize, depth: usize, seen: &mut HashSet<usize>, visit: &mut dyn FnMut(usize, usize) -> bool) {
+        if !seen.insert(i) {
+            return;
+        }
+        if visit(depth, i)
+            && let Some(kids) = self.children.get(&Some(i))
+        {
+            for &kid in kids {
+                self.walk_from(kid, depth + 1, seen, visit);
+            }
+        }
+    }
+
+    /// `(depth, index)` of every group in display order.
+    fn order(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        self.walk(&mut |depth, i| {
+            out.push((depth, i));
+            true
+        });
+        out
+    }
+
+    /// The group and everything below it.
+    fn subtree(&self, i: usize) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        self.walk_from(i, 0, &mut HashSet::new(), &mut |_, j| {
+            out.insert(j);
+            true
+        });
+        out
+    }
+}
+
+/// Groups a group may be moved under: everything except itself and its own subgroups.
+fn parent_candidates(groups: &[GroupRec], id: &str) -> Vec<(usize, usize)> {
+    let tree = build_tree(groups);
+    let banned = groups.iter().position(|g| g.id == id).map(|i| tree.subtree(i)).unwrap_or_default();
+    tree.order().into_iter().filter(|(_, i)| !banned.contains(i)).collect()
+}
+
+/// "Parent / Child" path of a group, for section titles.
+fn group_path(groups: &[GroupRec], i: usize) -> String {
+    let index: HashMap<&str, usize> = groups.iter().enumerate().map(|(k, g)| (g.id.as_str(), k)).collect();
+    let mut names = vec![groups[i].name.as_str()];
+    let mut cursor = groups[i].parent.as_deref().and_then(|p| index.get(p).copied());
+    while let Some(c) = cursor {
+        if names.len() > groups.len() {
+            break;
+        }
+        names.push(groups[c].name.as_str());
+        cursor = groups[c].parent.as_deref().and_then(|p| index.get(p).copied());
+    }
+    names.reverse();
+    names.join(" / ")
+}
+
+/// A host's tab state as the lists show it: tone and, for states worth reading, a short text.
+fn status_look(status: Option<Status>) -> (Tone, &'static str) {
+    match status {
+        Some(Status::Running) => (Tone::Ok, ""),
+        Some(Status::Connecting) => (Tone::Warn, "Connecting"),
+        Some(Status::Reconnecting) => (Tone::Warn, "Reconnecting"),
+        Some(Status::Failed) => (Tone::Danger, "Connection failed"),
+        Some(Status::Disconnected) => (Tone::Danger, "Disconnected"),
+        Some(Status::Exited) | None => (Tone::Neutral, ""),
+    }
+}
+
+fn needs_attention(status: Option<Status>) -> bool {
+    matches!(status, Some(Status::Failed | Status::Disconnected | Status::Reconnecting))
+}
+
+/// Hosts of `group` (None: those without a known group) that pass the search, by label.
+fn hosts_in<'a>(hosts: &'a [HostRec], known: &HashSet<&str>, group: Option<&str>, query: &str) -> Vec<&'a HostRec> {
+    let mut out: Vec<&HostRec> = hosts
+        .iter()
+        .filter(|h| match (&h.group, group) {
+            (Some(g), Some(want)) => g == want,
+            (Some(g), None) => !known.contains(g.as_str()),
+            (None, None) => true,
+            (None, Some(_)) => false,
+        })
+        .filter(|h| matches(h, query))
+        .collect();
+    out.sort_by_key(|h| (h.label.to_lowercase(), h.id.clone()));
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+
+#[derive(Default)]
+struct GroupDialog {
+    /// The group being edited; `None` for a new one.
+    id: Option<String>,
+    parent: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    search: String,
+    /// The host open in the editor; `None` for a new host.
+    selected: Option<String>,
+    /// Group chosen in the editor.
+    editor_group: Option<String>,
+    group_dialog: GroupDialog,
+    collapsed: HashSet<String>,
+    /// Tab states the lists were last built from.
+    live: Vec<(String, Status, usize)>,
+    /// A rebuild was skipped because the vault or the tabs were busy.
+    dirty: bool,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::default();
+    static POLL_TIMER: Timer = Timer::default();
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with(|s| f(&mut s.borrow_mut()))
+}
+
+/// The vault's groups and hosts; `Ok(None)` while locked, `Err` while the vault is borrowed.
+fn read_vault(ctx: &AppCtx) -> Result<Option<(Vec<GroupRec>, Vec<HostRec>)>, ()> {
+    let guard = ctx.vault.try_borrow().map_err(|_| ())?;
+    let Some(vault) = guard.as_ref() else { return Ok(None) };
+    let (mut groups, mut hosts) = (Vec::new(), Vec::new());
+    for item in vault.items() {
+        match &item.data {
+            ItemData::Group(g) => groups.push(GroupRec { id: item.id.clone(), name: g.name.clone(), parent: g.parent_id.clone() }),
+            ItemData::Host(h) => hosts.push(HostRec {
+                id: item.id.clone(),
+                label: h.label.clone(),
+                address: h.address.clone(),
+                port: h.port,
+                user: h.user.clone(),
+                group: h.group_id.clone(),
+                os: h.os.clone(),
+            }),
+            _ => {}
+        }
+    }
+    Ok(Some((groups, hosts)))
+}
+
+/// Tab state and open-tab count of every saved host that has a tab; `None` while the tabs are busy.
+fn read_live(ctx: &AppCtx) -> Option<Vec<(String, Status, usize)>> {
+    let tabs = ctx.tabs.try_borrow().ok()?;
+    let mut live: Vec<(String, Status, usize)> =
+        tabs.status_by_host().into_iter().map(|(id, status)| { let n = tabs.count_open(&ConnKey::Host(id.clone())); (id, status, n) }).collect();
+    live.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(live)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lists
+
+fn rebuild(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let vault = read_vault(ctx);
+    let live = read_live(ctx);
+    let (Ok(vault), Some(live)) = (vault, live) else {
+        with_state(|s| s.dirty = true);
+        return;
+    };
+    let bridge = ui.global::<HostsBridge>();
+    let nav = ui.global::<Nav>();
+    let Some((groups, hosts)) = vault else {
+        bridge.set_sections(ModelRc::default());
+        bridge.set_side_rows(ModelRc::default());
+        bridge.set_stats(ModelRc::default());
+        bridge.set_connected("".into());
+        bridge.set_empty_text("".into());
+        bridge.set_side_summary("".into());
+        nav.set_hosts_count("".into());
+        with_state(|s| s.dirty = false);
+        return;
+    };
+
+    let (query, selected, collapsed) = with_state(|s| (s.search.trim().to_string(), s.selected.clone(), s.collapsed.clone()));
+    let filtering = !query.is_empty();
+    let editor_open = bridge.get_ed_open();
+    let status: HashMap<&str, Status> = live.iter().map(|(id, st, _)| (id.as_str(), *st)).collect();
+    let tab_count: HashMap<&str, usize> = live.iter().map(|(id, _, n)| (id.as_str(), *n)).collect();
+    let badges = ctx.forward_badges.borrow().clone();
+
+    let tree = build_tree(&groups);
+    let order = tree.order();
+    let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+    let tint_of: HashMap<usize, usize> = order.iter().enumerate().map(|(pos, &(_, i))| (i, pos % GROUP_TINTS)).collect();
+
+    let card = |h: &HostRec| {
+        let (monogram, tint) = avatar(&h.os, &h.label);
+        let (tone, text) = status_look(status.get(h.id.as_str()).copied());
+        HostCard {
+            id: h.id.as_str().into(),
+            name: h.label.as_str().into(),
+            sub: address_line(h).into(),
+            status_text: text.into(),
+            monogram: monogram.into(),
+            tint,
+            status: tone,
+            selected: editor_open && selected.as_deref() == Some(h.id.as_str()),
+        }
+    };
+
+    // Page sections: tree order, then the hosts without a group.
+    let mut sections = Vec::new();
+    for &(_, i) in &order {
+        let members = hosts_in(&hosts, &known, Some(&groups[i].id), &query);
+        if filtering && members.is_empty() {
+            continue;
+        }
+        sections.push(HostSection {
+            id: groups[i].id.as_str().into(),
+            name: group_path(&groups, i).into(),
+            count: members.len().to_string().into(),
+            tint: tint_of[&i] as i32,
+            cards: ModelRc::new(VecModel::from(members.iter().map(|h| card(h)).collect::<Vec<_>>())),
+        });
+    }
+    let loose = hosts_in(&hosts, &known, None, &query);
+    if !loose.is_empty() {
+        sections.push(HostSection {
+            id: "".into(),
+            name: "Ungrouped".into(),
+            count: loose.len().to_string().into(),
+            tint: 0,
+            cards: ModelRc::new(VecModel::from(loose.iter().map(|h| card(h)).collect::<Vec<_>>())),
+        });
+    }
+    let shown = sections.iter().map(|s| s.cards.row_count()).sum::<usize>();
+    bridge.set_sections(ModelRc::new(VecModel::from(sections)));
+    bridge.set_empty_text(
+        if hosts.is_empty() {
+            "No hosts yet. Add one with + New host.".to_string()
+        } else if shown == 0 {
+            format!("No host matches \"{query}\".")
+        } else {
+            String::new()
+        }
+        .into(),
+    );
+
+    // Stats.
+    let connected = status.values().filter(|s| **s == Status::Running).count();
+    let open_sessions: usize = tab_count.values().sum();
+    let forwards_running = badges.values().filter(|b| b.running).count();
+    let attention = hosts.iter().filter(|h| needs_attention(status.get(h.id.as_str()).copied()) || badges.get(&h.id).is_some_and(|b| b.error)).count();
+    let stat = |label: &str, value: usize, tone: Tone| StatItem { label: label.into(), value: value.to_string().into(), tone };
+    bridge.set_stats(ModelRc::new(VecModel::from(vec![
+        stat("Hosts", hosts.len(), Tone::Neutral),
+        stat("Open sessions", open_sessions, Tone::Accent),
+        stat("Forwards running", forwards_running, Tone::Ok),
+        stat("Needs attention", attention, Tone::Warn),
+    ])));
+    bridge.set_connected(if connected > 0 { format!("{connected} connected") } else { String::new() }.into());
+
+    // Sidebar.
+    let mut rows: Vec<SideRow> = Vec::new();
+    let host_row = |h: &HostRec, depth: usize| {
+        let (monogram, avatar_tint) = avatar(&h.os, &h.label);
+        let (tone, text) = status_look(status.get(h.id.as_str()).copied());
+        let tabs_open = tab_count.get(h.id.as_str()).copied().unwrap_or(0);
+        SideRow {
+            kind: 1,
+            id: h.id.as_str().into(),
+            depth: depth as i32,
+            name: h.label.as_str().into(),
+            count: "".into(),
+            tint: 0,
+            open: true,
+            avatar: avatar_tint,
+            sub: address_line(h).into(),
+            status_text: text.into(),
+            monogram: monogram.into(),
+            status: tone,
+            meta: match tabs_open {
+                0 => String::new(),
+                1 => "1 tab".to_string(),
+                n => format!("{n} tabs"),
+            }
+            .into(),
+            forward: tabs_open == 0 && badges.get(&h.id).is_some_and(|b| b.running),
+            active: editor_open && selected.as_deref() == Some(h.id.as_str()),
+        }
+    };
+    let bucket = |id: &str, name: &str, depth: usize, count: usize, tint: usize, open: bool| SideRow {
+        kind: 0,
+        id: id.into(),
+        depth: depth as i32,
+        name: name.into(),
+        count: count.to_string().into(),
+        tint: tint as i32,
+        open,
+        avatar: 0,
+        sub: "".into(),
+        status_text: "".into(),
+        monogram: "".into(),
+        status: Tone::Neutral,
+        meta: "".into(),
+        forward: false,
+        active: false,
+    };
+    // Hosts under a group, counting subgroups when the search is on so a group with matches below it stays visible.
+    let below = |i: usize| -> usize { tree.subtree(i).iter().map(|&j| hosts_in(&hosts, &known, Some(&groups[j].id), &query).len()).sum() };
+    let mut skip_below: Option<usize> = None;
+    for &(depth, i) in &order {
+        if let Some(d) = skip_below {
+            if depth > d {
+                continue;
+            }
+            skip_below = None;
+        }
+        let members = hosts_in(&hosts, &known, Some(&groups[i].id), &query);
+        if filtering && below(i) == 0 {
+            continue;
+        }
+        let open = filtering || !collapsed.contains(&groups[i].id);
+        rows.push(bucket(&groups[i].id, &groups[i].name, depth, members.len(), tint_of[&i], open));
+        if open {
+            rows.extend(members.iter().map(|h| host_row(h, depth)));
+        } else {
+            skip_below = Some(depth);
+        }
+    }
+    if !loose.is_empty() {
+        let open = filtering || !collapsed.contains("");
+        rows.push(bucket("", "Ungrouped", 0, loose.len(), 0, open));
+        if open {
+            rows.extend(loose.iter().map(|h| host_row(h, 0)));
+        }
+    }
+    bridge.set_side_rows(ModelRc::new(VecModel::from(rows)));
+    bridge.set_side_summary(format!("{} · {} hosts", groups.len(), hosts.len()).into());
+    nav.set_hosts_count(hosts.len().to_string().into());
+
+    with_state(|s| {
+        s.live = live;
+        s.dirty = false;
+    });
+}
+
+/// Rebuilds the lists when a tab changed state or opened/closed since they were built.
+fn poll(ctx: &Rc<AppCtx>) {
+    let Some(live) = read_live(ctx) else { return };
+    if with_state(|s| s.dirty || s.live != live) {
+        rebuild(ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Editor
+
+/// The Hosts page in front: the vault area of the window, on the Hosts page.
+fn reveal(ctx: &Rc<AppCtx>) {
+    ctx.set_page(Page::Hosts);
+    if let Some(ui) = ctx.app.upgrade() {
+        ui.invoke_show_vault();
+    }
+}
+
+fn group_name(ctx: &AppCtx, id: Option<&str>) -> String {
+    let none = "No group".to_string();
+    let Some(id) = id else { return none };
+    let Ok(guard) = ctx.vault.try_borrow() else { return none };
+    match guard.as_ref().and_then(|v| v.get(id).ok().flatten()) {
+        Some(Item { data: ItemData::Group(g), .. }) => g.name.clone(),
+        _ => none,
+    }
+}
+
+fn open_editor_new(ctx: &Rc<AppCtx>, group: Option<String>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    with_state(|s| {
+        s.selected = None;
+        s.editor_group = group.clone();
+    });
+    let b = ui.global::<HostsBridge>();
+    b.set_ed_new(true);
+    b.set_ed_label("".into());
+    b.set_ed_address("".into());
+    b.set_ed_port(DEFAULT_PORT.to_string().into());
+    b.set_ed_user("".into());
+    b.set_ed_password("".into());
+    b.set_ed_auth(0);
+    b.set_ed_key_name("No key selected".into());
+    b.set_ed_error("".into());
+    b.set_ed_group_name(group_name(ctx, group.as_deref()).into());
+    b.set_ed_open(true);
+    reveal(ctx);
+    rebuild(ctx);
+}
+
+fn open_editor(ctx: &Rc<AppCtx>, id: &str) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let loaded = {
+        let Ok(guard) = ctx.vault.try_borrow() else { return };
+        let Some(vault) = guard.as_ref() else { return };
+        let Some(Item { data: ItemData::Host(h), .. }) = vault.get(id).ok().flatten() else { return };
+        let key_name = h
+            .key_id
+            .as_deref()
+            .and_then(|k| vault.get(k).ok().flatten())
+            .and_then(|k| if let ItemData::Key(key) = &k.data { Some(key.label.clone()) } else { None })
+            .unwrap_or_else(|| "No key selected".to_string());
+        (h.clone(), key_name)
+    };
+    let (h, key_name) = loaded;
+    with_state(|s| {
+        s.selected = Some(id.to_string());
+        s.editor_group = h.group_id.clone();
+    });
+    let b = ui.global::<HostsBridge>();
+    b.set_ed_new(false);
+    b.set_ed_label(h.label.as_str().into());
+    b.set_ed_address(h.address.as_str().into());
+    b.set_ed_port(h.port.to_string().into());
+    b.set_ed_user(h.user.as_str().into());
+    b.set_ed_password(h.password.as_str().into());
+    b.set_ed_auth(match h.auth {
+        AuthMethod::Password => 0,
+        AuthMethod::Key => 1,
+        AuthMethod::KeyboardInteractive => 2,
+    });
+    b.set_ed_key_name(key_name.into());
+    b.set_ed_error("".into());
+    b.set_ed_group_name(group_name(ctx, h.group_id.as_deref()).into());
+    b.set_ed_open(true);
+    reveal(ctx);
+    rebuild(ctx);
+}
+
+fn close_editor(ctx: &Rc<AppCtx>) {
+    if let Some(ui) = ctx.app.upgrade() {
+        ui.global::<HostsBridge>().set_ed_open(false);
+    }
+    with_state(|s| s.selected = None);
+    rebuild(ctx);
+}
+
+/// Writes the editor's fields as a host (a new one, or the open one with its key, icon and system kept) and returns
+/// its id. Nothing is written when an existing host did not change.
+fn save_editor(ctx: &Rc<AppCtx>) -> Result<String, String> {
+    let ui = ctx.app.upgrade().ok_or("window closed")?;
+    let b = ui.global::<HostsBridge>();
+    let address = b.get_ed_address().trim().to_string();
+    let user = b.get_ed_user().trim().to_string();
+    if address.is_empty() {
+        return Err("Address is required.".into());
+    }
+    if user.is_empty() {
+        return Err("Username is required.".into());
+    }
+    let port_text = b.get_ed_port();
+    let port = if port_text.trim().is_empty() {
+        DEFAULT_PORT
+    } else {
+        port_text.trim().parse::<u16>().ok().filter(|p| *p != 0).ok_or("Port must be a number from 1 to 65535.")?
+    };
+    let label = match b.get_ed_label().trim() {
+        "" => address.clone(),
+        text => text.to_string(),
+    };
+    let auth = match b.get_ed_auth() {
+        1 => AuthMethod::Key,
+        2 => AuthMethod::KeyboardInteractive,
+        _ => AuthMethod::Password,
+    };
+    let password = if auth == AuthMethod::Password { b.get_ed_password().to_string() } else { String::new() };
+    let (selected, group) = with_state(|s| (s.selected.clone(), s.editor_group.clone()));
+
+    let id = {
+        let mut guard = ctx.vault.try_borrow_mut().map_err(|_| "Busy, try again.".to_string())?;
+        let vault = guard.as_mut().ok_or("The vault is locked.")?;
+        let existing = match &selected {
+            Some(id) => match vault.get(id).map_err(|e| e.to_string())? {
+                Some(Item { data: ItemData::Host(h), .. }) => Some(h.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        let mut host = existing.clone().unwrap_or_default();
+        host.label = label;
+        host.address = address;
+        host.port = port;
+        host.user = user;
+        host.group_id = group;
+        host.auth = auth;
+        host.password = Zeroizing::new(password);
+        let id = match (&selected, &existing) {
+            (Some(id), Some(_)) => id.clone(),
+            _ => Item::new(ItemData::Host(Host::default())).id,
+        };
+        if existing.as_ref() != Some(&host) {
+            vault.put(Item { id: id.clone(), data: ItemData::Host(host) }).map_err(|e| e.to_string())?;
+        }
+        id
+    };
+    with_state(|s| s.selected = Some(id.clone()));
+    b.set_ed_new(false);
+    b.set_ed_error("".into());
+    ctx.notify_items_changed(std::slice::from_ref(&id));
+    Ok(id)
+}
+
+fn report_editor_error(ctx: &Rc<AppCtx>, message: &str) {
+    if let Some(ui) = ctx.app.upgrade() {
+        ui.global::<HostsBridge>().set_ed_error(message.into());
+    }
+}
+
+fn delete_host(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Some(id) = with_state(|s| s.selected.clone()) else { return };
+    let name = ui.global::<HostsBridge>().get_ed_label().to_string();
+    overlay::show_confirm(&ui, "Delete host", &format!("Delete \"{name}\"? This cannot be undone."), "Delete", "Cancel", true, {
+        let ctx = ctx.clone();
+        move || {
+            let result = match ctx.vault.try_borrow_mut() {
+                Ok(mut guard) => guard.as_mut().ok_or(VaultError::NoVault).and_then(|v| v.delete(&id)).map_err(|e| e.to_string()),
+                Err(_) => Err("Busy, try again.".to_string()),
+            };
+            match result {
+                Ok(()) => {
+                    close_editor(&ctx);
+                    ctx.notify_items_changed(std::slice::from_ref(&id));
+                }
+                Err(e) => overlay::toast_error(&format!("Could not delete the host: {e}")),
+            }
+        }
+    });
+}
+
+/// Opens an SSH tab on the saved host.
+fn connect(ctx: &Rc<AppCtx>, id: &str) {
+    let spec = {
+        let Ok(guard) = ctx.vault.try_borrow() else { return overlay::toast_error("Busy, try again.") };
+        let Some(Item { data: ItemData::Host(h), .. }) = guard.as_ref().and_then(|v| v.get(id).ok().flatten()) else { return };
+        let auth = match h.auth {
+            AuthMethod::Password => HostAuth::Password((!h.password.is_empty()).then(|| Zeroizing::new(h.password.to_string()))),
+            AuthMethod::KeyboardInteractive => HostAuth::Interactive,
+            AuthMethod::Key => return overlay::toast_error("Signing in with a saved key is not available yet."),
+        };
+        ConnectSpec {
+            target: Target { host: h.address.clone(), port: h.port, user: h.user.clone() },
+            title: h.label.clone(),
+            avatar: avatar(&h.os, &h.label).0,
+            auth,
+        }
+    };
+    if let Err(e) = ssh_session::connect_host(ctx, id.to_string(), spec) {
+        overlay::toast_error(&e);
+    }
+}
+
+fn pick_group_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Ok(Some((groups, _))) = read_vault(ctx) else { return };
+    let current = with_state(|s| s.editor_group.clone());
+    let tree = build_tree(&groups);
+    let row = |id: &str, label: String, check: bool| MenuRow { id: id.into(), label: label.into(), hint: "".into(), check, sep: false, danger: false, head: false };
+    let mut rows = vec![row(NO_GROUP, "No group".into(), current.is_none())];
+    for (depth, i) in tree.order() {
+        let label = format!("{}{}", "\u{2003}".repeat(depth), groups[i].name);
+        rows.push(row(&groups[i].id, label, current.as_deref() == Some(groups[i].id.as_str())));
+    }
+    ui.global::<Ov>().set_pop_w(w);
+    overlay::show_menu(&ui, Anchor { x, y, right: false }, rows, {
+        let ctx = ctx.clone();
+        move |id| {
+            let group = (id != NO_GROUP).then_some(id);
+            if let Some(ui) = ctx.app.upgrade() {
+                ui.global::<HostsBridge>().set_ed_group_name(group_name(&ctx, group.as_deref()).into());
+            }
+            with_state(|s| s.editor_group = group);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Group dialog
+
+fn fill_group_dialog(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Ok(Some((groups, _))) = read_vault(ctx) else { return };
+    let (id, parent) = with_state(|s| (s.group_dialog.id.clone(), s.group_dialog.parent.clone()));
+    let candidates = match &id {
+        Some(id) => parent_candidates(&groups, id),
+        None => build_tree(&groups).order(),
+    };
+    let choice = |id: &str, label: String, checked: bool| GroupChoice { id: id.into(), label: label.into(), checked };
+    let mut rows = vec![choice("", "Top level".into(), parent.is_none())];
+    for (depth, i) in candidates {
+        let label = format!("{}{}", "\u{2003}".repeat(depth), groups[i].name);
+        rows.push(choice(&groups[i].id, label, parent.as_deref() == Some(groups[i].id.as_str())));
+    }
+    ui.global::<HostsBridge>().set_gd_parents(ModelRc::new(VecModel::from(rows)));
+}
+
+fn open_group_dialog(ctx: &Rc<AppCtx>, id: Option<String>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let (name, parent) = match &id {
+        Some(id) => match ctx.vault.try_borrow().ok().and_then(|g| g.as_ref().and_then(|v| v.get(id).ok().flatten().cloned())) {
+            Some(Item { data: ItemData::Group(g), .. }) => (g.name, g.parent_id),
+            _ => return,
+        },
+        None => (String::new(), None),
+    };
+    let editing = id.is_some();
+    with_state(|s| s.group_dialog = GroupDialog { id, parent });
+    let b = ui.global::<HostsBridge>();
+    b.set_gd_editing(editing);
+    b.set_gd_name(name.into());
+    b.set_gd_error("".into());
+    fill_group_dialog(ctx);
+    overlay::show_modal(&ui, "hosts");
+}
+
+fn save_group(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let b = ui.global::<HostsBridge>();
+    let name = b.get_gd_name().trim().to_string();
+    if name.is_empty() {
+        b.set_gd_error("Name is required.".into());
+        return;
+    }
+    let (id, parent) = with_state(|s| (s.group_dialog.id.clone(), s.group_dialog.parent.clone()));
+    let result: Result<String, String> = (|| {
+        let mut guard = ctx.vault.try_borrow_mut().map_err(|_| "Busy, try again.".to_string())?;
+        let vault = guard.as_mut().ok_or("The vault is locked.")?;
+        match id {
+            None => {
+                let item = Item::new(ItemData::Group(Group { name, parent_id: parent }));
+                let id = item.id.clone();
+                vault.put(item).map(|()| id).map_err(|e| e.to_string())
+            }
+            Some(id) => {
+                vault.move_group(&id, parent.as_deref()).map_err(|e| match e {
+                    VaultError::GroupCycle => "A group cannot be moved into itself or one of its subgroups.".to_string(),
+                    other => other.to_string(),
+                })?;
+                if let Some(Item { data: ItemData::Group(g), .. }) = vault.get(&id).map_err(|e| e.to_string())?.cloned()
+                    && g.name != name
+                {
+                    vault.put(Item { id: id.clone(), data: ItemData::Group(Group { name, ..g }) }).map_err(|e| e.to_string())?;
+                }
+                Ok(id)
+            }
+        }
+    })();
+    match result {
+        Ok(id) => {
+            overlay::close_modal(&ui);
+            ctx.notify_items_changed(&[id]);
+        }
+        Err(e) => b.set_gd_error(e.into()),
+    }
+}
+
+fn delete_group(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Some(id) = with_state(|s| s.group_dialog.id.clone()) else { return };
+    let Ok(guard) = ctx.vault.try_borrow() else { return };
+    let Some(vault) = guard.as_ref() else { return };
+    let (hosts, groups) = vault.count_group_members(&id);
+    let (name, parent) = match vault.get(&id).ok().flatten() {
+        Some(Item { data: ItemData::Group(g), .. }) => (g.name.clone(), g.parent_id.clone()),
+        _ => return,
+    };
+    drop(guard);
+    let target = match &parent {
+        Some(p) => format!("\"{}\"", group_name(ctx, Some(p))),
+        None => "the top level".to_string(),
+    };
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let body = if hosts + groups == 0 {
+        format!("Delete the empty group \"{name}\"?")
+    } else {
+        format!("Delete \"{name}\"? Its {} and {} move to {target}.", plural(hosts, "host", "hosts"), plural(groups, "subgroup", "subgroups"))
+    };
+    overlay::show_confirm(&ui, "Delete group", &body, "Delete", "Cancel", true, {
+        let ctx = ctx.clone();
+        move || {
+            let result = match ctx.vault.try_borrow_mut() {
+                Ok(mut guard) => guard.as_mut().ok_or(VaultError::NoVault).and_then(|v| v.delete_group(&id)).map(|_| ()).map_err(|e| e.to_string()),
+                Err(_) => Err("Busy, try again.".to_string()),
+            };
+            match result {
+                Ok(()) => ctx.notify_items_changed(&[]),
+                Err(e) => overlay::toast_error(&format!("Could not delete the group: {e}")),
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hooks
+
+pub fn install(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let b = ui.global::<HostsBridge>();
+    b.set_ready(true);
+
+    b.on_select_host({
+        let ctx = ctx.clone();
+        move |id| open_editor(&ctx, &id)
+    });
+    b.on_connect_host({
+        let ctx = ctx.clone();
+        move |id| connect(&ctx, &id)
+    });
+    b.on_new_host({
+        let ctx = ctx.clone();
+        move |group| open_editor_new(&ctx, (!group.is_empty()).then(|| group.to_string()))
+    });
+    b.on_new_group({
+        let ctx = ctx.clone();
+        move || open_group_dialog(&ctx, None)
+    });
+    b.on_edit_group({
+        let ctx = ctx.clone();
+        move |id| open_group_dialog(&ctx, Some(id.to_string()))
+    });
+    b.on_new_local({
+        let ctx = ctx.clone();
+        move || {
+            let opened = ctx.tabs.try_borrow_mut().map(|mut t| t.new_local()).is_ok();
+            if let (true, Some(ui)) = (opened, ctx.app.upgrade()) {
+                crate::show_active(&ui, &ctx.shared);
+                ui.invoke_focus_terminal();
+            }
+        }
+    });
+
+    b.on_ed_close({
+        let ctx = ctx.clone();
+        move || close_editor(&ctx)
+    });
+    b.on_ed_save({
+        let ctx = ctx.clone();
+        move || {
+            if let Err(e) = save_editor(&ctx) {
+                report_editor_error(&ctx, &e);
+            }
+        }
+    });
+    b.on_ed_connect({
+        let ctx = ctx.clone();
+        move || match save_editor(&ctx) {
+            Ok(id) => connect(&ctx, &id),
+            Err(e) => report_editor_error(&ctx, &e),
+        }
+    });
+    b.on_ed_delete({
+        let ctx = ctx.clone();
+        move || delete_host(&ctx)
+    });
+    b.on_ed_pick_group({
+        let ctx = ctx.clone();
+        move |x, y, w| pick_group_menu(&ctx, x, y, w)
+    });
+
+    b.on_gd_save({
+        let ctx = ctx.clone();
+        move || save_group(&ctx)
+    });
+    b.on_gd_cancel({
+        let ctx = ctx.clone();
+        move || {
+            if let Some(ui) = ctx.app.upgrade() {
+                overlay::close_modal(&ui);
+            }
+        }
+    });
+    b.on_gd_delete({
+        let ctx = ctx.clone();
+        move || delete_group(&ctx)
+    });
+    b.on_gd_pick_parent({
+        let ctx = ctx.clone();
+        move |id| {
+            with_state(|s| s.group_dialog.parent = (!id.is_empty()).then(|| id.to_string()));
+            fill_group_dialog(&ctx);
+        }
+    });
+
+    b.on_side_toggle({
+        let ctx = ctx.clone();
+        move |id| {
+            with_state(|s| {
+                if !s.collapsed.remove(id.as_str()) {
+                    s.collapsed.insert(id.to_string());
+                }
+            });
+            rebuild(&ctx);
+        }
+    });
+    b.on_side_click({
+        let ctx = ctx.clone();
+        move |id| {
+            let shown = ctx.tabs.try_borrow_mut().is_ok_and(|mut t| t.activate_latest(&ConnKey::Host(id.to_string())));
+            if shown {
+                if let Some(ui) = ctx.app.upgrade() {
+                    crate::show_active(&ui, &ctx.shared);
+                    ui.invoke_focus_terminal();
+                }
+            } else {
+                open_editor(&ctx, &id);
+            }
+        }
+    });
+
+    POLL_TIMER.with(|t| {
+        let ctx = ctx.clone();
+        t.start(TimerMode::Repeated, POLL, move || poll(&ctx));
+    });
+}
 
 /// Vault items changed; `ids` lists them (empty: any).
-pub fn refresh(_ctx: &Rc<AppCtx>, _ids: &[String]) {}
+pub fn refresh(ctx: &Rc<AppCtx>, _ids: &[String]) {
+    rebuild(ctx);
+}
 
 /// The title-bar search text changed while the Hosts page is the shown page.
-pub fn on_search(_ctx: &Rc<AppCtx>, _text: &str) {}
+pub fn on_search(ctx: &Rc<AppCtx>, text: &str) {
+    with_state(|s| s.search = text.to_string());
+    rebuild(ctx);
+}
 
 /// Enter in the search field. True when the page handled it (a host was opened); false falls back to quick connect.
-pub fn on_search_enter(_ctx: &Rc<AppCtx>, _text: &str) -> bool {
-    false
+pub fn on_search_enter(ctx: &Rc<AppCtx>, text: &str) -> bool {
+    let typed = text.trim();
+    let exact = match read_vault(ctx) {
+        Ok(Some((_, hosts))) => hosts.into_iter().find(|h| h.label.to_lowercase() == typed.to_lowercase()).map(|h| h.id),
+        _ => None,
+    };
+    if let Some(id) = exact {
+        connect(ctx, &id);
+        return true;
+    }
+    // An address goes on to quick connect; anything else does nothing.
+    parse_quick_connect(typed).is_err()
 }
 
 /// A connected host reported its operating system.
-pub fn on_os_detected(_ctx: &Rc<AppCtx>, _host: HostId, _os: OsId) {}
+pub fn on_os_detected(ctx: &Rc<AppCtx>, host: HostId, os: OsId) {
+    let key = os_key(&os);
+    if key.is_empty() {
+        return;
+    }
+    let changed = match ctx.vault.try_borrow_mut() {
+        Ok(mut guard) => guard.as_mut().is_some_and(|v| v.set_host_os(&host, &key).unwrap_or(false)),
+        Err(_) => false,
+    };
+    if changed {
+        ctx.notify_items_changed(std::slice::from_ref(&host));
+    }
+}
 
 /// Forward badges (`AppCtx::forward_badges`) changed.
-pub fn on_forwards_changed(_ctx: &Rc<AppCtx>) {}
+pub fn on_forwards_changed(ctx: &Rc<AppCtx>) {
+    rebuild(ctx);
+}
 
-pub fn select_host(_ctx: &Rc<AppCtx>, _host: HostId) {}
+#[allow(dead_code, reason = "part of the page hook set; no caller yet")]
+pub fn select_host(ctx: &Rc<AppCtx>, host: HostId) {
+    open_editor(ctx, &host);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(id: &str, name: &str, parent: Option<&str>) -> GroupRec {
+        GroupRec { id: id.into(), name: name.into(), parent: parent.map(str::to_string) }
+    }
+
+    fn host(label: &str, address: &str, user: &str) -> HostRec {
+        HostRec { id: label.into(), label: label.into(), address: address.into(), port: 22, user: user.into(), group: None, os: String::new() }
+    }
+
+    #[test]
+    fn known_systems_get_their_monogram_and_tint() {
+        assert_eq!(avatar("ubuntu", "web"), ("U".to_string(), TINT_ORANGE));
+        assert_eq!(avatar("debian", "web"), ("D".to_string(), TINT_PINK));
+        for (os, letter) in [("alpine", "A"), ("centos", "C"), ("fedora", "F"), ("arch", "A"), ("rhel", "R"), ("macos", "M"), ("linux", "L")] {
+            assert_eq!(avatar(os, "web"), (letter.to_string(), TINT_SLATE), "{os}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_unset_system_falls_back_to_the_label_initial() {
+        assert_eq!(avatar("", "nas"), ("N".to_string(), TINT_SLATE));
+        assert_eq!(avatar("opensuse-leap", "build box"), ("B".to_string(), TINT_SLATE));
+        assert_eq!(avatar("", "  -prod"), ("P".to_string(), TINT_SLATE));
+        assert_eq!(avatar("", ""), ("?".to_string(), TINT_SLATE));
+    }
+
+    #[test]
+    fn detected_system_is_stored_as_its_id_and_nothing_for_unknown() {
+        assert_eq!(os_key(&OsId::Ubuntu), "ubuntu");
+        assert_eq!(os_key(&OsId::Other("opensuse-leap".into())), "opensuse-leap");
+        assert_eq!(os_key(&OsId::Unknown), "");
+        // What is stored maps back to the same avatar.
+        assert_eq!(avatar(&os_key(&OsId::Debian), "x").0, "D");
+    }
+
+    #[test]
+    fn search_matches_label_address_or_user_ignoring_case() {
+        let h = host("OVH-Relay", "203.0.113.50", "Root");
+        assert!(matches(&h, "ovh"));
+        assert!(matches(&h, "113.50"));
+        assert!(matches(&h, "ROOT"));
+        assert!(matches(&h, "  "));
+        assert!(!matches(&h, "deploy"));
+    }
+
+    #[test]
+    fn sub_line_shows_the_port_only_when_it_is_not_the_default() {
+        let mut h = host("ci", "198.51.100.21", "ci");
+        assert_eq!(address_line(&h), "ci@198.51.100.21");
+        h.port = 2222;
+        assert_eq!(address_line(&h), "ci@198.51.100.21:2222");
+    }
+
+    #[test]
+    fn groups_list_in_tree_order_with_depth() {
+        let groups = vec![group("b", "Beta", None), group("a", "alpha", None), group("a1", "Zed", Some("a")), group("a2", "Apple", Some("a"))];
+        let names: Vec<(usize, &str)> = build_tree(&groups).order().into_iter().map(|(d, i)| (d, groups[i].name.as_str())).collect();
+        assert_eq!(names, vec![(0, "alpha"), (1, "Apple"), (1, "Zed"), (0, "Beta")]);
+    }
+
+    #[test]
+    fn a_group_with_a_missing_parent_or_in_a_loop_still_shows() {
+        let groups = vec![group("x", "Orphan", Some("gone")), group("p", "P", Some("q")), group("q", "Q", Some("p"))];
+        let shown: HashSet<usize> = build_tree(&groups).order().into_iter().map(|(_, i)| i).collect();
+        assert_eq!(shown.len(), 3);
+    }
+
+    #[test]
+    fn a_group_cannot_be_offered_a_parent_inside_itself() {
+        let groups = vec![group("a", "A", None), group("b", "B", Some("a")), group("c", "C", Some("b")), group("d", "D", None)];
+        let ids: Vec<&str> = parent_candidates(&groups, "a").into_iter().map(|(_, i)| groups[i].id.as_str()).collect();
+        assert_eq!(ids, vec!["d"]);
+        let ids: Vec<&str> = parent_candidates(&groups, "c").into_iter().map(|(_, i)| groups[i].id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b", "d"]);
+    }
+
+    #[test]
+    fn section_titles_carry_the_parent_path() {
+        let groups = vec![group("a", "Prod", None), group("b", "EU", Some("a"))];
+        assert_eq!(group_path(&groups, 1), "Prod / EU");
+        assert_eq!(group_path(&groups, 0), "Prod");
+    }
+
+    #[test]
+    fn hosts_without_a_known_group_are_listed_as_ungrouped() {
+        let mut stray = host("stray", "h", "u");
+        stray.group = Some("deleted".into());
+        let mut member = host("member", "h", "u");
+        member.group = Some("g".into());
+        let hosts = vec![stray, member, host("loose", "h", "u")];
+        let known: HashSet<&str> = ["g"].into_iter().collect();
+        let loose: Vec<&str> = hosts_in(&hosts, &known, None, "").iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(loose, vec!["loose", "stray"]);
+        assert_eq!(hosts_in(&hosts, &known, Some("g"), "").len(), 1);
+        assert!(hosts_in(&hosts, &known, Some("g"), "nomatch").is_empty());
+    }
+
+    #[test]
+    fn broken_and_reconnecting_tabs_need_attention_running_ones_do_not() {
+        assert!(needs_attention(Some(Status::Failed)));
+        assert!(needs_attention(Some(Status::Disconnected)));
+        assert!(needs_attention(Some(Status::Reconnecting)));
+        assert!(!needs_attention(Some(Status::Running)));
+        assert!(!needs_attention(Some(Status::Connecting)));
+        assert!(!needs_attention(None));
+    }
+}

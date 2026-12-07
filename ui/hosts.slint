@@ -1,25 +1,382 @@
 import { Theme } from "theme.slint";
+import { Icon, Icons, IconButton } from "primitives.slint";
+import { Btn, Badge, Field, Seg, Card, Panel, Note, StatCard, StatusDot, SessionRow, BucketHead, SectionHead, Tone } from "controls.slint";
 
-// The Hosts page. Dialogs it opens go in HostsDialogs and are mounted while Ov.modal is "hosts"; pick the dialog with a property on the page's bridge.
-export component HostsPage inherits Rectangle {
-    Text {
-        x: 24px;
-        y: 20px;
-        text: "Hosts";
-        color: Theme.text;
-        font-size: Theme.font-xl;
-        font-weight: 600;
+// Host card on the Hosts page.
+export struct HostCard { id: string, name: string, sub: string, status-text: string, monogram: string, tint: int, status: Tone, selected: bool }
+
+// One group (or the trailing "Ungrouped" bucket, id "") with its cards.
+export struct HostSection { id: string, name: string, count: string, tint: int, cards: [HostCard] }
+
+// One candidate parent in the group dialog.
+export struct GroupChoice { id: string, label: string, checked: bool }
+
+export struct StatItem { label: string, value: string, tone: Tone }
+
+// Flat sidebar row: kind 0 is a group bucket, kind 1 a host under it. `depth` is the group's nesting level.
+export struct SideRow { kind: int, id: string, depth: int, name: string, count: string, tint: int, open: bool, avatar: int, sub: string, status-text: string, monogram: string, status: Tone, meta: string, forward: bool, active: bool }
+
+// Tints chosen in Rust as small integers: avatars 0 slate, 1 orange, 2 pink, 3 accent; group icons cycle 0..3.
+global HostsStyle {
+    pure public function avatar-bg(t: int) -> color {
+        return t == 1 ? Theme.avatar-orange-bg : t == 2 ? Theme.avatar-pink-bg : t == 3 ? Theme.avatar-accent-bg : Theme.avatar-slate-bg;
     }
-}
-
-export component HostsDialogs inherits Rectangle {
+    pure public function avatar-fg(t: int) -> color {
+        return t == 1 ? Theme.avatar-orange-fg : t == 2 ? Theme.avatar-pink-fg : t == 3 ? Theme.avatar-accent-fg : Theme.avatar-slate-fg;
+    }
+    pure public function group-ink(t: int) -> color {
+        return t == 1 ? Theme.violet : t == 2 ? Theme.ok : t == 3 ? Theme.warn : Theme.accent;
+    }
+    // Columns of a wrapping grid with cells at least `min` wide.
+    pure public function cols(w: length, min: length, gap: length) -> int {
+        return max(1, floor((w + gap) / (min + gap)));
+    }
 }
 
 // Set from Rust.
 export global HostsBridge {
     in property <bool> ready;
+    // Hosts page.
+    in property <string> connected;
+    in property <[StatItem]> stats;
+    in property <[HostSection]> sections;
+    in property <string> empty-text;
+    callback select-host(string);
+    callback connect-host(string);
+    callback new-host(string);
+    callback new-group();
+    callback edit-group(string);
+    callback new-local();
+
+    // Host editor.
+    in-out property <bool> ed-open;
+    in property <bool> ed-new;
+    in-out property <string> ed-label;
+    in-out property <string> ed-address;
+    in-out property <string> ed-port;
+    in-out property <string> ed-user;
+    in-out property <string> ed-password;
+    in property <string> ed-group-name;
+    in-out property <int> ed-auth;
+    in property <string> ed-key-name;
+    in property <string> ed-error;
+    callback ed-close();
+    callback ed-save();
+    callback ed-connect();
+    callback ed-delete();
+    callback ed-pick-group(length, length, length);
+
+    // Group dialog (Ov.modal "hosts").
+    in property <bool> gd-editing;
+    in-out property <string> gd-name;
+    in property <[GroupChoice]> gd-parents;
+    in property <string> gd-error;
+    callback gd-save();
+    callback gd-cancel();
+    callback gd-delete();
+    callback gd-pick-parent(string);
+
+    // Sidebar.
+    in property <string> side-summary;
+    in property <[SideRow]> side-rows;
+    callback side-toggle(string);
+    callback side-click(string);
+}
+
+// Label above a box that opens a menu: the current value and a chevron.
+component PickBox inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> enabled: true;
+    callback open(length, length, length);
+    spacing: 5px;
+    Text { text: root.label; color: Theme.muted; font-size: 12px; }
+    box := Rectangle {
+        height: Theme.control-height;
+        border-radius: Theme.radius-field;
+        background: Theme.field;
+        border-width: 1px;
+        border-color: Theme.field-border;
+        opacity: root.enabled ? 1.0 : 0.45;
+        Text { x: 10px; width: parent.width - 36px; text: root.value; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
+        Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 13px; height: 13px; tint: Theme.muted; }
+        TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => { root.open(box.absolute-position.x, box.absolute-position.y + box.height, box.width); }
+        }
+    }
+}
+
+component HostEditor inherits Panel {
+    title: HostsBridge.ed-new ? "New host" : HostsBridge.ed-label;
+    close => { HostsBridge.ed-close(); }
+    Field { label: "Label"; text <=> HostsBridge.ed-label; }
+    HorizontalLayout {
+        spacing: 8px;
+        Field { label: "Address"; mono: true; horizontal-stretch: 3; text <=> HostsBridge.ed-address; }
+        Field { label: "Port"; mono: true; horizontal-stretch: 1; text <=> HostsBridge.ed-port; }
+    }
+    Field { label: "Username"; text <=> HostsBridge.ed-user; }
+    PickBox {
+        label: "Group";
+        value: HostsBridge.ed-group-name;
+        open(x, y, w) => { HostsBridge.ed-pick-group(x, y, w); }
+    }
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: "Authentication"; color: Theme.muted; font-size: 12px; }
+        Seg { items: ["Password", "Key", "Interactive"]; current <=> HostsBridge.ed-auth; }
+    }
+    if HostsBridge.ed-auth == 0: Field {
+        label: "Password";
+        password: true;
+        placeholder: "Ask when connecting";
+        text <=> HostsBridge.ed-password;
+    }
+    if HostsBridge.ed-auth == 1: PickBox {
+        label: "Key";
+        value: HostsBridge.ed-key-name;
+        enabled: false;
+    }
+    if HostsBridge.ed-error != "": Note { text: HostsBridge.ed-error; tone: Tone.danger; }
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        spacing: 8px;
+        Btn { label: "Save"; clicked => { HostsBridge.ed-save(); } }
+        Btn { label: "Connect"; kind: 1; clicked => { HostsBridge.ed-connect(); } }
+    }
+    if !HostsBridge.ed-new: Btn { label: "Delete host"; kind: 3; clicked => { HostsBridge.ed-delete(); } }
+}
+
+// The Hosts page. Dialogs it opens go in HostsDialogs and are mounted while Ov.modal is "hosts".
+export component HostsPage inherits Rectangle {
+    HorizontalLayout {
+        fl := Flickable {
+            horizontal-stretch: 1;
+            content-height: body.preferred-height;
+            body := VerticalLayout {
+                width: fl.width;
+                padding-left: 28px;
+                padding-right: 28px;
+                padding-top: 24px;
+                padding-bottom: 24px;
+                spacing: 16px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "Hosts"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; }
+                    if HostsBridge.connected != "": Rectangle {
+                        width: pill.width;
+                        pill := Badge { y: (parent.height - self.height) / 2; text: HostsBridge.connected; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Btn { label: "+ New group"; clicked => { HostsBridge.new-group(); } }
+                    Btn { label: "+ New host"; clicked => { HostsBridge.new-host(""); } }
+                    Btn { label: "Local terminal"; icon: Icons.terminal; clicked => { HostsBridge.new-local(); } }
+                }
+                Rectangle {
+                    property <int> c: HostsStyle.cols(self.width, 150px, 10px);
+                    property <length> w: (self.width - (c - 1) * 10px) / c;
+                    height: max(0px, ceil(HostsBridge.stats.length / c) * 68px - 10px);
+                    for s[i] in HostsBridge.stats: StatCard {
+                        x: mod(i, parent.c) * (parent.w + 10px);
+                        y: floor(i / parent.c) * 68px;
+                        width: parent.w;
+                        height: 58px;
+                        label: s.label;
+                        value: s.value;
+                        tone: s.tone;
+                    }
+                }
+                for sec in HostsBridge.sections: VerticalLayout {
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "#"; color: HostsStyle.group-ink(sec.tint); font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                        Text { text: sec.name; color: Theme.bucket; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
+                        Text { text: sec.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            Rectangle { x: 8px; width: parent.width - 8px; y: parent.height / 2; height: 1px; background: Theme.line; }
+                        }
+                        if sec.id != "": IconButton {
+                            size: 22px;
+                            icon-size: 13px;
+                            icon: Icons.gear;
+                            radius: 5px;
+                            clicked => { HostsBridge.edit-group(sec.id); }
+                        }
+                    }
+                    Rectangle {
+                        property <int> c: HostsStyle.cols(self.width, 230px, 10px);
+                        property <length> w: (self.width - (c - 1) * 10px) / c;
+                        height: max(0px, ceil(sec.cards.length / c) * 68px - 10px);
+                        for card[i] in sec.cards: Rectangle {
+                            x: mod(i, parent.c) * (parent.w + 10px);
+                            y: floor(i / parent.c) * 68px;
+                            width: parent.w;
+                            height: 58px;
+                            Card {
+                                selected: card.selected;
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: Theme.avatar-lg;
+                                        Rectangle {
+                                            y: (parent.height - self.height) / 2;
+                                            width: Theme.avatar-lg;
+                                            height: Theme.avatar-lg;
+                                            border-radius: Theme.radius-avatar-lg;
+                                            background: HostsStyle.avatar-bg(card.tint);
+                                            Text { text: card.monogram; color: HostsStyle.avatar-fg(card.tint); font-size: Theme.font-md; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        horizontal-stretch: 1;
+                                        Text { text: card.name; color: Theme.text; font-size: Theme.font-md; font-weight: 600; overflow: elide; }
+                                        if card.status-text != "": Text { text: card.status-text; color: card.status == Tone.danger ? Theme.danger : Theme.warn; font-size: 11.5px; overflow: elide; }
+                                        if card.status-text == "": Text { text: card.sub; color: Theme.dim; font-size: 11.5px; font-family: Theme.mono; overflow: elide; }
+                                    }
+                                    Rectangle {
+                                        width: 7px;
+                                        StatusDot { y: (parent.height - self.height) / 2; tone: card.status; }
+                                    }
+                                }
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { HostsBridge.select-host(card.id); }
+                                double-clicked => { HostsBridge.connect-host(card.id); }
+                            }
+                        }
+                    }
+                }
+                if HostsBridge.empty-text != "": Note { text: HostsBridge.empty-text; }
+            }
+        }
+        if HostsBridge.ed-open: HostEditor { }
+    }
+}
+
+// Group dialog: name and parent; deleting is offered when editing.
+export component HostsDialogs inherits VerticalLayout {
+    spacing: 14px;
+    Text { text: HostsBridge.gd-editing ? "Edit group" : "New group"; color: Theme.text; font-size: Theme.font-lg + 2px; font-weight: 600; }
+    Field { label: "Name"; text <=> HostsBridge.gd-name; accepted => { HostsBridge.gd-save(); } }
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: "Parent group"; color: Theme.muted; font-size: 12px; }
+        Rectangle {
+            height: min(156px, HostsBridge.gd-parents.length * 28px + 8px);
+            border-radius: Theme.radius-field;
+            background: Theme.field;
+            border-width: 1px;
+            border-color: Theme.field-border;
+            Flickable {
+                y: 4px;
+                height: parent.height - 8px;
+                content-height: choices.preferred-height;
+                choices := VerticalLayout {
+                    width: parent.width;
+                    for p in HostsBridge.gd-parents: Rectangle {
+                        height: 28px;
+                        background: p.checked ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+                        Text { x: 10px; width: parent.width - 36px; text: p.label; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
+                        if p.checked: Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.check; width: 13px; height: 13px; tint: Theme.accent; }
+                        ta := TouchArea { mouse-cursor: pointer; clicked => { HostsBridge.gd-pick-parent(p.id); } }
+                    }
+                }
+            }
+        }
+    }
+    if HostsBridge.gd-error != "": Note { text: HostsBridge.gd-error; tone: Tone.danger; }
+    HorizontalLayout {
+        spacing: 8px;
+        if HostsBridge.gd-editing: Btn { label: "Delete group"; kind: 3; clicked => { HostsBridge.gd-delete(); } }
+        Rectangle { horizontal-stretch: 1; }
+        Btn { label: "Cancel"; clicked => { HostsBridge.gd-cancel(); } }
+        Btn { label: "Save"; kind: 1; clicked => { HostsBridge.gd-save(); } }
+    }
+}
+
+// One host row of the sidebar: session row plus a pointer area that tells a click from a double click.
+component HostRow inherits Rectangle {
+    in property <SideRow> item;
+    // Never set: an empty image where the row has no forward to show.
+    property <image> none;
+    callback clicked;
+    callback double-clicked;
+    height: 42px;
+    if ta.has-hover && !item.active: Rectangle {
+        x: 8px;
+        width: parent.width - 8px;
+        border-radius: Theme.radius-control;
+        background: Theme.hover.with-alpha(0.05);
+    }
+    SessionRow {
+        width: parent.width;
+        name: item.name;
+        sub: item.sub;
+        status-text: item.status-text;
+        monogram: item.monogram;
+        avatar-bg: HostsStyle.avatar-bg(item.avatar);
+        avatar-fg: HostsStyle.avatar-fg(item.avatar);
+        status: item.status;
+        meta: item.meta;
+        meta-icon: item.forward ? Icons.forward : root.none;
+        active: item.active;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
+    }
 }
 
 // Host groups listed in the sidebar under the nav links.
 export component GroupsList inherits Rectangle {
+    vertical-stretch: 1;
+    min-height: 0px;
+    preferred-height: 30px + rows.preferred-height;
+    VerticalLayout {
+        SectionHead {
+            title: "Groups";
+            summary: HostsBridge.side-summary;
+            show-add: true;
+            add => { HostsBridge.new-group(); }
+        }
+        Flickable {
+            content-height: rows.preferred-height;
+            rows := VerticalLayout {
+                width: parent.width;
+                for item in HostsBridge.side-rows: Rectangle {
+                    height: item.kind == 0 ? 29px : 42px;
+                    if item.kind == 0: Rectangle {
+                        x: item.depth * 12px;
+                        width: parent.width - self.x;
+                        BucketHead {
+                            name: item.name;
+                            count: item.count;
+                            tint: HostsStyle.group-ink(item.tint);
+                            open: item.open;
+                            toggled => { HostsBridge.side-toggle(item.id); }
+                            add => { HostsBridge.new-host(item.id); }
+                        }
+                    }
+                    if item.kind == 1: Rectangle {
+                        x: item.depth * 12px;
+                        width: parent.width - self.x;
+                        HostRow {
+                            item: item;
+                            clicked => { HostsBridge.side-click(item.id); }
+                            double-clicked => { HostsBridge.connect-host(item.id); }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
