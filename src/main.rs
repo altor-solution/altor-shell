@@ -1,5 +1,6 @@
 //! altor-shell desktop app: one window hosting a local terminal.
 
+mod overlay;
 mod term_view;
 mod text_raster;
 mod winit_hook;
@@ -27,6 +28,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = App::new()?;
     apply_theme(&ui, ThemeMode::Dark);
     ui.set_apple(cfg!(target_os = "macos"));
+    overlay::install(&ui);
 
     let view = Rc::new(RefCell::new(TermView::new(text_raster::Fonts::load())));
     wire(&ui, &view);

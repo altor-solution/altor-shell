@@ -1,0 +1,41 @@
+// Row of every popup menu and select list.
+export struct MenuRow { id: string, label: string, hint: string, check: bool, sep: bool, danger: bool, head: bool }
+
+export struct ToastRow { id: int, text: string, action: string, error: bool, leaving: bool }
+
+// Overlay state channel: written by src/overlay.rs, read by the hosts in overlays.slint.
+export global Ov {
+    // Popup menu anchored to a point (the trigger's bottom-left, or bottom-right with pop-right).
+    in-out property <bool> pop-open;
+    in-out property <length> pop-x;
+    in-out property <length> pop-y;
+    in-out property <length> pop-w: 230px;
+    in-out property <bool> pop-right;
+    in property <[MenuRow]> menu;
+    callback menu-pick(string);
+
+    // Select with a search field.
+    in-out property <bool> sel-open;
+    in-out property <string> sel-id;
+    in-out property <string> sel-query;
+    in-out property <length> sel-x;
+    in-out property <length> sel-y;
+    in-out property <length> sel-w: 196px;
+    in property <[MenuRow]> sel-options;
+    callback sel-filter(string);
+    callback sel-pick(string, string);
+
+    // Modal: the id of the dialog being shown ("" for none). "confirm" is the text confirm below.
+    in-out property <string> modal: "";
+    in property <string> modal-title;
+    in property <string> modal-body;
+    in property <string> modal-confirm;
+    in property <string> modal-cancel;
+    in property <bool> modal-danger;
+    callback modal-accept();
+
+    // Toasts
+    in property <[ToastRow]> toasts;
+    callback toast-dismiss(int);
+    callback toast-action(int);
+}

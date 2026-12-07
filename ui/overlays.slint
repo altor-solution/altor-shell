@@ -1,0 +1,267 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "primitives.slint";
+import { Btn } from "controls.slint";
+import { MenuRow, Ov } from "state.slint";
+
+export component MenuItemRow inherits Rectangle {
+    in property <MenuRow> r;
+    in property <bool> cur;
+    callback picked;
+    height: r.sep ? 9px : r.head ? 26px : (r.hint != "" ? 44px : 30px);
+    if r.sep: Rectangle { y: 4px; height: 1px; background: Theme.line; }
+    if r.head: Text { x: 9px; text: r.label; color: Theme.faint; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
+    if !r.sep && !r.head: Rectangle {
+        border-radius: Theme.radius-control;
+        background: ta.has-hover || cur ? Theme.hover : transparent;
+        animate background { duration: Theme.d-hover; }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                horizontal-stretch: 1;
+                Text {
+                    text: r.label;
+                    color: r.danger ? Theme.danger : Theme.text;
+                    font-size: Theme.font-sm + 1px;
+                    font-weight: r.hint != "" ? 600 : 400;
+                    overflow: elide;
+                }
+                if r.hint != "": Text { text: r.hint; color: Theme.text-secondary; font-size: Theme.font-xs; overflow: elide; }
+            }
+            if r.check: Rectangle {
+                width: 14px;
+                Icon { source: Icons.check; width: 14px; height: 14px; tint: Theme.accent; y: (parent.height - self.height) / 2; }
+            }
+        }
+        ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(); } }
+    }
+}
+
+// Menu anchored to a point. Enter: translateY -4px, scale .98, fade.
+export component PopHost inherits Rectangle {
+    property <float> p: Ov.pop-open ? 1.0 : 0.0;
+    animate p { duration: Theme.d-pop; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    property <length> bw: Ov.pop-w;
+    property <length> bh: col.preferred-height + 10px;
+    visible: Ov.pop-open || p > 0.01;
+    if Ov.pop-open: TouchArea { clicked => { Ov.pop-open = false; } }
+    box := Rectangle {
+        width: bw;
+        height: bh;
+        x: clamp(Ov.pop-right ? Ov.pop-x - bw : Ov.pop-x, 8px, root.width - bw - 8px);
+        y: min(Ov.pop-y + 4px, root.height - bh - 8px) - (1 - p) * 4px;
+        opacity: clamp(p, 0.0, 1.0);
+        transform-scale: 0.98 + 0.02 * p;
+        background: Theme.surface-overlay;
+        border-radius: Theme.radius-card;
+        border-width: 1px;
+        border-color: Theme.overlay-border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.5 : 0.2);
+        drop-shadow-offset-y: 8px;
+        TouchArea { }
+        col := VerticalLayout {
+            padding: 5px;
+            spacing: 1px;
+            for r in Ov.menu: MenuItemRow { r: r; picked => { Ov.menu-pick(r.id); } }
+        }
+    }
+}
+
+// Select with search: a text field filters the option list in Rust, the list virtualises through ListView.
+export component SelectHost inherits Rectangle {
+    property <float> p: Ov.sel-open ? 1.0 : 0.0;
+    animate p { duration: Theme.d-pop; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    visible: Ov.sel-open || p > 0.01;
+    if Ov.sel-open: TouchArea { clicked => { Ov.sel-open = false; } }
+    box := Rectangle {
+        width: Ov.sel-w;
+        height: min(300px, 52px + Ov.sel-options.length * 30px);
+        x: clamp(Ov.sel-x, 8px, root.width - self.width - 8px);
+        y: min(Ov.sel-y + 32px, root.height - self.height - 8px) - (1 - p) * 4px;
+        opacity: p;
+        transform-scale: 0.98 + 0.02 * p;
+        background: Theme.surface-overlay;
+        border-radius: Theme.radius-card;
+        border-width: 1px;
+        border-color: Theme.overlay-border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.5 : 0.2);
+        drop-shadow-offset-y: 8px;
+        TouchArea { }
+        VerticalLayout {
+            padding: 5px;
+            spacing: 4px;
+            Rectangle {
+                height: 30px;
+                border-radius: Theme.radius-field;
+                background: Theme.field;
+                border-width: 1px;
+                border-color: q.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+                Icon { x: 8px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
+                q := TextInput {
+                    x: 28px;
+                    width: parent.width - 36px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    single-line: true;
+                    color: Theme.text;
+                    font-size: Theme.font-sm + 1px;
+                    text <=> Ov.sel-query;
+                    edited => { Ov.sel-filter(self.text); }
+                }
+                if Ov.sel-query == "": Text { x: 28px; text: "Search"; color: Theme.faint; font-size: Theme.font-sm + 1px; vertical-alignment: center; }
+            }
+            ListView {
+                for r in Ov.sel-options: MenuItemRow { r: r; picked => { Ov.sel-pick(Ov.sel-id, r.id); Ov.sel-open = false; } }
+            }
+        }
+    }
+}
+
+// Scrim plus a centred card. Children are laid out vertically inside the card (pad 22 24, gap 14); the card is
+// card-w wide and as tall as its content unless card-h is set.
+export component OverlayFrame inherits Rectangle {
+    in property <bool> open;
+    in property <length> card-w: 420px;
+    in property <length> card-h: -1px;
+    in property <brush> card-border: Theme.overlay-border;
+    callback dismiss;
+    property <float> p: open ? 1.0 : 0.0;
+    animate p { duration: Theme.d-overlay; easing: cubic-bezier(0.2, 0.9, 0.3, 1); }
+    visible: p > 0.001;
+    Rectangle { background: Theme.scrim; opacity: p; }
+    TouchArea { enabled: root.open; clicked => { root.dismiss(); } }
+    card := Rectangle {
+        width: min(card-w, root.width - 32px);
+        height: min(card-h >= 0px ? card-h : body.preferred-height, root.height - 32px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (1 - p) * 8px;
+        opacity: p;
+        transform-scale: 0.985 + 0.015 * p;
+        background: Theme.surface-overlay;
+        border-radius: Theme.radius-dialog;
+        border-width: 1px;
+        border-color: root.card-border;
+        drop-shadow-blur: 48px;
+        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.55 : 0.25);
+        drop-shadow-offset-y: 16px;
+        TouchArea { }
+        body := VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 22px;
+            padding-bottom: 22px;
+            spacing: 14px;
+            @children
+        }
+    }
+}
+
+// Generic modal: feature dialogs are its children, each shown while Ov.modal holds its id.
+export component ModalHost inherits OverlayFrame {
+    open: Ov.modal != "";
+    card-w: 500px;
+    card-border: Ov.modal-danger ? Theme.danger-tint-border : Theme.overlay-border;
+    dismiss => { Ov.modal = ""; }
+}
+
+// Text confirm: title, body and a cancel / confirm pair, all set through Ov.modal-*.
+export component ConfirmModal inherits VerticalLayout {
+    spacing: 14px;
+    Text { text: Ov.modal-title; color: Theme.text; font-size: Theme.font-lg + 2px; font-weight: 600; overflow: elide; }
+    Text { text: Ov.modal-body; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Btn { label: Ov.modal-cancel; clicked => { Ov.modal = ""; } }
+        Btn { label: Ov.modal-confirm; kind: Ov.modal-danger ? 2 : 1; clicked => { Ov.modal = ""; Ov.modal-accept(); } }
+    }
+}
+
+component ToastCard inherits Rectangle {
+    in property <int> slot;
+    in property <length> host-w;
+    in property <length> host-h;
+    in property <string> text;
+    in property <string> action;
+    in property <bool> error;
+    in property <bool> leaving;
+    in property <int> tid;
+    property <bool> entered;
+    ameas := Text { visible: false; text: root.action; font-size: 12px; }
+    property <length> drag-x;
+    // Content-sized: 14px side padding, leading icon, then the action button after a 10px gap.
+    width: min(560px, 14px + 14px + 8px + body.preferred-width + (root.action != "" ? 10px + ameas.preferred-width + 20px : 0px) + 14px);
+    height: 38px;
+    // Stacking: slot 0 is the newest, at the bottom; 46px up clears the terminal status bar.
+    x: host-w - self.width - 18px;
+    y: host-h - 46px - self.height - slot * 46px;
+    animate y { duration: Theme.d-slide; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    Timer { interval: 24ms; running: !root.entered; triggered => { root.entered = true; } }
+    // The drag surface stays still so the pointer position does not shift while the card follows it.
+    swipe := TouchArea {
+        property <length> start;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { self.start = self.mouse-x; }
+            if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                if drag-x > 90px { Ov.toast-dismiss(root.tid); } else { drag-x = 0px; }
+            }
+        }
+        moved => { if self.pressed { drag-x = max(0px, self.mouse-x - self.start); } }
+    }
+    card := Rectangle {
+        x: drag-x;
+        y: root.entered && !root.leaving ? 0px : 30px;
+        opacity: root.entered && !root.leaving ? max(0.0, 1.0 - drag-x / 260px) : 0.0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: Theme.radius-card;
+        background: Theme.surface-overlay;
+        border-width: 1px;
+        border-color: Theme.overlay-border;
+        drop-shadow-blur: 32px;
+        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.8 : 0.25);
+        drop-shadow-offset-y: 12px;
+        animate x { duration: swipe.pressed ? 0ms : Theme.d-slide; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        animate y { duration: Theme.d-slide; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        animate opacity { duration: Theme.d-fade; }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 8px;
+            Rectangle {
+                width: 14px;
+                Icon {
+                    source: root.error ? Icons.close : Icons.check;
+                    width: 14px;
+                    height: 14px;
+                    tint: root.error ? Theme.danger : Theme.ok;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+            body := Text { text: root.text; color: Theme.text; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
+            if root.action != "": Rectangle {
+                width: ameas.preferred-width + 30px;
+                Btn { x: 10px; y: (parent.height - self.height) / 2; small: true; label: root.action; clicked => { Ov.toast-action(root.tid); } }
+            }
+        }
+    }
+}
+
+export component ToastHost inherits Rectangle {
+    for t[i] in Ov.toasts: ToastCard {
+        slot: Ov.toasts.length - 1 - i;
+        host-w: parent.width;
+        host-h: parent.height;
+        tid: t.id;
+        text: t.text;
+        action: t.action;
+        error: t.error;
+        leaving: t.leaving;
+    }
+}

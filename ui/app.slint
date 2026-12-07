@@ -1,7 +1,9 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { TerminalSurface, ImeArea } from "terminal.slint";
-export { Theme }
+import { Ov, MenuRow, ToastRow } from "state.slint";
+import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlays.slint";
+export { Theme, Ov, MenuRow, ToastRow }
 
 export component App inherits Window {
     no-frame: false;
@@ -45,4 +47,14 @@ export component App inherits Window {
         ime-textinput: root.ime-textinput;
         ime-area: root.term-ime-area;
     }
+
+    // Overlays sit above everything else, in this order.
+    PopHost { width: parent.width; height: parent.height; }
+    SelectHost { width: parent.width; height: parent.height; }
+    ModalHost {
+        width: parent.width;
+        height: parent.height;
+        if Ov.modal == "confirm": ConfirmModal { }
+    }
+    ToastHost { width: parent.width; height: parent.height; }
 }
