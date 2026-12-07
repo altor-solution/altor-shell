@@ -12,7 +12,7 @@ use altor_shell_core::ssh::{ConnKey, HostId, LostKind, SshTransport, Target, bac
 use altor_shell_core::term::{PtyEvent, Terminal};
 use slint::{Model, ModelRc, VecModel};
 
-use crate::term_view::{Look, TermView};
+use crate::term_view::{CMD, CTRL, Look, Os, SHIFT, TermView};
 use crate::{TabItem, TabsPosition, Tone};
 use crate::text_raster::Fonts;
 
@@ -851,6 +851,15 @@ pub fn sidebar_shown(position: TabsPosition, vault_selected: bool, unfolded: boo
     unfolded && (position == TabsPosition::Sidebar || vault_selected)
 }
 
+/// Whether a key press folds or unfolds the sidebar: Cmd+B on macOS, Ctrl+Shift+B elsewhere. Plain Ctrl+B stays the
+/// shell's (tmux's default prefix, readline's cursor-left), as Ctrl+Shift+C/V leave Ctrl+C/V to it.
+pub fn is_sidebar_shortcut(os: Os, text: &str, mods: i32) -> bool {
+    // Ctrl+B may arrive as the control character it would type.
+    let is_b = matches!(text.chars().next(), Some('b' | 'B' | '\u{2}'));
+    let wanted = if os == Os::Mac { CMD } else { CTRL | SHIFT };
+    is_b && mods & (CMD | CTRL | SHIFT) == wanted
+}
+
 /// Where a dragged tab lands among the others: after every one whose centre lies before the dragged tab's centre.
 fn insertion_index(centre: f32, others: impl Iterator<Item = f32>) -> usize {
     others.filter(|c| *c < centre).count()
@@ -1138,6 +1147,18 @@ mod tests {
         assert!(sidebar_shown(TabsPosition::Top, true, true), "Vault tab selected");
         assert!(!sidebar_shown(TabsPosition::Top, true, false), "Vault tab selected, sidebar folded away");
         assert!(!sidebar_shown(TabsPosition::Top, false, true), "a terminal selected: the toggle has nothing to fold");
+    }
+
+    #[test]
+    fn the_sidebar_shortcut_never_takes_a_key_the_shell_needs() {
+        assert!(is_sidebar_shortcut(Os::Other, "B", CTRL | SHIFT));
+        assert!(is_sidebar_shortcut(Os::Other, "\u{2}", CTRL | SHIFT), "as the control character");
+        assert!(!is_sidebar_shortcut(Os::Other, "b", CTRL), "Ctrl+B is tmux's prefix");
+        assert!(!is_sidebar_shortcut(Os::Other, "\u{2}", CTRL));
+        assert!(!is_sidebar_shortcut(Os::Other, "B", SHIFT));
+        assert!(is_sidebar_shortcut(Os::Mac, "b", CMD));
+        assert!(!is_sidebar_shortcut(Os::Mac, "b", CTRL), "the physical Control key on macOS goes to the shell");
+        assert!(!is_sidebar_shortcut(Os::Mac, "B", CMD | SHIFT));
     }
 
     #[test]

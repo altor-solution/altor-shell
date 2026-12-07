@@ -240,6 +240,31 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
             ui.set_settings_shown(true);
         }
         "terminal" => more_tabs(ctx),
+        // The sidebar slides away a second after launch (the log shows one terminal resize for it), a group folded on
+        // the Hosts page, and the host drawer floating over a page too narrow to sit beside it.
+        "sidebar-hidden" => {
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(1000), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_sidebar_visible(false);
+                }
+            });
+        }
+        "groups-folded" => {
+            vault_page(ui, Page::Hosts);
+            ui.global::<HostsBridge>().invoke_side_toggle("demo-group-production".into());
+        }
+        "drawer-float" => {
+            ui.window().set_size(slint::LogicalSize::new(1180.0, 900.0));
+            // After the window has taken its new size.
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(500), move || {
+                if let Some(ui) = weak.upgrade() {
+                    vault_page(&ui, Page::Hosts);
+                    ui.global::<HostsBridge>().invoke_select_host(HOST_OVH.into());
+                }
+            });
+        }
         "terminal-side" => {
             ui.set_tabs_position(TabsPosition::Sidebar);
             more_tabs(ctx);

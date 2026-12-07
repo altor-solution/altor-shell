@@ -22,19 +22,19 @@ export struct TabItem {
     shortcut: string,
 }
 
-// Windows caption button: 46 x 40, hover fill, danger fill on close.
+// Windows caption button: 46 x 40, hover fill; close turns solid red with a white glyph, as Windows draws it.
 component WinButton inherits Rectangle {
     in property <image> icon;
     in property <length> icon-size: 15px;
     in property <bool> danger;
     callback clicked;
     width: 46px;
-    background: ta.has-hover ? (danger ? Theme.danger-tint : Theme.hover) : transparent;
+    background: ta.has-hover ? (danger ? Theme.close-hover : Theme.hover) : transparent;
     Icon {
         source: icon;
         width: icon-size;
         height: icon-size;
-        tint: ta.has-hover && danger ? Theme.danger : Theme.text;
+        tint: ta.has-hover && danger ? Theme.close-hover-glyph : Theme.text;
     }
     ta := TouchArea {
         clicked => { root.clicked(); }
@@ -102,6 +102,8 @@ export component TitleBar inherits Rectangle {
     in property <bool> tabs-in-sidebar;
     // Why the search text is not a quick-connect address; editing the field clears it.
     in-out property <string> search-error;
+    // A menu, select or dialog is open: a press on the bar is only meant to close it.
+    in property <bool> any-popup;
     // Where the search field sits in the window, for the error shown under it.
     out property <length> search-x: search-box.absolute-position.x;
     out property <length> search-width: search-box.width;
@@ -139,12 +141,20 @@ export component TitleBar inherits Rectangle {
 
     height: Theme.titlebar-height;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    // The click that closed a popup is not the first half of a double-click on the bar.
+    property <bool> popup-just-closed;
+    changed any-popup => { if !self.any-popup { self.popup-just-closed = true; } }
+    Timer {
+        interval: 500ms;
+        running: root.popup-just-closed;
+        triggered => { root.popup-just-closed = false; }
+    }
     // Drag surface first so the controls above take their own clicks.
     TouchArea {
         pointer-event(e) => {
-            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.win-drag(); }
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && !root.any-popup { root.win-drag(); }
         }
-        double-clicked => { root.win-maximize(); }
+        double-clicked => { if !root.any-popup && !root.popup-just-closed { root.win-maximize(); } }
     }
     HorizontalLayout {
         height: parent.height - 1px;
@@ -258,10 +268,10 @@ export component TitleBar inherits Rectangle {
             search-box := Rectangle {
                 y: (parent.height - self.height) / 2;
                 height: 28px;
-                border-radius: Theme.radius-field;
-                background: Theme.field;
+                border-radius: 14px;
+                background: Theme.search-bg;
                 border-width: 1px;
-                border-color: root.search-error != "" ? Theme.danger-tint-border : search.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+                border-color: root.search-error != "" ? Theme.danger-tint-border : search.has-focus ? Theme.accent.with-alpha(0.5) : Theme.search-bd;
                 Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
                 search := TextInput {
                     x: 31px;

@@ -1,5 +1,5 @@
-import { Theme } from "theme.slint";
-import { Icon, IconSlot, Icons, IconButton, ScrollThumb } from "primitives.slint";
+import { Theme, Ease } from "theme.slint";
+import { Icon, IconSlot, Icons, IconButton, ScrollThumb, Collapse, CollapseChevron } from "primitives.slint";
 import { Btn, Badge, Field, Seg, Sw, Card, Note, StatCard, StatusDot, SessionRow, BucketHead, SectionHead, Tone, ToneColor } from "controls.slint";
 import { Ov } from "state.slint";
 
@@ -7,15 +7,17 @@ import { Ov } from "state.slint";
 export struct HostCard { id: string, name: string, sub: string, status-text: string, monogram: string, tint: int, status: Tone, selected: bool }
 
 // One group (or the trailing "Ungrouped" bucket, id "") with its cards.
-export struct HostSection { id: string, name: string, count: string, tint: int, cards: [HostCard] }
+// `folded`: its cards are folded away under the header (they stay in the list so the fold can animate).
+export struct HostSection { id: string, name: string, count: string, tint: int, folded: bool, cards: [HostCard] }
 
 // One candidate parent in the group dialog.
 export struct GroupChoice { id: string, label: string, checked: bool }
 
 export struct StatItem { label: string, value: string, tone: Tone }
 
-// Flat sidebar row: kind 0 is a group bucket, kind 1 a host under it. `depth` is the group's nesting level.
-export struct SideRow { kind: int, id: string, depth: int, name: string, count: string, tint: int, open: bool, avatar: int, sub: string, status-text: string, monogram: string, status: Tone, meta: string, forward: bool, active: bool }
+// Flat sidebar row: kind 0 is a group bucket, kind 1 a host under it. `depth` is the group's nesting level. `folded`:
+// the row sits inside a folded group; it stays in the list, folded to no height, so folding animates.
+export struct SideRow { kind: int, id: string, depth: int, name: string, count: string, tint: int, open: bool, avatar: int, sub: string, status-text: string, monogram: string, status: Tone, meta: string, forward: bool, active: bool, folded: bool }
 
 // Tints chosen in Rust as small integers: avatars 0 slate, 1 orange, 2 pink, 3 accent; group icons cycle 0..3.
 export global HostsStyle {
@@ -278,6 +280,8 @@ component SshTarget inherits Rectangle {
 
 // Right-hand host editor. Esc closes it (or the menu it opened), Ctrl/Cmd+S saves.
 component HostDrawer inherits FocusScope {
+    // Over the list rather than beside it: a shorter, darker shadow lifts it off the cards.
+    in property <bool> floating;
     init => { self.focus(); }
     capture-key-pressed(e) => {
         if e.text == Key.Escape {
@@ -302,9 +306,9 @@ component HostDrawer inherits FocusScope {
     }
     Rectangle {
         background: Theme.drawer-bg;
-        drop-shadow-blur: 48px;
-        drop-shadow-offset-x: -24px;
-        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.4 : 0.12);
+        drop-shadow-blur: root.floating ? 32px : 48px;
+        drop-shadow-offset-x: root.floating ? -12px : -24px;
+        drop-shadow-color: root.floating ? Theme.drawer-float-shadow : Theme.scrim.with-alpha(Theme.dark ? 0.4 : 0.12);
     }
     Rectangle { x: 0px; width: 1px; background: Theme.line; }
     VerticalLayout {
@@ -563,7 +567,10 @@ export component HostsPage inherits Rectangle {
                     spacing: 10px;
                     Rectangle {
                         height: head.preferred-height;
+                        // A click folds the group's cards (the same fold as its sidebar bucket).
                         TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { HostsBridge.side-toggle(sec.id); }
                             pointer-event(e) => {
                                 if Ov.is-menu-press(e) {
                                     Ov.context-menu("group", sec.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -578,6 +585,10 @@ export component HostsPage inherits Rectangle {
                             }
                             Text { text: sec.name; color: Theme.bucket; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
                             Text { text: sec.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
+                            Rectangle {
+                                width: 12px;
+                                CollapseChevron { y: (parent.height - self.height) / 2; open: !sec.folded; }
+                            }
                             Rectangle {
                                 horizontal-stretch: 1;
                                 Rectangle { x: 8px; width: parent.width - 8px; y: parent.height / 2; height: 1px; background: Theme.line; }
@@ -594,7 +605,11 @@ export component HostsPage inherits Rectangle {
                     Rectangle {
                         property <int> c: HostsStyle.cols(self.width, 230px, 10px);
                         property <length> w: (self.width - (c - 1) * 10px) / c;
-                        height: max(0px, ceil(sec.cards.length / c) * 70px - 10px);
+                        // Folds as Collapse does: height and opacity together, clipped, the cards kept.
+                        height: sec.folded ? 0px : max(0px, ceil(sec.cards.length / c) * 70px - 10px);
+                        opacity: sec.folded ? 0.0 : 1.0;
+                        clip: true;
+                        animate height, opacity { duration: Theme.d-slide; easing: Ease.slide; }
                         for card[i] in sec.cards: Rectangle {
                             x: mod(i, parent.c) * (parent.w + 10px);
                             y: floor(i / parent.c) * 70px;
@@ -654,14 +669,24 @@ export component HostsPage inherits Rectangle {
             offset: -fl.content-y;
         }
         }
-        // The drawer slides in from the right: its slot widens while the drawer is laid out at full width from the
-        // slot's left edge, so the part still off screen is cut by the window.
+        // Docked, the drawer slides in from the right: its slot widens while the drawer is laid out at full width from
+        // the slot's left edge, so the part still off screen is cut by the window.
         Rectangle {
-            property <float> p: HostsBridge.ed-open ? 1.0 : 0.0;
-            animate p { duration: Theme.d-drawer; easing: ease-out; }
-            width: Theme.drawer-width * p;
-            if p > 0.001: HostDrawer { x: 0px; width: Theme.drawer-width; height: parent.height; }
+            width: root.docked ? Theme.drawer-width * root.p : 0px;
+            if root.docked && root.p > 0.001: HostDrawer { x: 0px; width: Theme.drawer-width; height: parent.height; }
         }
+    }
+    // Drawer slide, 0 closed to 1 open.
+    property <float> p: HostsBridge.ed-open ? 1.0 : 0.0;
+    animate p { duration: Theme.d-slide; easing: Ease.drawer; }
+    // Room for the list and the drawer side by side; narrower, the drawer floats over the list.
+    property <bool> docked: root.width >= 1000px;
+    // Floating, closed, it waits its own width plus 46px past the right edge, so its shadow is off screen too.
+    if !root.docked && root.p > 0.001: HostDrawer {
+        x: root.width - Theme.drawer-width + (1 - root.p) * (Theme.drawer-width + 46px);
+        width: Theme.drawer-width;
+        height: root.height;
+        floating: true;
     }
 }
 
@@ -742,31 +767,35 @@ export component GroupsList inherits Rectangle {
             content-height: rows.preferred-height;
             rows := VerticalLayout {
                 width: parent.width;
-                spacing: 2px;
-                for item in HostsBridge.side-rows: Rectangle {
-                    height: item.kind == 0 ? 29px : 42px;
-                    if item.kind == 0: Rectangle {
-                        x: item.depth * 12px;
-                        width: parent.width - self.x;
-                        BucketHead {
-                            name: item.name;
-                            count: item.count;
-                            tint: HostsStyle.group-ink(item.tint);
-                            open: item.open;
-                            toggled => { HostsBridge.side-toggle(item.id); }
-                            add => { HostsBridge.new-host(item.id); }
-                            menu(x, y) => { Ov.context-menu("group", item.id, x, y); }
+                // Each row carries the 2px gap under it, so a folded row takes its gap with it.
+                for item in HostsBridge.side-rows: Collapse {
+                    open: !item.folded;
+                    Rectangle {
+                        height: item.kind == 0 ? 29px : 42px;
+                        if item.kind == 0: Rectangle {
+                            x: item.depth * 12px;
+                            width: parent.width - self.x;
+                            BucketHead {
+                                name: item.name;
+                                count: item.count;
+                                tint: HostsStyle.group-ink(item.tint);
+                                open: item.open;
+                                toggled => { HostsBridge.side-toggle(item.id); }
+                                add => { HostsBridge.new-host(item.id); }
+                                menu(x, y) => { Ov.context-menu("group", item.id, x, y); }
+                            }
+                        }
+                        if item.kind == 1: Rectangle {
+                            x: item.depth * 12px;
+                            width: parent.width - self.x;
+                            HostRow {
+                                item: item;
+                                clicked => { HostsBridge.side-click(item.id); }
+                                double-clicked => { HostsBridge.connect-host(item.id); }
+                            }
                         }
                     }
-                    if item.kind == 1: Rectangle {
-                        x: item.depth * 12px;
-                        width: parent.width - self.x;
-                        HostRow {
-                            item: item;
-                            clicked => { HostsBridge.side-click(item.id); }
-                            double-clicked => { HostsBridge.connect-host(item.id); }
-                        }
-                    }
+                    Rectangle { height: 2px; }
                 }
             }
         }

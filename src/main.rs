@@ -32,7 +32,7 @@ use app_ctx::AppCtx;
 use ssh_session::SshSession;
 use overlay::Item;
 use tabs::{Active, TabId, Tabs};
-use term_view::{InputPrefs, Look, TermView, ViewEvent};
+use term_view::{InputPrefs, Look, Os, TermView, ViewEvent};
 
 slint::include_modules!();
 
@@ -114,6 +114,8 @@ fn main() -> Result<(), slint::PlatformError> {
         core_settings::TabsPosition::Top => TabsPosition::Top,
         core_settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
     });
+    ui.set_sidebar_visible(settings.sidebar_visible);
+    ui.on_is_sidebar_shortcut(|text, mods| tabs::is_sidebar_shortcut(Os::CURRENT, &text, mods));
     overlay::install(&ui);
     wire_window(&ui);
 
@@ -409,6 +411,11 @@ fn wire(ui: &App, shared: &Shared) {
     ui.on_term_resized({
         let (shared, push) = (shared.clone(), push.clone());
         move |w, h, scale| {
+            // Lets a harness run count shell resizes (one per sidebar slide, not one per frame).
+            #[cfg(debug_assertions)]
+            if screenshot_harness::active() {
+                eprintln!("term-resized {w:.1}x{h:.1}");
+            }
             shared.surface.set(Some((w, h, scale)));
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.resize(w, h, scale);

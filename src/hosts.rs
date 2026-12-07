@@ -262,6 +262,42 @@ fn parent_candidates(groups: &[GroupRec], id: &str) -> Vec<(usize, usize)> {
     tree.order().into_iter().filter(|(_, i)| !banned.contains(i)).collect()
 }
 
+/// Fold state of each group listed in tree order (depth, index), `open` telling whether a group itself is unfolded:
+/// whether its sidebar bucket is folded away (it sits inside a folded group), and whether its hosts are (that, or the
+/// group itself is folded). Folded rows stay in the list so the fold can animate.
+fn fold_states(order: &[(usize, usize)], open: impl Fn(usize) -> bool) -> Vec<(bool, bool)> {
+    let mut folded_at: Option<usize> = None;
+    order
+        .iter()
+        .map(|&(depth, i)| {
+            if folded_at.is_some_and(|d| depth <= d) {
+                folded_at = None;
+            }
+            let inside_folded = folded_at.is_some();
+            if !inside_folded && !open(i) {
+                folded_at = Some(depth);
+            }
+            (inside_folded, inside_folded || !open(i))
+        })
+        .collect()
+}
+
+/// Puts `rows` on screen through `set`, or, when `current` already lists the same items in the same order, writes the
+/// changed rows into it: the rows on screen are kept, so a fold animates instead of the list being redrawn.
+fn update_rows<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>, same: impl Fn(&T, &T) -> bool, set: impl FnOnce(ModelRc<T>)) {
+    if let Some(model) = current.as_any().downcast_ref::<VecModel<T>>() {
+        if model.row_count() == rows.len() && rows.iter().enumerate().all(|(k, r)| model.row_data(k).is_some_and(|old| same(&old, r))) {
+            for (k, r) in rows.into_iter().enumerate() {
+                if model.row_data(k).as_ref() != Some(&r) {
+                    model.set_row_data(k, r);
+                }
+            }
+            return;
+        }
+    }
+    set(ModelRc::new(VecModel::from(rows)));
+}
+
 /// "Parent / Child" path of a group, for section titles.
 fn group_path(groups: &[GroupRec], i: usize) -> String {
     let index: HashMap<&str, usize> = groups.iter().enumerate().map(|(k, g)| (g.id.as_str(), k)).collect();
@@ -461,6 +497,7 @@ fn rebuild(ctx: &Rc<AppCtx>) {
             name: group_path(&groups, i).into(),
             count: members.len().to_string().into(),
             tint: tint_of[&i] as i32,
+            folded: !filtering && collapsed.contains(&groups[i].id),
             cards: ModelRc::new(VecModel::from(members.iter().map(|h| card(h)).collect::<Vec<_>>())),
         });
     }
@@ -471,11 +508,12 @@ fn rebuild(ctx: &Rc<AppCtx>) {
             name: "Ungrouped".into(),
             count: loose.len().to_string().into(),
             tint: 0,
+            folded: !filtering && collapsed.contains(""),
             cards: ModelRc::new(VecModel::from(loose.iter().map(|h| card(h)).collect::<Vec<_>>())),
         });
     }
     let shown = sections.iter().map(|s| s.cards.row_count()).sum::<usize>();
-    bridge.set_sections(ModelRc::new(VecModel::from(sections)));
+    update_rows(bridge.get_sections(), sections, |a, b| a.id == b.id, |m| bridge.set_sections(m));
     bridge.set_empty_text(
         if hosts.is_empty() {
             "No hosts yet. Add one with New host.".to_string()
@@ -503,7 +541,7 @@ fn rebuild(ctx: &Rc<AppCtx>) {
 
     // Sidebar.
     let mut rows: Vec<SideRow> = Vec::new();
-    let host_row = |h: &HostRec, depth: usize| {
+    let host_row = |h: &HostRec, depth: usize, folded: bool| {
         let (monogram, avatar_tint) = avatar(&h.os, &h.label);
         let (tone, text) = status_look(status.get(h.id.as_str()).copied());
         SideRow {
@@ -523,9 +561,10 @@ fn rebuild(ctx: &Rc<AppCtx>) {
             meta: "".into(),
             forward: badges.get(&h.id).is_some_and(|b| b.running),
             active: false,
+            folded,
         }
     };
-    let bucket = |id: &str, name: &str, depth: usize, count: usize, tint: usize, open: bool| SideRow {
+    let bucket = |id: &str, name: &str, depth: usize, count: usize, tint: usize, open: bool, folded: bool| SideRow {
         kind: 0,
         id: id.into(),
         depth: depth as i32,
@@ -541,37 +580,26 @@ fn rebuild(ctx: &Rc<AppCtx>) {
         meta: "".into(),
         forward: false,
         active: false,
+        folded,
     };
     // Hosts under a group, counting subgroups when the search is on so a group with matches below it stays visible.
     let below = |i: usize| -> usize { tree.subtree(i).iter().map(|&j| hosts_in(&hosts, &known, Some(&groups[j].id), &query).len()).sum() };
-    let mut skip_below: Option<usize> = None;
-    for &(depth, i) in &order {
-        if let Some(d) = skip_below {
-            if depth > d {
-                continue;
-            }
-            skip_below = None;
-        }
+    let open = |i: usize| filtering || !collapsed.contains(&groups[i].id);
+    let folds = fold_states(&order, open);
+    for (&(depth, i), &(bucket_folded, hosts_folded)) in order.iter().zip(&folds) {
         let members = hosts_in(&hosts, &known, Some(&groups[i].id), &query);
         if filtering && below(i) == 0 {
             continue;
         }
-        let open = filtering || !collapsed.contains(&groups[i].id);
-        rows.push(bucket(&groups[i].id, &groups[i].name, depth, members.len(), tint_of[&i], open));
-        if open {
-            rows.extend(members.iter().map(|h| host_row(h, depth)));
-        } else {
-            skip_below = Some(depth);
-        }
+        rows.push(bucket(&groups[i].id, &groups[i].name, depth, members.len(), tint_of[&i], open(i), bucket_folded));
+        rows.extend(members.iter().map(|h| host_row(h, depth, hosts_folded)));
     }
     if !loose.is_empty() {
         let open = filtering || !collapsed.contains("");
-        rows.push(bucket("", "Ungrouped", 0, loose.len(), 0, open));
-        if open {
-            rows.extend(loose.iter().map(|h| host_row(h, 0)));
-        }
+        rows.push(bucket("", "Ungrouped", 0, loose.len(), 0, open, false));
+        rows.extend(loose.iter().map(|h| host_row(h, 0, !open)));
     }
-    bridge.set_side_rows(ModelRc::new(VecModel::from(rows)));
+    update_rows(bridge.get_side_rows(), rows, |a, b| a.kind == b.kind && a.id == b.id, |m| bridge.set_side_rows(m));
     bridge.set_side_summary(format!("{} · {} hosts", groups.len(), hosts.len()).into());
     nav.set_hosts_count(hosts.len().to_string().into());
 
@@ -1646,6 +1674,19 @@ mod tests {
         let groups = vec![group("b", "Beta", None), group("a", "alpha", None), group("a1", "Zed", Some("a")), group("a2", "Apple", Some("a"))];
         let names: Vec<(usize, &str)> = build_tree(&groups).order().into_iter().map(|(d, i)| (d, groups[i].name.as_str())).collect();
         assert_eq!(names, vec![(0, "alpha"), (1, "Apple"), (1, "Zed"), (0, "Beta")]);
+    }
+
+    #[test]
+    fn folding_a_group_folds_its_hosts_and_subgroups_and_nothing_after_it() {
+        // alpha > (Apple > Pip), Beta
+        let groups = vec![group("a", "alpha", None), group("a1", "Apple", Some("a")), group("a1x", "Pip", Some("a1")), group("b", "Beta", None)];
+        let order = build_tree(&groups).order();
+        let folds = |closed: &[&str]| -> Vec<(bool, bool)> { fold_states(&order, |i| !closed.contains(&groups[i].id.as_str())) };
+        assert_eq!(folds(&[]), vec![(false, false); 4]);
+        assert_eq!(folds(&["a"]), vec![(false, true), (true, true), (true, true), (false, false)]);
+        assert_eq!(folds(&["a1"]), vec![(false, false), (false, true), (true, true), (false, false)]);
+        // A subgroup keeps its own fold while its parent is folded: unfolding the parent shows it still folded.
+        assert_eq!(folds(&["a", "a1"]), vec![(false, true), (true, true), (true, true), (false, false)]);
     }
 
     #[test]
