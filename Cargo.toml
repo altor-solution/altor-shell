@@ -26,6 +26,20 @@ objc2-foundation = { workspace = true }
 [build-dependencies]
 slint-build = { workspace = true }
 
+# Installers: `cargo packager --release` (cargo-packager 0.11.8). "wix" is the MSI format. The default list is
+# what a Windows host builds (dmg is skipped there with a warning). cargo-packager does not skip "app" or "nsis"
+# by host, so macOS passes `--formats app,dmg` explicitly, as release.yml does on each runner.
+[package.metadata.packager]
+product-name = "altor-shell"
+identifier = "dev.altor.shell"
+formats = ["wix", "nsis", "dmg"]
+# Placeholder artwork; replace before the first public release (see README).
+icons = ["assets/icons/app-icon.png", "assets/icons/app-icon.ico", "assets/icons/app-icon.icns"]
+# Fonts are compiled in; the only shipped file is the generated licence list, next to the executable
+# (Windows) or in Contents/Resources (macOS). The hook regenerates it so packages never carry a stale copy.
+before-packaging-command = "cargo about generate about.hbs -o THIRD-PARTY-NOTICES.html"
+resources = ["THIRD-PARTY-NOTICES.html"]
+
 [workspace]
 members = [".", "core", "proto", "server"]
 resolver = "3"

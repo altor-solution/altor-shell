@@ -51,6 +51,28 @@ fn app_mode(ui: &App, choice: AppTheme) -> ThemeMode {
     }
 }
 
+/// The generated licence list the installers ship: next to the executable on Windows, in the bundle's Resources
+/// on macOS.
+const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.html";
+
+/// Opens the shipped third-party notices with the system's default handler (a browser, for HTML).
+fn open_notices() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("the app's folder is unknown")?;
+    let path = [dir.join(NOTICES_FILE), dir.join("../Resources").join(NOTICES_FILE)]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("{NOTICES_FILE} is not installed with this build"))?;
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener).arg(&path).spawn().map(drop).map_err(|e| e.to_string())
+}
+
 /// What the callbacks share: the tabs, the SSH session, whether the terminal has keyboard focus, the last
 /// rectangle the input method's candidate window was anchored to, and the terminal surface's last size and scale.
 #[derive(Clone)]
@@ -157,6 +179,11 @@ fn main() -> Result<(), slint::PlatformError> {
     let boot_font = settings.font_family.clone();
     let prefs = settings::Store::new(settings, path.clone(), vault.clone());
     let _follow_os = settings::install(&ui, &shared, prefs.clone());
+    ui.global::<Prefs>().on_open_notices(|| {
+        if let Err(e) = open_notices() {
+            overlay::toast_error(&format!("Could not open the third-party notices: {e}"));
+        }
+    });
 
     hosts::install(&ctx);
     keychain::install(&ctx);

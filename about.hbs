@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <title>Altor Shell - third-party notices</title>
+    <style>
+        @media (prefers-color-scheme: dark) {
+            body { background: #1f1f1f; color: #f3f3f3; }
+            a { color: #60cdff; }
+        }
+        .container { font-family: sans-serif; max-width: 800px; margin: 0 auto; padding: 0 16px; }
+        .intro { text-align: center; }
+        .licenses-list { list-style-type: none; margin: 0; padding: 0; }
+        .license-used-by { margin-top: -10px; }
+        .license-text { max-height: 200px; overflow-y: scroll; white-space: pre-wrap; }
+    </style>
+</head>
+
+<body>
+    <main class="container">
+        <div class="intro">
+            <h1>Third-party notices</h1>
+            <p>Altor Shell and altor-server are MIT-licensed and include the Rust crates listed below.
+                The bundled fonts (JetBrains Mono, Geist Mono; SIL Open Font License 1.1) and the
+                Slint attribution are covered in the NOTICE file shipped with the source.</p>
+        </div>
+
+        <h2>Overview of licenses</h2>
+        <ul class="licenses-overview">
+            {{#each overview}}
+            <li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+            {{/each}}
+        </ul>
+
+        <h2>License texts</h2>
+        <ul class="licenses-list">
+            {{#each licenses}}
+            <li class="license">
+                <h3 id="{{id}}">{{name}}</h3>
+                <h4>Used by:</h4>
+                <ul class="license-used-by">
+                    {{#each used_by}}
+                    <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+                    {{/each}}
+                </ul>
+                <pre class="license-text">{{text}}</pre>
+            </li>
+            {{/each}}
+        </ul>
+    </main>
+</body>
+
+</html>

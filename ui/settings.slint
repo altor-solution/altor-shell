@@ -35,6 +35,8 @@ export global Prefs {
     // Security: open the change-password dialog; keep or forget the vault key in the OS keychain.
     callback change-password();
     callback remember-picked(bool);
+    // About: open the third-party licence list shipped with the app.
+    callback open-notices();
 
     // Sync. The switch and the two fields are edited here; src/vault_ui.rs fills in the status.
     in-out property <bool> sync-enabled;
@@ -641,8 +643,22 @@ export component SettingsPage inherits Rectangle {
                                 alignment: center;
                                 horizontal-stretch: 1;
                                 spacing: 2px;
-                                Text { text: "Altor Shell " + Prefs.version; color: Theme.text; font-size: 14px; font-weight: 600; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 6px;
+                                    Text { text: "Altor Shell"; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                                    Text { text: Prefs.version; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                }
                                 Text { text: "MIT License · open source"; color: Theme.muted; font-size: 12px; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    kind: 3;
+                                    small: true;
+                                    label: "Third-party notices";
+                                    clicked => { Prefs.open-notices(); }
+                                }
                             }
                             AboutSlint { width: 160px; height: 64px; }
                         }
