@@ -1,0 +1,458 @@
+import { AboutSlint } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Ov } from "state.slint";
+import { Icon, Icons, ScrollThumb } from "primitives.slint";
+import { PillTab, Sw, Seg } from "controls.slint";
+
+// A terminal theme the settings page offers: its name and the colour of its swatch.
+export struct ThemeChip { name: string, swatch: color }
+
+// Settings state shared with src/settings.rs: the page reads and edits these, the callbacks report each change.
+export global Prefs {
+    in-out property <bool> tabs-sidebar;
+    // 0 dark, 1 light, 2 system.
+    in-out property <int> app-theme;
+    in-out property <string> font-family: "JetBrains Mono (bundled)";
+    in-out property <int> font-size: 13;
+    in-out property <string> terminal-theme;
+    in property <[ThemeChip]> themes;
+    in-out property <bool> select-to-copy;
+    in-out property <bool> right-click-paste;
+    in-out property <bool> confirm-paste;
+    in-out property <bool> option-as-alt;
+    in property <bool> show-option-as-alt;
+    in property <string> version;
+
+    callback tabs-sidebar-picked(bool);
+    callback app-theme-picked(int);
+    // The font list is about to open: fill Ov.sel-options.
+    callback font-open();
+    callback font-size-picked(int);
+    callback terminal-theme-picked(string);
+    callback toggle-picked(string, bool);
+}
+
+// Select trigger: shows `label` and opens the shared select list under it.
+export component Sel inherits Rectangle {
+    in property <string> sid;
+    in property <string> label;
+    callback open();
+    width: 240px;
+    height: 28px;
+    border-radius: Theme.radius-control;
+    border-width: 1px;
+    border-color: Ov.sel-open && Ov.sel-id == root.sid ? Theme.accent : Theme.control-border;
+    background: ta.has-hover ? Theme.control.mix(Theme.hover, 0.8) : Theme.control;
+    animate background { duration: Theme.d-hover; }
+    Text { x: 10px; width: parent.width - 36px; height: parent.height; text: root.label; color: Theme.text; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
+    Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 14px; height: 14px; tint: Theme.muted; }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.open();
+            Ov.sel-x = root.absolute-position.x;
+            Ov.sel-y = root.absolute-position.y;
+            Ov.sel-w = root.width;
+            Ov.sel-id = root.sid;
+            Ov.sel-query = "";
+            Ov.sel-open = true;
+        }
+    }
+}
+
+// A number between lo and hi with a button on each side.
+export component Stepper inherits Rectangle {
+    in-out property <int> value;
+    in property <int> lo: 8;
+    in property <int> hi: 32;
+    callback changed(int);
+    width: 28px + 4px + 28px + 4px + 28px;
+    height: 28px;
+    HorizontalLayout {
+        spacing: 4px;
+        Rectangle {
+            width: 28px;
+            border-radius: Theme.radius-control;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            background: dn.has-hover ? Theme.control.mix(Theme.hover, 0.8) : Theme.control;
+            Text { text: "−"; color: Theme.text; font-size: Theme.font-lg; horizontal-alignment: center; vertical-alignment: center; }
+            dn := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Smaller";
+                clicked => {
+                    root.value = max(root.lo, root.value - 1);
+                    root.changed(root.value);
+                }
+            }
+        }
+        Text { width: 28px; text: root.value; color: Theme.text; font-size: Theme.font-md; horizontal-alignment: center; vertical-alignment: center; }
+        Rectangle {
+            width: 28px;
+            border-radius: Theme.radius-control;
+            border-width: 1px;
+            border-color: Theme.control-border;
+            background: up.has-hover ? Theme.control.mix(Theme.hover, 0.8) : Theme.control;
+            Text { text: "+"; color: Theme.text; font-size: Theme.font-lg; horizontal-alignment: center; vertical-alignment: center; }
+            up := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Larger";
+                clicked => {
+                    root.value = min(root.hi, root.value + 1);
+                    root.changed(root.value);
+                }
+            }
+        }
+    }
+}
+
+// One row of a group: label (and help text) on the left, the control(s) on the right.
+export component SetRow inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    // A divider line above the row.
+    in property <bool> rule;
+    height: max(44px, line.preferred-height);
+    if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    line := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            horizontal-stretch: 1;
+            Text { text: root.label; color: Theme.text; font-size: Theme.font-md; wrap: word-wrap; }
+            if root.tip != "": Text { text: root.tip; color: Theme.dim; font-size: 11.5px; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            @children
+        }
+    }
+}
+
+// A SetRow whose control is a switch.
+component ToggleRow inherits SetRow {
+    in-out property <bool> on <=> sw.on;
+    callback toggled(bool);
+    sw := Sw { toggled(v) => { root.toggled(v); } }
+}
+
+// A titled group card holding SetRows.
+export component SetSection inherits VerticalLayout {
+    in property <string> title;
+    spacing: 8px;
+    max-width: 760px;
+    Text { text: root.title; color: Theme.muted; font-size: 12px; font-weight: 600; }
+    Rectangle {
+        height: rows.preferred-height + 2px;
+        border-radius: Theme.radius-group;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.card;
+        rows := VerticalLayout {
+            padding-top: 1px;
+            padding-bottom: 1px;
+            @children
+        }
+    }
+}
+
+// A small picture of the shell with the terminals listed on top or in the sidebar, as a choice.
+component TabsTile inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    // The preview lists the terminals in the sidebar instead of the title bar.
+    in property <bool> sidebar;
+    callback clicked();
+    width: 168px;
+    height: 8px + 84px + 8px + 16px + 8px;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : Theme.control-border;
+    background: root.selected ? Theme.accent.with-alpha(0.1) : ta.has-hover ? Theme.hover : Theme.card;
+    animate background { duration: Theme.d-hover; }
+    // Preview.
+    Rectangle {
+        x: 8px;
+        y: 8px;
+        width: parent.width - 16px - 2px;
+        height: 84px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.app-bg;
+        clip: true;
+        Rectangle { y: 16px; height: 1px; background: Theme.line; }
+        if !root.sidebar: HorizontalLayout {
+            x: 6px;
+            height: 17px;
+            spacing: 4px;
+            alignment: start;
+            padding-top: 4px;
+            padding-bottom: 4px;
+            Rectangle { width: 14px; border-radius: 3px; background: Theme.text.with-alpha(0.08); }
+            Rectangle { width: 22px; border-radius: 3px; background: Theme.text.with-alpha(0.22); }
+            Rectangle { width: 18px; border-radius: 3px; background: Theme.text.with-alpha(0.08); }
+            Rectangle { width: 14px; border-radius: 3px; background: Theme.text.with-alpha(0.08); }
+        }
+        Rectangle { x: 40px; y: 17px; width: 1px; background: Theme.line; }
+        VerticalLayout {
+            x: 5px;
+            y: 17px + 8px;
+            width: 30px;
+            spacing: 5px;
+            alignment: start;
+            Rectangle { height: 4px; border-radius: 2px; background: Theme.accent; }
+            Rectangle { height: 4px; width: 80%; border-radius: 2px; background: Theme.text.with-alpha(0.16); }
+            Rectangle { height: 4px; width: 90%; border-radius: 2px; background: Theme.text.with-alpha(0.16); }
+            Rectangle { height: 4px; width: 70%; border-radius: 2px; background: Theme.text.with-alpha(0.16); }
+            if root.sidebar: Rectangle { height: 1px; background: Theme.line; }
+            if root.sidebar: Rectangle { height: 8px; border-radius: 2px; background: Theme.text.with-alpha(0.22); }
+            if root.sidebar: Rectangle { height: 8px; border-radius: 2px; background: Theme.text.with-alpha(0.08); }
+            if root.sidebar: Rectangle { height: 8px; border-radius: 2px; background: Theme.text.with-alpha(0.08); }
+        }
+        Rectangle { x: 46px; y: 17px + 6px; width: parent.width - 46px - 6px; height: parent.height - 17px - 12px - 2px; border-radius: 3px; background: Theme.code-bg; }
+    }
+    HorizontalLayout {
+        x: 8px;
+        y: 8px + 84px + 8px;
+        height: 16px;
+        spacing: 6px;
+        alignment: start;
+        if root.selected: Rectangle {
+            width: 7px;
+            Rectangle { y: (parent.height - self.height) / 2; width: 7px; height: 7px; border-radius: 4px; background: Theme.accent; }
+        }
+        Text { text: root.label; color: Theme.text; font-size: 12.5px; vertical-alignment: center; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: radio-button;
+        accessible-label: root.label;
+        accessible-checked: root.selected;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A group card with one muted line, for sections whose controls arrive later.
+component EmptySection inherits SetSection {
+    Rectangle {
+        height: 44px;
+        Text { x: 16px; width: parent.width - 32px; height: parent.height; text: "Not available yet."; color: Theme.muted; font-size: Theme.font-md; vertical-alignment: center; }
+    }
+}
+
+// The page: title, section pills that scroll to their section, and the sections.
+export component SettingsPage inherits Rectangle {
+    // The pill last picked.
+    in-out property <int> section;
+    property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About"];
+    property <[length]> tops: [appearance.y, terminal.y, sync.y, security.y, about.y];
+    background: Theme.app-bg;
+    VerticalLayout {
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 24px;
+        spacing: 18px;
+        Text { text: "Settings"; color: Theme.text; font-size: 22px; font-weight: 600; }
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            for name[i] in root.names: PillTab {
+                text: name;
+                active: i == root.section;
+                idle-color: Theme.muted;
+                clicked => {
+                    root.section = i;
+                    flick.content-y = -min(root.tops[i], max(0px, flick.content-height - flick.height));
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            flick := Flickable {
+                width: parent.width;
+                height: parent.height;
+                content-height: col.preferred-height;
+                col := VerticalLayout {
+                    width: flick.width;
+                    padding-right: 12px;
+                    padding-bottom: 24px;
+                    spacing: 18px;
+                    alignment: start;
+                    appearance := SetSection {
+                        title: "Appearance";
+                        SetRow {
+                            label: "Terminal tabs";
+                            tip: "Where open terminals are listed. The vault menu always stays in the sidebar.";
+                            HorizontalLayout {
+                                spacing: 10px;
+                                TabsTile {
+                                    label: "Top bar";
+                                    selected: !Prefs.tabs-sidebar;
+                                    clicked => {
+                                        Prefs.tabs-sidebar = false;
+                                        Prefs.tabs-sidebar-picked(false);
+                                    }
+                                }
+                                TabsTile {
+                                    label: "Sidebar";
+                                    sidebar: true;
+                                    selected: Prefs.tabs-sidebar;
+                                    clicked => {
+                                        Prefs.tabs-sidebar = true;
+                                        Prefs.tabs-sidebar-picked(true);
+                                    }
+                                }
+                            }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Theme";
+                            Seg {
+                                compact: true;
+                                items: ["Dark", "Light", "System"];
+                                current <=> Prefs.app-theme;
+                                selected(i) => { Prefs.app-theme-picked(i); }
+                            }
+                        }
+                    }
+                    terminal := SetSection {
+                        title: "Terminal";
+                        SetRow {
+                            label: "Font";
+                            tip: "A new font applies the next time Altor Shell starts.";
+                            Sel {
+                                sid: "font";
+                                label: Prefs.font-family;
+                                open => { Prefs.font-open(); }
+                            }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Text size";
+                            Stepper {
+                                value <=> Prefs.font-size;
+                                changed(v) => { Prefs.font-size-picked(v); }
+                            }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Theme";
+                            HorizontalLayout {
+                                spacing: 6px;
+                                for t in Prefs.themes: Rectangle {
+                                    property <bool> on: t.name == Prefs.terminal-theme;
+                                    height: 28px;
+                                    width: chip.preferred-width;
+                                    border-radius: Theme.radius-pill;
+                                    border-width: 1px;
+                                    border-color: on ? Theme.accent.with-alpha(0.45) : Theme.line;
+                                    background: on ? Theme.accent.with-alpha(0.1) : cta.has-hover ? Theme.hover : transparent;
+                                    animate background { duration: Theme.d-hover; }
+                                    chip := HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 6px;
+                                        Rectangle {
+                                            width: 12px;
+                                            Rectangle {
+                                                y: (parent.height - self.height) / 2;
+                                                width: 12px;
+                                                height: 12px;
+                                                border-radius: 3px;
+                                                background: t.swatch;
+                                                border-width: 1px;
+                                                border-color: Theme.control-border;
+                                            }
+                                        }
+                                        Text { text: t.name; color: on ? Theme.text : Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                                    }
+                                    cta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        accessible-role: radio-button;
+                                        accessible-label: t.name;
+                                        accessible-checked: on;
+                                        clicked => {
+                                            Prefs.terminal-theme = t.name;
+                                            Prefs.terminal-theme-picked(t.name);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ToggleRow {
+                            rule: true;
+                            label: "Select text to copy";
+                            on <=> Prefs.select-to-copy;
+                            toggled(v) => { Prefs.toggle-picked("select_to_copy", v); }
+                        }
+                        ToggleRow {
+                            rule: true;
+                            label: "Right-click to paste";
+                            on <=> Prefs.right-click-paste;
+                            toggled(v) => { Prefs.toggle-picked("right_click_paste", v); }
+                        }
+                        ToggleRow {
+                            rule: true;
+                            label: "Confirm before pasting several lines";
+                            on <=> Prefs.confirm-paste;
+                            toggled(v) => { Prefs.toggle-picked("confirm_multiline_paste", v); }
+                        }
+                        if Prefs.show-option-as-alt: ToggleRow {
+                            rule: true;
+                            label: "Use Option as Alt";
+                            on <=> Prefs.option-as-alt;
+                            toggled(v) => { Prefs.toggle-picked("option_as_alt", v); }
+                        }
+                    }
+                    sync := EmptySection { title: "Sync"; }
+                    security := EmptySection { title: "Security"; }
+                    about := Rectangle {
+                        max-width: 760px;
+                        height: card.preferred-height;
+                        border-radius: Theme.radius-group;
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        background: Theme.card-raised;
+                        card := HorizontalLayout {
+                            padding: 14px;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 14px;
+                            Rectangle {
+                                width: 38px;
+                                height: 38px;
+                                border-radius: 10px;
+                                background: @linear-gradient(135deg, Theme.accent 0%, Theme.violet 100%);
+                                Text { text: "AS"; color: Theme.on-accent; font-size: Theme.font-md; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: "Altor Shell " + Prefs.version; color: Theme.text; font-size: 14px; font-weight: 600; }
+                                Text { text: "MIT License · open source"; color: Theme.muted; font-size: 12px; }
+                            }
+                            AboutSlint { width: 160px; height: 64px; }
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - 8px;
+                height: parent.height;
+                viewport: flick.height;
+                content: flick.content-height;
+                offset: -flick.content-y;
+            }
+        }
+    }
+}

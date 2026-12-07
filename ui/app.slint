@@ -1,5 +1,241 @@
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { TerminalSurface, TermStatusBar, ImeArea } from "terminal.slint";
+import { Ov, MenuRow, ToastRow } from "state.slint";
+import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlays.slint";
+import { TitleBar, TabItem } from "titlebar.slint";
+import { Sidebar } from "sidebar.slint";
+import { SettingsPage, Prefs, ThemeChip } from "settings.slint";
+export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip }
+
+// Where the open terminals are listed.
+export enum TabsPosition { top, sidebar }
+
+// What the content area shows until the vault pages exist.
+component VaultPlaceholder inherits Rectangle {
+    VerticalLayout {
+        alignment: center;
+        spacing: 6px;
+        Text { text: "Vault"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; horizontal-alignment: center; }
+        Text { text: "Hosts, keys and sync are not available yet."; color: Theme.muted; font-size: Theme.font-md; horizontal-alignment: center; }
+    }
+}
+
+// Invisible strip along a window edge that starts a system resize.
+component ResizeEdge inherits TouchArea {
+    in property <int> dir;
+    callback resize(int);
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.resize(root.dir); }
+    }
+}
+
 export component App inherits Window {
+    // Windows draws its own chrome (no system frame); macOS keeps the system frame under a transparent title bar.
+    in property <bool> frameless;
+    no-frame: root.frameless;
     title: "altor-shell";
     min-width: 900px;
     min-height: 560px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    background: Theme.app-bg;
+    default-font-family: Theme.sans;
+    default-font-size: Theme.font-md;
+
+    // macOS modifier mapping for the terminal (see TerminalSurface.apple).
+    in property <bool> apple;
+    in property <image> term-frame;
+    // The strip under the terminal.
+    in property <string> term-endpoint;
+    in property <string> term-size;
+    in property <string> term-forward;
+    in property <bool> term-composing;
+    in property <string> term-hint;
+    callback term-key <=> term.key;
+    callback term-pointer <=> term.pointer;
+    callback term-wheel <=> term.wheel;
+    callback term-resized <=> term.resized;
+    // Input method routing (see TerminalSurface.ime-textinput).
+    in property <bool> ime-textinput;
+    in property <ImeArea> term-ime-area;
+    out property <length> term-x: term.origin-x;
+    out property <length> term-y: term.origin-y;
+    callback term-focus-changed <=> term.focus-changed;
+    callback term-capture-key <=> term.capture-key;
+    callback term-ime-preedit <=> term.ime-preedit;
+    callback term-ime-commit <=> term.ime-commit;
+
+    // Open terminals, one row each, shown as title-bar pills or sidebar rows depending on tabs-position.
+    in property <[TabItem]> tabs;
+    in property <TabsPosition> tabs-position: TabsPosition.top;
+    // The content area shows the vault instead of a terminal.
+    in property <bool> vault-shown;
+    in-out property <bool> sidebar-visible: true;
+    // The Settings page fills the content area (the footer gear opens it, any tab or the Vault pill leaves it).
+    in-out property <bool> settings-shown;
+    callback tab-press(int, length);
+    callback tab-move(length);
+    callback tab-release();
+    callback tab-extent(int, length, length);
+    callback tab-close(int);
+    callback tab-rename(int, string);
+    callback new-menu(length, length);
+    callback show-vault();
+    callback toggle-theme <=> titlebar.toggle-theme;
+    // Ctrl+N / Cmd+N: show terminal N (1-based).
+    callback activate-nth(int);
+    callback search-edited <=> titlebar.search-edited;
+    callback search-accepted <=> titlebar.search-accepted;
+    callback win-drag();
+    callback win-minimize();
+    callback win-maximize();
+    callback win-close();
+    callback win-resize(int);
+
+    public function focus-terminal() {
+        if !root.vault-shown && !root.settings-shown { term.focus(); }
+    }
+
+    // Std widgets (scrollbars, list) follow the app's own light/dark switch.
+    property <bool> dark: Theme.dark;
+    changed dark => { Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light; }
+
+    forward-focus: term;
+    // App shortcuts, taken before the focused element (the terminal included) sees the key. On macOS Slint reports
+    // Command as `control`.
+    shortcuts := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
+                if e.text.character-count == 1 && e.text.is-float() && e.text != "0" {
+                    root.settings-shown = false;
+                    root.activate-nth(e.text.to-float());
+                    root.focus-terminal();
+                    return accept;
+                }
+                // Ctrl+K may arrive as the control character it would type.
+                if e.text == "k" || e.text == "K" || e.text == "\u{b}" {
+                    titlebar.focus-search();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+        VerticalLayout {
+            titlebar := TitleBar {
+                tabs: root.tabs;
+                tabs-visible: root.tabs-position == TabsPosition.top;
+                vault-shown: root.vault-shown || root.settings-shown;
+                show-theme-toggle: true;
+                apple: root.apple;
+                caption-buttons: root.frameless;
+                toggle-sidebar => { root.sidebar-visible = !root.sidebar-visible; }
+                show-vault => {
+                    root.settings-shown = false;
+                    root.show-vault();
+                    shortcuts.focus();
+                }
+                tab-press(id, pos) => {
+                    root.settings-shown = false;
+                    root.tab-press(id, pos);
+                }
+                tab-move(pos) => { root.tab-move(pos); }
+                tab-release => {
+                    root.tab-release();
+                    root.focus-terminal();
+                }
+                tab-extent(id, start, size) => { root.tab-extent(id, start, size); }
+                tab-close(id) => {
+                    root.tab-close(id);
+                    if root.vault-shown || root.settings-shown { shortcuts.focus(); }
+                }
+                tab-rename(id, text) => { root.tab-rename(id, text); }
+                new-menu(x, y) => { root.new-menu(x, y); }
+                editing-done => { root.focus-terminal(); }
+                win-drag => { root.win-drag(); }
+                win-minimize => { root.win-minimize(); }
+                win-maximize => { root.win-maximize(); }
+                win-close => { root.win-close(); }
+            }
+            HorizontalLayout {
+                if root.sidebar-visible: Sidebar {
+                    tabs: root.tabs;
+                    tabs-visible: root.tabs-position == TabsPosition.sidebar;
+                    settings-enabled: true;
+                    settings-active: root.settings-shown;
+                    settings => {
+                        root.settings-shown = true;
+                        shortcuts.focus();
+                    }
+                    tab-press(id, pos) => {
+                        root.settings-shown = false;
+                        root.tab-press(id, pos);
+                    }
+                    tab-move(pos) => { root.tab-move(pos); }
+                    tab-release => {
+                        root.tab-release();
+                        root.focus-terminal();
+                    }
+                    tab-extent(id, start, size) => { root.tab-extent(id, start, size); }
+                    tab-close(id) => {
+                        root.tab-close(id);
+                        if root.vault-shown || root.settings-shown { shortcuts.focus(); }
+                    }
+                    tab-rename(id, text) => { root.tab-rename(id, text); }
+                    new-menu(x, y) => { root.new-menu(x, y); }
+                    editing-done => { root.focus-terminal(); }
+                }
+                // Content: no panel of its own, the terminal fills it with the status strip under it.
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Rectangle {
+                        vertical-stretch: 1;
+                        term := TerminalSurface {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: !root.vault-shown && !root.settings-shown;
+                            frame: root.term-frame;
+                            apple: root.apple;
+                            ime-textinput: root.ime-textinput;
+                            ime-area: root.term-ime-area;
+                        }
+                        if root.vault-shown && !root.settings-shown: VaultPlaceholder { }
+                        if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
+                    }
+                    if !root.vault-shown && !root.settings-shown: TermStatusBar {
+                        endpoint: root.term-endpoint;
+                        size: root.term-size;
+                        forward: root.term-forward;
+                        composing: root.term-composing;
+                        hint: root.term-hint;
+                    }
+                }
+            }
+        }
+    }
+
+    // Resize edges of the frameless window.
+    if root.frameless: Rectangle {
+        ResizeEdge { x: 0px; y: 6px; width: 4px; height: parent.height - 12px; dir: 0; mouse-cursor: ew-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: parent.width - 4px; y: 6px; width: 4px; height: parent.height - 12px; dir: 1; mouse-cursor: ew-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 6px; y: 0px; width: parent.width - 12px; height: 4px; dir: 2; mouse-cursor: ns-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 6px; y: parent.height - 4px; width: parent.width - 12px; height: 4px; dir: 3; mouse-cursor: ns-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 0px; y: 0px; width: 6px; height: 6px; dir: 4; mouse-cursor: nwse-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: parent.width - 6px; y: 0px; width: 6px; height: 6px; dir: 5; mouse-cursor: nesw-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: 0px; y: parent.height - 6px; width: 6px; height: 6px; dir: 6; mouse-cursor: nesw-resize; resize(d) => { root.win-resize(d); } }
+        ResizeEdge { x: parent.width - 6px; y: parent.height - 6px; width: 6px; height: 6px; dir: 7; mouse-cursor: nwse-resize; resize(d) => { root.win-resize(d); } }
+    }
+
+    // Overlays sit above everything else, in this order.
+    PopHost { width: parent.width; height: parent.height; }
+    SelectHost { width: parent.width; height: parent.height; }
+    ModalHost {
+        width: parent.width;
+        height: parent.height;
+        if Ov.modal == "confirm": ConfirmModal { }
+    }
+    ToastHost { width: parent.width; height: parent.height; }
 }

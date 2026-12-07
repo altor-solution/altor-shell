@@ -1,0 +1,160 @@
+import { Theme } from "theme.slint";
+import { StatusDot, Tone } from "controls.slint";
+
+// Where the input method composes, in physical pixels relative to the surface.
+export struct ImeArea {
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+}
+
+// A terminal picture Rust painted, with the pointer and keyboard on top.
+export component TerminalSurface inherits Rectangle {
+    in property <image> frame;
+    // True on macOS, where Slint reports Command as `control` and the physical Control key as `meta`.
+    in property <bool> apple;
+    // Input method through a hidden text field at the cursor instead of the window's event filter.
+    in property <bool> ime-textinput;
+    // Cursor cell for the hidden text field.
+    in property <ImeArea> ime-area;
+    // The surface's top-left corner in the window, for anchoring the input method's candidate window.
+    out property <length> origin-x: self.absolute-position.x;
+    out property <length> origin-y: self.absolute-position.y;
+
+    // The terminal gained (true) or lost (false) keyboard focus. Not reported while the whole window is inactive:
+    // the terminal keeps its focus and an input method may still commit to it.
+    callback focus-changed(bool);
+    // Hidden text field only: a key press before the field sees it; true when the terminal used it.
+    callback capture-key(string, int) -> bool;
+    // Hidden text field only: its composition text, and the text it committed.
+    callback ime-preedit(string);
+    callback ime-commit(string);
+
+    // A key press with the modifier bitmask from `mods`; true when the terminal used it.
+    callback key(string, int) -> bool;
+    // `kind` 0 down, 1 move, 2 up; button 0 left, 1 middle, 2 right; position in logical pixels; modifiers as `key`.
+    callback pointer(int, int, length, length, int);
+    // Wheel / touchpad: positive scrolls up into history; second value is the modifier bitmask.
+    callback wheel(length, int);
+    // Logical size and the window's scale factor.
+    callback resized(length, length, float);
+
+    // 1 Shift, 2 Ctrl, 4 Alt, 8 Cmd (macOS only, never sent as Ctrl).
+    pure function mods(m: KeyboardModifiers) -> int {
+        return (m.shift ? 1 : 0) + ((apple ? m.meta : m.control) ? 2 : 0) + (m.alt ? 4 : 0) + ((apple && m.control) ? 8 : 0);
+    }
+
+    pure function button-index(b: PointerEventButton) -> int {
+        return b == PointerEventButton.left ? 0 : b == PointerEventButton.middle ? 1 : b == PointerEventButton.right ? 2 : 3;
+    }
+
+    property <float> scale: 1px / 1phx;
+
+    clip: true;
+    background: Theme.code-bg;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        capture-key-pressed(e) => {
+            if root.ime-textinput && root.capture-key(e.text, root.mods(e.modifiers)) { return accept; }
+            return reject;
+        }
+        key-pressed(e) => {
+            if root.key(e.text, root.mods(e.modifiers)) { return accept; }
+            return reject;
+        }
+        // Refuses focus when the hidden text field takes the input method, so focus moves on to the field (its next
+        // focusable child); key capture still runs.
+        enabled: !root.ime-textinput;
+        focus-gained(reason) => { root.focus-changed(true); }
+        focus-lost(reason) => {
+            if reason != FocusReason.window-activation { root.focus-changed(false); }
+        }
+        Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            source: root.frame;
+            image-fit: fill;
+        }
+        TouchArea {
+            mouse-cursor: text;
+            pointer-event(e) => {
+                // Left, middle and right only; other buttons are not the terminal's.
+                if root.button-index(e.button) <= 2 {
+                    if e.kind == PointerEventKind.down {
+                        if root.ime-textinput { ime-field.focus(); } else { fs.focus(); }
+                        root.pointer(0, root.button-index(e.button), self.mouse-x, self.mouse-y, root.mods(e.modifiers));
+                    } else if e.kind == PointerEventKind.up {
+                        root.pointer(2, root.button-index(e.button), self.mouse-x, self.mouse-y, root.mods(e.modifiers));
+                    }
+                }
+            }
+            moved => { root.pointer(1, 0, self.mouse-x, self.mouse-y, 0); }
+            scroll-event(e) => {
+                root.wheel(e.delta-y, root.mods(e.modifiers));
+                return accept;
+            }
+        }
+        // Invisible, but focusable and laid out (`visible: false` would not take focus): Slint gives it the input
+        // method and keeps the candidate window at its position. Editing keys never reach it (`capture-key`).
+        ime-field := TextInput {
+            x: root.ime-area.x * 1phx;
+            y: root.ime-area.y * 1phx;
+            width: 1px;
+            height: root.ime-area.height * 1phx;
+            enabled: root.ime-textinput;
+            single-line: true;
+            color: transparent;
+            selection-background-color: transparent;
+            text-cursor-width: 0px;
+            edited => {
+                if self.text != "" {
+                    root.ime-commit(self.text);
+                    self.text = "";
+                }
+            }
+            changed preedit-text => {
+                root.ime-preedit(self.preedit-text);
+            }
+        }
+    }
+    changed width => { root.resized(self.width, self.height, root.scale); }
+    changed height => { root.resized(self.width, self.height, root.scale); }
+    changed scale => { root.resized(self.width, self.height, root.scale); }
+    init => { root.resized(self.width, self.height, root.scale); }
+}
+
+// The strip under the terminal: where it runs, its size, and what the input method is doing. Rust sets every value.
+export component TermStatusBar inherits Rectangle {
+    in property <string> endpoint;
+    in property <string> size;
+    // Port-forward summary; empty hides it.
+    in property <string> forward;
+    // An input-method composition is active.
+    in property <bool> composing;
+    in property <string> hint;
+    height: 30px;
+    background: Theme.code-bg;
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 18px;
+        HorizontalLayout {
+            spacing: 7px;
+            Rectangle {
+                width: 7px;
+                StatusDot { tone: Tone.ok; y: (parent.height - self.height) / 2; }
+            }
+            Text { text: root.endpoint; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; overflow: elide; }
+        }
+        Text { text: root.size; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+        if root.forward != "": Text { text: root.forward; color: Theme.violet; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        if root.composing: Text { text: "IME · composing"; color: Theme.warn; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+        if root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+    }
+}

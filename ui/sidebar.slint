@@ -1,0 +1,234 @@
+import { Theme } from "theme.slint";
+import { IconButton, Icon, Icons } from "primitives.slint";
+import { NavLink, SessionRow, SectionHead, Tone } from "controls.slint";
+import { TabItem, TabRename } from "titlebar.slint";
+
+// A nav link that can be switched off: dimmed, no hover, no click.
+component SideLink inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <color> icon-tint;
+    in property <string> count;
+    in property <bool> count-ok;
+    in property <bool> active;
+    in property <bool> enabled;
+    callback clicked;
+    height: link.height;
+    link := NavLink {
+        width: parent.width;
+        text: root.text;
+        icon: root.icon;
+        icon-tint: root.icon-tint;
+        count: root.count;
+        count-ok: root.count-ok;
+        active: root.active;
+        opacity: root.enabled ? 1.0 : 0.45;
+        clicked => { root.clicked(); }
+    }
+    // Sits over the link while it is off, so it gets neither hover nor clicks.
+    if !root.enabled: TouchArea { }
+}
+
+// 248px sidebar: vault nav links, the open terminals (tabs in the sidebar mode), the host groups (children) and the
+// vault footer.
+export component Sidebar inherits Rectangle {
+    in property <[TabItem]> tabs;
+    // Terminals listed here (tabs in the sidebar, vault unlocked).
+    in property <bool> tabs-visible;
+    // Hosts, Keychain, Port Forwarding, Known Hosts: whether each link works, its right-hand count, and which page
+    // is open (-1 none).
+    in property <[bool]> nav-enabled: [false, false, false, false];
+    in property <[string]> nav-count: ["", "", "", ""];
+    in property <bool> forwards-on;
+    in property <int> nav-active: -1;
+    in property <string> footer-title: "Altor Shell";
+    in property <string> footer-sub: "Local terminals";
+    in property <bool> settings-enabled;
+    // The Settings page is the one shown.
+    in property <bool> settings-active;
+    in property <bool> lock-visible;
+
+    callback nav(int);
+    callback settings();
+    callback lock();
+    // Row pointer, along the list's y axis: press, move with the button held, release.
+    callback tab-press(int, length);
+    callback tab-move(length);
+    callback tab-release();
+    // Where a row sits in the list (start y, height).
+    callback tab-extent(int, length, length);
+    callback tab-close(int);
+    callback tab-rename(int, string);
+    // The new-terminal menu, anchored at a window point (its right edge).
+    callback new-menu(length, length);
+    callback editing-done();
+
+    // Id of the row being renamed, or -1.
+    property <int> renaming: -1;
+
+    width: Theme.sidebar-width;
+    clip: true;
+    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+    VerticalLayout {
+        padding: 8px;
+        spacing: 1px;
+        SideLink {
+            text: "Hosts";
+            icon: @image-url("icons/hosts.svg");
+            icon-tint: Theme.accent;
+            count: root.nav-count[0];
+            active: root.nav-active == 0;
+            enabled: root.nav-enabled[0];
+            clicked => { root.nav(0); }
+        }
+        SideLink {
+            text: "Keychain";
+            icon: Icons.key;
+            icon-tint: Theme.warn;
+            count: root.nav-count[1];
+            active: root.nav-active == 1;
+            enabled: root.nav-enabled[1];
+            clicked => { root.nav(1); }
+        }
+        SideLink {
+            text: "Port Forwarding";
+            icon: Icons.forward;
+            icon-tint: Theme.violet;
+            count: root.nav-count[2];
+            count-ok: root.forwards-on;
+            active: root.nav-active == 2;
+            enabled: root.nav-enabled[2];
+            clicked => { root.nav(2); }
+        }
+        SideLink {
+            text: "Known Hosts";
+            icon: Icons.shield;
+            icon-tint: Theme.ok;
+            count: root.nav-count[3];
+            active: root.nav-active == 3;
+            enabled: root.nav-enabled[3];
+            clicked => { root.nav(3); }
+        }
+        if root.tabs-visible: SectionHead {
+            title: "Terminals";
+            summary: root.tabs.length + " open";
+            show-add: true;
+            add => { root.new-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+        }
+        if root.tabs-visible: VerticalLayout {
+            spacing: 2px;
+            for item in root.tabs: Rectangle {
+                property <int> tid: item.id;
+                height: row.height;
+                changed tid => { root.tab-extent(self.tid, self.y, self.height); }
+                changed y => { root.tab-extent(self.tid, self.y, self.height); }
+                changed height => { root.tab-extent(self.tid, self.y, self.height); }
+                init => { root.tab-extent(self.tid, self.y, self.height); }
+                // The row's own hover cannot show under the pointer area below, so it is drawn here.
+                if ta.has-hover && !item.active: Rectangle {
+                    x: 8px;
+                    width: parent.width - 8px;
+                    border-radius: Theme.radius-control;
+                    background: Theme.hover.with-alpha(0.05);
+                }
+                row := SessionRow {
+                    width: parent.width;
+                    name: item.title;
+                    sub: item.sub;
+                    monogram: item.monogram;
+                    avatar-bg: item.local ? Theme.avatar-accent-bg : Theme.avatar-slate-bg;
+                    avatar-fg: item.local ? Theme.avatar-accent-fg : Theme.avatar-slate-fg;
+                    status: item.running ? Tone.ok : Tone.neutral;
+                    meta: item.shortcut;
+                    active: item.active;
+                }
+                ta := TouchArea {
+                    mouse-cursor: pointer;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.tab-press(item.id, parent.y + self.mouse-y); }
+                        if e.kind == PointerEventKind.up && e.button == PointerEventButton.middle { root.tab-close(item.id); }
+                        if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.tab-release(); }
+                    }
+                    moved => { if self.pressed { root.tab-move(parent.y + self.mouse-y); } }
+                    double-clicked => { root.renaming = item.id; }
+                }
+                if item.id == root.renaming: TabRename {
+                    x: 8px;
+                    width: parent.width - 8px;
+                    initial: item.title;
+                    commit(text) => {
+                        root.tab-rename(item.id, text);
+                        root.renaming = -1;
+                        root.editing-done();
+                    }
+                    cancel => {
+                        root.renaming = -1;
+                        root.editing-done();
+                    }
+                }
+            }
+        }
+        // Host groups.
+        @children
+        Rectangle { vertical-stretch: 1; }
+        Rectangle {
+            height: footer.preferred-height;
+            Rectangle { y: 0px; height: 1px; background: Theme.line; }
+            footer := HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 8px;
+                padding-bottom: 2px;
+                spacing: 10px;
+                Rectangle {
+                    width: 28px;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: @linear-gradient(135deg, Theme.accent 0%, Theme.violet 100%);
+                        Text { text: "AS"; color: Theme.on-accent; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text { text: root.footer-title; color: Theme.text; font-size: Theme.font-md; overflow: elide; }
+                    if root.footer-sub != "": Text { text: root.footer-sub; color: Theme.dim; font-size: 11px; overflow: elide; }
+                }
+                Rectangle {
+                    width: 28px;
+                    opacity: root.settings-enabled ? 1.0 : 0.45;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: Theme.radius-control;
+                        background: root.settings-active ? Theme.accent-tint : gear-ta.has-hover ? Theme.hover : transparent;
+                        animate background { duration: Theme.d-hover; }
+                        Icon {
+                            source: Icons.gear;
+                            width: 15px;
+                            height: 15px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            tint: root.settings-active ? Theme.accent : gear-ta.has-hover ? Theme.text : Theme.text-secondary;
+                        }
+                        gear-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Settings";
+                            clicked => { if root.settings-enabled { root.settings(); } }
+                        }
+                    }
+                    if !root.settings-enabled: TouchArea { }
+                }
+                if root.lock-visible: Rectangle {
+                    width: 28px;
+                    IconButton { y: (parent.height - self.height) / 2; size: 28px; icon: Icons.lock; clicked => { root.lock(); } }
+                }
+            }
+        }
+    }
+}

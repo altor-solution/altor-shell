@@ -1,0 +1,77 @@
+import { Theme } from "theme.slint";
+
+export component Icon inherits Image {
+    in property <brush> tint: Theme.text-secondary;
+    colorize: tint;
+    image-fit: contain;
+    width: 16px;
+    height: 16px;
+}
+
+// An icon centred vertically in a layout cell.
+export component IconSlot inherits Rectangle {
+    in property <image> source;
+    in property <length> size: 15px;
+    in property <brush> tint: Theme.text-secondary;
+    width: size;
+    Icon { source: root.source; width: root.size; height: root.size; tint: root.tint; y: (parent.height - self.height) / 2; }
+}
+
+// The icon set the shell draws, as stroke SVGs tinted through Icon.
+export global Icons {
+    out property <image> terminal: @image-url("icons/terminal.svg");
+    out property <image> key: @image-url("icons/key-round.svg");
+    out property <image> forward: @image-url("icons/forward.svg");
+    out property <image> shield: @image-url("icons/shield.svg");
+    out property <image> lock: @image-url("icons/lock.svg");
+    out property <image> gear: @image-url("icons/settings.svg");
+    out property <image> sun: @image-url("icons/sun.svg");
+    out property <image> moon: @image-url("icons/moon.svg");
+    out property <image> search: @image-url("icons/search.svg");
+    out property <image> sidebar: @image-url("icons/panel-left.svg");
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> close: @image-url("icons/x.svg");
+    out property <image> check: @image-url("icons/check.svg");
+    out property <image> chevron-right: @image-url("icons/chevron-right.svg");
+    out property <image> chevron-left: @image-url("icons/chevron-left.svg");
+    out property <image> chevron-down: @image-url("icons/chevron-down.svg");
+}
+
+// Scrollbar thumb with no track, shown only when the content overflows.
+export component ScrollThumb inherits Rectangle {
+    in property <length> viewport;
+    in property <length> content;
+    in property <length> offset;
+    width: 8px;
+    visible: content > viewport + 0.5px;
+    Rectangle {
+        height: max(20px, root.viewport * (root.viewport / max(1px, root.content)));
+        y: (root.viewport - self.height) * clamp(root.offset / max(1px, root.content - root.viewport), 0.0, 1.0);
+        border-radius: 4px;
+        background: Theme.faint.with-alpha(0.5);
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> pressed-look;
+    in property <length> size: 28px;
+    in property <length> icon-size: 15px;
+    in property <length> radius: Theme.radius-control;
+    callback clicked;
+    width: size;
+    height: size;
+    border-radius: radius;
+    background: ta.has-hover || pressed-look ? Theme.hover : transparent;
+    animate background { duration: Theme.d-hover; }
+    Icon {
+        source: icon;
+        width: icon-size;
+        height: icon-size;
+        tint: ta.has-hover || root.pressed-look ? Theme.text : Theme.text-secondary;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}

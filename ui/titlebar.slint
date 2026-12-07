@@ -1,0 +1,295 @@
+import { Theme } from "theme.slint";
+import { Icon, IconButton, Icons } from "primitives.slint";
+import { PillTab, Tone } from "controls.slint";
+
+// One open terminal as both tab views show it (pills here, rows in the sidebar).
+export struct TabItem {
+    id: int,
+    title: string,
+    // Sidebar sub-line: "Local · pwsh", later "user@host · uptime".
+    sub: string,
+    monogram: string,
+    local: bool,
+    running: bool,
+    active: bool,
+    // "Ctrl+N" / "⌘N" for the first nine, else empty.
+    shortcut: string,
+}
+
+// Windows caption button: 46 x 40, hover fill, danger fill on close.
+component WinButton inherits Rectangle {
+    in property <image> icon;
+    in property <length> icon-size: 15px;
+    in property <bool> danger;
+    callback clicked;
+    width: 46px;
+    background: ta.has-hover ? (danger ? Theme.danger-tint : Theme.hover) : transparent;
+    Icon {
+        source: icon;
+        width: icon-size;
+        height: icon-size;
+        tint: ta.has-hover && danger ? Theme.danger : Theme.text;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// Inline rename field over a tab: Enter keeps the name, Esc or leaving the field drops it.
+export component TabRename inherits Rectangle {
+    in property <string> initial;
+    callback commit(string);
+    callback cancel;
+    border-radius: Theme.radius-control;
+    background: Theme.field;
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha(0.5);
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            return reject;
+        }
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            text: root.initial;
+            color: Theme.text;
+            font-size: Theme.font-md;
+            selection-background-color: Theme.selection;
+            accepted => { root.commit(self.text); }
+            changed has-focus => {
+                if !self.has-focus { root.cancel(); }
+            }
+        }
+    }
+    init => {
+        input.focus();
+        input.select-all();
+    }
+}
+
+// 40px title bar: sidebar toggle, app name, terminal pills (top mode), search, sync and theme slots, and the Windows
+// caption buttons. The strip's background drags the window; double-clicking it maximises.
+export component TitleBar inherits Rectangle {
+    in property <[TabItem]> tabs;
+    // Pills shown here (tabs on top, vault unlocked).
+    in property <bool> tabs-visible: true;
+    // Search, sync and theme slots (hidden while the vault is locked).
+    in property <bool> tools-visible: true;
+    in property <bool> vault-shown;
+    // Room for the macOS traffic lights before the first control.
+    in property <bool> apple;
+    // Windows caption buttons (frameless window only).
+    in property <bool> caption-buttons;
+    in property <bool> show-theme-toggle;
+
+    callback toggle-sidebar;
+    callback show-vault;
+    // Tab pointer, along the strip's x axis: press, move with the button held, release.
+    callback tab-press(int, length);
+    callback tab-move(length);
+    callback tab-release();
+    // Where a pill sits in the strip (start x, width).
+    callback tab-extent(int, length, length);
+    callback tab-close(int);
+    callback tab-rename(int, string);
+    // The new-terminal menu, anchored at a window point.
+    callback new-menu(length, length);
+    // The rename field closed; focus can go back to the terminal.
+    callback editing-done();
+    callback search-edited(string);
+    callback search-accepted(string);
+    callback toggle-theme();
+    callback win-drag();
+    callback win-minimize();
+    callback win-maximize();
+    callback win-close();
+
+    // Id of the pill being renamed, or -1.
+    property <int> renaming: -1;
+
+    public function focus-search() {
+        search.focus();
+        search.select-all();
+    }
+
+    height: Theme.titlebar-height;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    // Drag surface first so the controls above take their own clicks.
+    TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.win-drag(); }
+        }
+        double-clicked => { root.win-maximize(); }
+    }
+    HorizontalLayout {
+        height: parent.height - 1px;
+        padding-left: root.apple ? 78px : 8px;
+        spacing: 4px;
+        Rectangle {
+            width: 30px;
+            IconButton { size: 30px; icon: Icons.sidebar; clicked => { root.toggle-sidebar(); } }
+        }
+        HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 10px;
+            Text {
+                text: "Altor Shell";
+                color: Theme.text;
+                font-size: Theme.font-md;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+        if root.tabs-visible: Rectangle {
+            width: 13px;
+            Rectangle { x: 6px; y: (parent.height - self.height) / 2; width: 1px; height: 18px; background: Theme.field-border; }
+        }
+        // Pills: clipped when they outrun the bar; the empty part of this area still drags the window.
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            clip: true;
+            if root.tabs-visible: HorizontalLayout {
+                x: 0px;
+                width: self.preferred-width;
+                spacing: 4px;
+                alignment: start;
+                Rectangle {
+                    width: vault.width;
+                    vault := PillTab {
+                        y: (parent.height - self.height) / 2;
+                        text: "Vault";
+                        icon: Icons.lock;
+                        icon-tint: Theme.accent;
+                        active: root.vault-shown;
+                        clicked => { root.show-vault(); }
+                    }
+                }
+                strip := HorizontalLayout {
+                    spacing: 4px;
+                    for item in root.tabs: Rectangle {
+                        property <int> tid: item.id;
+                        width: item.id == root.renaming ? 160px : pill.width;
+                        changed tid => { root.tab-extent(self.tid, self.x, self.width); }
+                        changed x => { root.tab-extent(self.tid, self.x, self.width); }
+                        changed width => { root.tab-extent(self.tid, self.x, self.width); }
+                        init => { root.tab-extent(self.tid, self.x, self.width); }
+                        pill := PillTab {
+                            visible: item.id != root.renaming;
+                            y: (parent.height - self.height) / 2;
+                            text: item.title;
+                            active: item.active;
+                            icon: item.local ? Icons.terminal : @image-url("");
+                            icon-tint: item.running ? Theme.muted : Theme.faint;
+                            dot: !item.local;
+                            dot-tone: item.running ? Tone.ok : Tone.neutral;
+                            closable: true;
+                            idle-color: item.running ? Theme.text-secondary : Theme.faint;
+                            drag-start(x) => { root.tab-press(item.id, parent.x + x); }
+                            drag-move(x) => { root.tab-move(parent.x + x); }
+                            drag-end => { root.tab-release(); }
+                            middle-clicked => { root.tab-close(item.id); }
+                            double-clicked => { root.renaming = item.id; }
+                            close => { root.tab-close(item.id); }
+                        }
+                        if item.id == root.renaming: TabRename {
+                            y: (parent.height - self.height) / 2;
+                            height: 28px;
+                            initial: item.title;
+                            commit(text) => {
+                                root.tab-rename(item.id, text);
+                                root.renaming = -1;
+                                root.editing-done();
+                            }
+                            cancel => {
+                                root.renaming = -1;
+                                root.editing-done();
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    width: 28px;
+                    add := IconButton {
+                        y: (parent.height - self.height) / 2;
+                        size: 28px;
+                        icon-size: 14px;
+                        icon: Icons.plus;
+                        clicked => { root.new-menu(self.absolute-position.x, self.absolute-position.y + self.height); }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            visible: root.tools-visible;
+            width: root.tools-visible ? 240px : 0px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 28px;
+                border-radius: Theme.radius-field;
+                background: Theme.field;
+                border-width: 1px;
+                border-color: search.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+                Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
+                search := TextInput {
+                    x: 31px;
+                    width: parent.width - 31px - hint.width - 18px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    single-line: true;
+                    color: Theme.text;
+                    font-size: 12.5px;
+                    selection-background-color: Theme.selection;
+                    edited => { root.search-edited(self.text); }
+                    accepted => { root.search-accepted(self.text); }
+                }
+                if search.text == "": Text {
+                    x: 31px;
+                    height: parent.height;
+                    text: "Search or user@host";
+                    color: Theme.muted;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+                hint := Text {
+                    x: parent.width - self.width - 10px;
+                    height: parent.height;
+                    text: root.apple ? "⌘K" : "Ctrl+K";
+                    color: Theme.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        // Sync status: filled in by the sync feature.
+        HorizontalLayout {
+            visible: root.tools-visible;
+            @children
+        }
+        if root.tools-visible && root.show-theme-toggle: Rectangle {
+            width: 30px;
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 30px;
+                icon: Theme.dark ? Icons.moon : Icons.sun;
+                clicked => { root.toggle-theme(); }
+            }
+        }
+        if root.caption-buttons: HorizontalLayout {
+            padding-left: 4px;
+            spacing: 0px;
+            WinButton { icon: @image-url("icons/win-min.svg"); clicked => { root.win-minimize(); } }
+            WinButton { icon: @image-url("icons/win-max.svg"); icon-size: 13px; clicked => { root.win-maximize(); } }
+            WinButton { icon: Icons.close; danger: true; clicked => { root.win-close(); } }
+        }
+    }
+}
