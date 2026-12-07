@@ -1,0 +1,65 @@
+import { Theme } from "theme.slint";
+
+// A terminal picture Rust painted, with the pointer and keyboard on top.
+export component TerminalSurface inherits Rectangle {
+    in property <image> frame;
+    // True on macOS, where Slint reports Command as `control` and the physical Control key as `meta`.
+    in property <bool> apple;
+
+    // A key press with the modifier bitmask from `mods`; true when the terminal used it.
+    callback key(string, int) -> bool;
+    // `kind` 0 down, 1 move (button held), 2 up; position in logical pixels.
+    callback pointer(int, length, length);
+    // Wheel / touchpad: positive scrolls up into history.
+    callback wheel(length);
+    // Logical size and the window's scale factor.
+    callback resized(length, length, float);
+
+    // 1 Shift, 2 Ctrl, 4 Alt, 8 Cmd (macOS only, never sent as Ctrl).
+    pure function mods(m: KeyboardModifiers) -> int {
+        return (m.shift ? 1 : 0) + ((apple ? m.meta : m.control) ? 2 : 0) + (m.alt ? 4 : 0) + ((apple && m.control) ? 8 : 0);
+    }
+
+    property <float> scale: 1px / 1phx;
+
+    clip: true;
+    background: Theme.code-bg;
+    forward-focus: fs;
+
+    fs := FocusScope {
+        key-pressed(e) => {
+            if root.key(e.text, root.mods(e.modifiers)) { return accept; }
+            return reject;
+        }
+        Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            source: root.frame;
+            image-fit: fill;
+        }
+        TouchArea {
+            mouse-cursor: text;
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left {
+                    if e.kind == PointerEventKind.down {
+                        fs.focus();
+                        root.pointer(0, self.mouse-x, self.mouse-y);
+                    } else if e.kind == PointerEventKind.up {
+                        root.pointer(2, self.mouse-x, self.mouse-y);
+                    }
+                }
+            }
+            moved => { root.pointer(1, self.mouse-x, self.mouse-y); }
+            scroll-event(e) => {
+                root.wheel(e.delta-y);
+                return accept;
+            }
+        }
+    }
+    changed width => { root.resized(self.width, self.height, root.scale); }
+    changed height => { root.resized(self.width, self.height, root.scale); }
+    changed scale => { root.resized(self.width, self.height, root.scale); }
+    init => { root.resized(self.width, self.height, root.scale); }
+}

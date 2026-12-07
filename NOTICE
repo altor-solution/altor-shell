@@ -14,6 +14,14 @@ This product includes or links third-party software:
   Used under the Slint Royalty-free Desktop, Mobile, and Web Applications
   License, Version 2.0.
 
+- JetBrains Mono (https://github.com/JetBrains/JetBrainsMono), bundled in
+  assets/fonts. Licensed under the SIL Open Font License, Version 1.1
+  (assets/fonts/OFL.txt).
+
+- Geist Mono (https://github.com/vercel/geist-font), bundled in assets/fonts.
+  Licensed under the SIL Open Font License, Version 1.1
+  (assets/fonts/GeistMono-OFL.txt).
+
 Portions of the source code are derived from the altor-slint prototype
 (MIT License), including parts that prototype adapted from VSRustium
 (MIT License).

@@ -1,0 +1,97 @@
+import "../assets/fonts/GeistMono-Regular.ttf";
+import "../assets/fonts/GeistMono-SemiBold.ttf";
+
+// Altor design tokens, dark and light, mirroring core/src/theme.rs. This is the only .slint file that holds colour
+// literals: every other component reads its colours from here. Rust sets dark and sans.
+export global Theme {
+    in-out property <bool> dark: true;
+
+    out property <color> app-bg: dark ? #1f242b : #eef1f9;
+    out property <color> line: dark ? rgba(255, 255, 255, 0.08) : rgba(0, 0, 0, 0.08);
+    out property <color> card: dark ? rgba(255, 255, 255, 0.045) : rgba(255, 255, 255, 0.62);
+    out property <color> card-raised: dark ? rgba(255, 255, 255, 0.055) : rgba(255, 255, 255, 0.70);
+    out property <color> control: dark ? rgba(255, 255, 255, 0.09) : rgba(255, 255, 255, 0.72);
+    out property <color> control-border: dark ? rgba(255, 255, 255, 0.13) : rgba(0, 0, 0, 0.11);
+    out property <color> field: dark ? rgba(255, 255, 255, 0.055) : rgba(255, 255, 255, 0.70);
+    out property <color> field-border: dark ? rgba(255, 255, 255, 0.10) : rgba(0, 0, 0, 0.09);
+    out property <color> hover: dark ? rgba(255, 255, 255, 0.06) : rgba(30, 50, 100, 0.05);
+    out property <color> selected: dark ? rgba(255, 255, 255, 0.075) : rgba(30, 50, 100, 0.063);
+    out property <color> seg-track: dark ? rgba(255, 255, 255, 0.06) : rgba(30, 50, 100, 0.05);
+    out property <color> seg-on: dark ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.85);
+    out property <color> accent: dark ? #60cdff : #005fb8;
+    out property <color> accent-border: dark ? #4fb3e0 : #005fb8;
+    out property <color> on-accent: dark ? #003d5c : #ffffff;
+    out property <color> text: dark ? #ffffff : #1b1b1b;
+    out property <color> text-secondary: dark ? #c8c8c8 : #3b3b3b;
+    out property <color> muted: dark ? #9d9d9d : #5c5c5c;
+    out property <color> dim: dark ? #8b929c : #616161;
+    out property <color> faint: dark ? #6f767f : #767676;
+    out property <color> bucket: dark ? #e4e6ea : #1f1f1f;
+    out property <color> ok: dark ? #34d399 : #0f7b0f;
+    out property <color> warn: dark ? #fbbf24 : #9d5d00;
+    out property <color> danger: dark ? #ff99a4 : #c42b1c;
+    out property <color> violet: dark ? #a78bfa : #6b4ed8;
+    // Dialogs, toasts and menus.
+    out property <color> surface-overlay: dark ? #252b33 : #ffffff;
+    out property <color> overlay-border: dark ? rgba(255, 255, 255, 0.12) : rgba(0, 0, 0, 0.10);
+    out property <color> scrim: dark ? rgba(0, 0, 0, 0.62) : rgba(0, 0, 0, 0.32);
+    out property <color> sunken: dark ? #262c34 : #f7f9fd;
+    // Terminal background and selection.
+    out property <color> code-bg: dark ? #181c22 : #ffffff;
+    out property <color> selection: dark ? #264f78 : #add6ff;
+
+    // Tinted fills behind status pills and badges.
+    out property <color> accent-tint: dark ? rgba(96, 205, 255, 0.12) : rgba(0, 95, 184, 0.12);
+    out property <color> ok-tint: dark ? rgba(52, 211, 153, 0.15) : rgba(15, 123, 15, 0.15);
+    out property <color> warn-tint: dark ? rgba(251, 191, 36, 0.14) : rgba(157, 93, 0, 0.14);
+    out property <color> danger-tint: dark ? rgba(255, 153, 164, 0.16) : rgba(196, 43, 28, 0.16);
+    out property <color> danger-tint-border: dark ? rgba(255, 153, 164, 0.45) : rgba(196, 43, 28, 0.45);
+    out property <color> violet-tint: dark ? rgba(167, 139, 250, 0.16) : rgba(107, 78, 216, 0.16);
+
+    // Avatar tiles: background and letter colour.
+    out property <color> avatar-orange-bg: rgba(251, 146, 60, 0.2);
+    out property <color> avatar-orange-fg: #fdba74;
+    out property <color> avatar-pink-bg: rgba(244, 114, 182, 0.2);
+    out property <color> avatar-pink-fg: #f9a8d4;
+    out property <color> avatar-slate-bg: rgba(148, 163, 184, 0.2);
+    out property <color> avatar-slate-fg: #cbd5e1;
+    out property <color> avatar-accent-bg: rgba(96, 205, 255, 0.15);
+    out property <color> avatar-accent-fg: #60cdff;
+
+    out property <length> radius-control: 6px;
+    out property <length> radius-field: 6px;
+    out property <length> radius-card: 8px;
+    out property <length> radius-dialog: 8px;
+    out property <length> radius-group: 12px;
+    out property <length> radius-pill: 999px;
+    out property <length> radius-avatar-sm: 6px;
+    out property <length> radius-avatar-lg: 8px;
+
+    out property <length> avatar-sm: 24px;
+    out property <length> avatar-lg: 34px;
+    out property <length> control-height: 30px;
+    out property <length> titlebar-height: 40px;
+    out property <length> sidebar-width: 248px;
+
+    out property <length> font-md: 13px;
+    out property <length> font-xs: font-md - 3px;
+    out property <length> font-sm: font-md - 2px;
+    out property <length> font-lg: font-md + 2px;
+    out property <length> font-xl: font-md + 6px;
+
+    // UI text: Segoe UI Variable on Windows, the system font on macOS (empty).
+    in property <string> sans: "Segoe UI Variable";
+    // Monospace details (user@host, fingerprints, keys); the terminal itself paints JetBrains Mono from Rust.
+    out property <string> mono: "Geist Mono";
+
+    // Set from the OS "animation effects" switch; every transition below reads it.
+    in property <bool> reduced-motion;
+    out property <duration> d-hover: reduced-motion ? 0ms : 120ms;
+    out property <duration> d-slide: reduced-motion ? 0ms : 220ms;
+    out property <duration> d-fade: reduced-motion ? 0ms : 180ms;
+    out property <duration> d-bar: reduced-motion ? 0ms : 300ms;
+    out property <duration> d-pop: reduced-motion ? 0ms : 150ms;
+    out property <duration> d-overlay: reduced-motion ? 0ms : 200ms;
+    // Time that looping animations (shimmer, pulse, spinner) read.
+    out property <duration> clock: animation-tick();
+}

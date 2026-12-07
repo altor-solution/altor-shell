@@ -1,5 +1,37 @@
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { TerminalSurface } from "terminal.slint";
+export { Theme }
+
 export component App inherits Window {
+    no-frame: false;
     title: "altor-shell";
     min-width: 900px;
     min-height: 560px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    background: Theme.app-bg;
+    default-font-family: Theme.sans;
+    default-font-size: Theme.font-md;
+
+    // macOS modifier mapping for the terminal (see TerminalSurface.apple).
+    in property <bool> apple;
+    in property <image> term-frame;
+    callback term-key <=> term.key;
+    callback term-pointer <=> term.pointer;
+    callback term-wheel <=> term.wheel;
+    callback term-resized <=> term.resized;
+
+    // Std widgets (scrollbars, list) follow the app's own light/dark switch.
+    property <bool> dark: Theme.dark;
+    changed dark => { Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Palette.color-scheme = Theme.dark ? ColorScheme.dark : ColorScheme.light; }
+
+    forward-focus: term;
+    term := TerminalSurface {
+        width: parent.width;
+        height: parent.height;
+        frame: root.term-frame;
+        apple: root.apple;
+    }
 }
