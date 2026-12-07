@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use altor_shell_core::theme::Rgba;
-use fontique::{Blob, Collection, CollectionOptions, FamilyId, GenericFamily, Script};
+use altor_shell_core::theme::{Rgba, font};
+use fontique::{Blob, Collection, CollectionOptions, FamilyId, FontStyle, FontWeight, FontWidth, GenericFamily, Script};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use swash::scale::{Render, ScaleContext, Source, image::Content};
 use swash::zeno::{Angle, Transform};
@@ -47,6 +47,14 @@ impl FontFile {
     }
 }
 
+/// The installed font of `family` closest to `weight`, loaded.
+fn installed_face(collection: &mut Collection, family: &str, weight: FontWeight) -> Option<FontFile> {
+    let info = collection.family_by_name(family)?;
+    let font = info.match_font(FontWidth::NORMAL, FontStyle::Normal, weight, false)?;
+    let file = FontFile { data: font.load(None)?, index: font.index() as usize };
+    file.font().is_some().then_some(file)
+}
+
 /// The bundled monospace font (regular and bold) plus system fallbacks for glyphs it lacks (symbols, CJK, emoji).
 pub struct Fonts {
     regular: FontFile,
@@ -57,8 +65,11 @@ pub struct Fonts {
 impl Fonts {
     /// Bundled JetBrains Mono first, then what the OS offers in this order: its monospace font, its symbol font, its
     /// UI font, the fonts it picks for Han, Hiragana, Katakana and Hangul, and its emoji font.
-    pub fn load() -> Rc<Fonts> {
+    pub fn load(family: Option<&str>) -> Rc<Fonts> {
         let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+        // A requested family that is installed replaces the bundled face as primary; the bundled one then serves as
+        // the first fallback. One that is not installed leaves the bundled face in place.
+        let chosen = family.and_then(|name| installed_face(&mut collection, name, FontWeight::NORMAL).zip(installed_face(&mut collection, name, FontWeight::BOLD)));
         let mut families: Vec<FamilyId> = collection.generic_families(GenericFamily::Monospace).collect();
         families.extend(collection.family_id(SYMBOL_FAMILY));
         families.extend(collection.generic_families(GenericFamily::SystemUi));
@@ -81,7 +92,29 @@ impl Fonts {
                 fallback.push(file);
             }
         }
-        Rc::new(Fonts { regular: FontFile::bundled(MONO_REGULAR), bold: FontFile::bundled(MONO_BOLD), fallback })
+        match chosen {
+            Some((regular, bold)) => {
+                fallback.insert(0, FontFile::bundled(MONO_REGULAR));
+                Rc::new(Fonts { regular, bold, fallback })
+            }
+            None => Rc::new(Fonts { regular: FontFile::bundled(MONO_REGULAR), bold: FontFile::bundled(MONO_BOLD), fallback }),
+        }
+    }
+
+    #[allow(dead_code)] // the settings page lists these
+    /// Names the font picker offers: the bundled font first, then the OS's monospace families.
+    pub fn monospace_families() -> Vec<String> {
+        let mut collection = Collection::new(CollectionOptions { shared: false, system_fonts: true });
+        let ids: Vec<FamilyId> = collection.generic_families(GenericFamily::Monospace).collect();
+        let mut names = vec![font::MONO.to_owned()];
+        for id in ids {
+            if let Some(name) = collection.family_name(id)
+                && !names.iter().any(|n| n == name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names
     }
 
     /// Faces to try for `style`, in order: the bundled face of that weight, then the fallbacks.
@@ -400,5 +433,18 @@ mod tests {
         cv.fill_rect(0, 0, 10, 10, [200, 200, 200]);
         assert_eq!(cv.px[(3 * 10 + 2) * 4], 0);
         assert_eq!(cv.px[(3 * 10 + 7) * 4], 200);
+    }
+
+    #[test]
+    fn a_family_that_is_not_installed_leaves_the_bundled_font_primary() {
+        let fonts = Fonts::load(Some("No Such Family 7f3a"));
+        assert!(fonts.regular.data.as_ref() == MONO_REGULAR);
+        assert!(fonts.bold.data.as_ref() == MONO_BOLD);
+        assert!(fonts.chain(0).count() > 1);
+    }
+
+    #[test]
+    fn the_bundled_font_leads_the_font_picker() {
+        assert_eq!(Fonts::monospace_families()[0], font::MONO);
     }
 }

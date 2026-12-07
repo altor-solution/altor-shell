@@ -11,11 +11,14 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use altor_shell_core::theme::{ThemeMode, font};
+use altor_shell_core::settings::{self, AppTheme};
+use altor_shell_core::theme::{ThemeMode, font, terminal_theme};
+use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit::window::Theme as OsTheme;
 use slint::{Timer, TimerMode};
 
 use tabs::{Active, Tabs};
-use term_view::TermView;
+use term_view::{Look, TermView};
 
 slint::include_modules!();
 
@@ -23,6 +26,18 @@ fn apply_theme(ui: &App, mode: ThemeMode) {
     let t = ui.global::<Theme>();
     t.set_dark(mode == ThemeMode::Dark);
     t.set_sans(font::SANS.into());
+}
+
+/// The colour scheme `choice` asks for; System reads the OS's (dark when it cannot tell).
+fn app_mode(ui: &App, choice: AppTheme) -> ThemeMode {
+    match choice {
+        AppTheme::Dark => ThemeMode::Dark,
+        AppTheme::Light => ThemeMode::Light,
+        AppTheme::System => match ui.window().with_winit_window(|w| w.theme()).flatten() {
+            Some(OsTheme::Light) => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        },
+    }
 }
 
 /// What the callbacks share: the tabs, whether the terminal has keyboard focus, and the last rectangle the input
@@ -42,22 +57,25 @@ fn main() -> Result<(), slint::PlatformError> {
         .select()?;
 
     let ui = App::new()?;
-    apply_theme(&ui, ThemeMode::Dark);
+    let path = settings::default_path();
+    let settings = path.as_deref().map(settings::load).unwrap_or_default();
+    apply_theme(&ui, app_mode(&ui, settings.app_theme));
     let apple = cfg!(target_os = "macos");
     ui.set_apple(apple);
     ui.set_frameless(cfg!(windows));
-    // ALTOR_TABS=sidebar lists the terminals in the sidebar instead of the title bar.
-    if std::env::var("ALTOR_TABS").is_ok_and(|v| v == "sidebar") {
-        ui.set_tabs_position(TabsPosition::Sidebar);
-    }
+    ui.set_tabs_position(match settings.terminal_tabs_position {
+        settings::TabsPosition::Top => TabsPosition::Top,
+        settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
+    });
     overlay::install(&ui);
     wire_window(&ui);
 
     let shared = Shared {
-        tabs: Rc::new(RefCell::new(Tabs::new(text_raster::Fonts::load(), apple))),
+        tabs: Rc::new(RefCell::new(Tabs::new(text_raster::Fonts::load(settings.font_family.as_deref()), apple))),
         focused: Rc::new(Cell::new(false)),
         anchor: Rc::new(Cell::new([0.0f32; 4])),
     };
+    shared.tabs.borrow_mut().set_look(Look::new(settings.clamped_font_size(), terminal_theme(&settings.terminal_theme)));
     ui.set_tabs(shared.tabs.borrow().model());
     shared.tabs.borrow_mut().new_local();
     show_active(&ui, &shared);
@@ -82,6 +100,19 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_term_frame(img);
             }
             follow_cursor(&ui, v, shared.focused.get(), &shared.anchor);
+        });
+    }
+
+    // The OS scheme can change while the app runs, and the window may not exist yet at boot: follow it by polling.
+    let follow_os = Timer::default();
+    if settings.app_theme == AppTheme::System {
+        let weak = ui.as_weak();
+        follow_os.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let dark = app_mode(&ui, AppTheme::System) == ThemeMode::Dark;
+            if ui.global::<Theme>().get_dark() != dark {
+                ui.global::<Theme>().set_dark(dark);
+            }
         });
     }
 

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use slint::{Model, ModelRc, VecModel};
 
 use crate::TabItem;
-use crate::term_view::TermView;
+use crate::term_view::{Look, TermView};
 use crate::text_raster::Fonts;
 
 pub type TabId = i32;
@@ -64,6 +64,8 @@ struct Drag {
 
 pub struct Tabs {
     fonts: Rc<Fonts>,
+    /// Text size and colours every terminal opened here, and every one already open, shows.
+    look: Look,
     list: Vec<Tab>,
     views: HashMap<TabId, TermView>,
     active: Active,
@@ -84,6 +86,7 @@ impl Tabs {
     pub fn new(fonts: Rc<Fonts>, apple: bool) -> Tabs {
         Tabs {
             fonts,
+            look: Look::default(),
             list: Vec::new(),
             views: HashMap::new(),
             active: Active::Vault,
@@ -114,6 +117,14 @@ impl Tabs {
         }
     }
 
+    /// Applies new text size and colours to every open terminal and to the ones opened later.
+    pub fn set_look(&mut self, look: Look) {
+        self.look = look;
+        for view in self.views.values_mut() {
+            view.set_look(look);
+        }
+    }
+
     /// Opens a tab on the user's shell and shows it. The shell starts on the next pump once the surface has a size.
     pub fn new_local(&mut self) -> TabId {
         let view = TermView::new(self.fonts.clone());
@@ -124,6 +135,7 @@ impl Tabs {
     pub fn open(&mut self, mut view: TermView) -> TabId {
         let id = self.next_id;
         self.next_id += 1;
+        view.set_look(self.look);
         if let Some((w, h, scale)) = self.size {
             view.resize(w, h, scale);
         }
@@ -357,7 +369,7 @@ mod tests {
 
     /// Three tabs renamed a, b, c, laid out side by side 100 px wide each; the last one opened is shown.
     fn three() -> (Tabs, [TabId; 3]) {
-        let mut tabs = Tabs::new(Fonts::load(), false);
+        let mut tabs = Tabs::new(Fonts::load(None), false);
         let ids = ["a", "b", "c"].map(|name| {
             let id = tabs.open(view_on_wire().0);
             tabs.rename(id, name);
@@ -428,7 +440,7 @@ mod tests {
 
     #[test]
     fn the_program_titles_its_tab_until_the_user_renames_it_and_an_empty_name_gives_it_back() {
-        let mut tabs = Tabs::new(Fonts::load(), false);
+        let mut tabs = Tabs::new(Fonts::load(None), false);
         let (view, _sent, tx) = view_on_wire();
         let id = tabs.open(view);
         tx.send(PtyEvent::Data(b"\x1b]0;htop\x07".to_vec())).unwrap();
@@ -445,7 +457,7 @@ mod tests {
 
     #[test]
     fn a_tab_whose_shell_ended_stays_open_and_shows_as_exited() {
-        let mut tabs = Tabs::new(Fonts::load(), false);
+        let mut tabs = Tabs::new(Fonts::load(None), false);
         let (view, _sent, tx) = view_on_wire();
         tabs.open(view);
         let (other, _sent2, _tx2) = view_on_wire();

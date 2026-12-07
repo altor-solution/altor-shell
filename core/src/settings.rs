@@ -1,7 +1,214 @@
 //! User settings persisted by the app and carried in the vault.
 
-use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+use directories::ProjectDirs;
+use serde::{Deserialize, Deserializer, Serialize};
+
+pub const FONT_SIZE_MIN: f32 = 8.0;
+pub const FONT_SIZE_MAX: f32 = 32.0;
+pub const FONT_SIZE_DEFAULT: f32 = 13.0;
+pub const DEFAULT_TERMINAL_THEME: &str = "Altor Dark";
+
+/// Where the terminals are listed: in the title bar or in the sidebar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabsPosition {
+    #[default]
+    Top,
+    Sidebar,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppTheme {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+/// Enum fields read leniently: a value this build does not know (written by a newer client) becomes the field's
+/// default instead of failing the whole file.
+macro_rules! lenient_enum {
+    ($ty:ident { $($text:literal => $variant:ident),+ }) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let value = serde_json::Value::deserialize(d)?;
+                Ok(match value.as_str() {
+                    $(Some($text) => $ty::$variant,)+
+                    _ => $ty::default(),
+                })
+            }
+        }
+    };
+}
+
+lenient_enum!(TabsPosition { "top" => Top, "sidebar" => Sidebar });
+lenient_enum!(AppTheme { "dark" => Dark, "light" => Light, "system" => System });
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Settings {}
+pub struct Settings {
+    /// `None`: the bundled monospace font.
+    pub font_family: Option<String>,
+    pub font_size: f32,
+    pub terminal_theme: String,
+    pub select_to_copy: bool,
+    pub right_click_paste: bool,
+    pub confirm_multiline_paste: bool,
+    pub terminal_tabs_position: TabsPosition,
+    pub app_theme: AppTheme,
+    /// macOS only: Option sends Alt (Esc prefix) instead of composing characters.
+    pub option_as_alt: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            font_family: None,
+            font_size: FONT_SIZE_DEFAULT,
+            terminal_theme: DEFAULT_TERMINAL_THEME.to_owned(),
+            select_to_copy: true,
+            right_click_paste: true,
+            confirm_multiline_paste: true,
+            terminal_tabs_position: TabsPosition::default(),
+            app_theme: AppTheme::default(),
+            option_as_alt: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Font size held to the supported range.
+    pub fn clamped_font_size(&self) -> f32 {
+        if self.font_size.is_finite() { self.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX) } else { FONT_SIZE_DEFAULT }
+    }
+}
+
+/// `<config dir>/settings.json`; `None` when the OS offers no home directory.
+pub fn default_path() -> Option<PathBuf> {
+    ProjectDirs::from("dev", "altor", "altor-shell").map(|d| d.config_dir().join("settings.json"))
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Reads the settings at `path`. A missing file gives the defaults; a file that cannot be parsed gives the defaults
+/// too and is kept next to the original as `<name>.bak`, so the app always starts.
+pub fn load(path: &Path) -> Settings {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Settings::default(),
+    };
+    match serde_json::from_slice::<Settings>(&bytes) {
+        Ok(mut settings) => {
+            settings.font_size = settings.clamped_font_size();
+            settings
+        }
+        Err(_) => {
+            // Best effort: a failed backup must not stop the app from starting.
+            let _ = std::fs::rename(path, sibling(path, ".bak"));
+            Settings::default()
+        }
+    }
+}
+
+/// Writes `settings` to `path` through a temporary file and a rename, so a crash never leaves half a file.
+pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
+    let tmp = sibling(path, ".tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(dir: &tempfile::TempDir, text: &str) -> PathBuf {
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(&dir.path().join("settings.json")), Settings::default());
+    }
+
+    #[test]
+    fn corrupt_file_gives_defaults_and_is_kept_as_bak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, "{ not json");
+        assert_eq!(load(&path), Settings::default());
+        assert_eq!(std::fs::read_to_string(dir.path().join("settings.json.bak")).unwrap(), "{ not json");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn older_file_keeps_its_fields_and_defaults_the_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, r#"{"font_size": 18, "terminal_theme": "Altor Light", "select_to_copy": false}"#);
+        let s = load(&path);
+        assert_eq!(s.font_size, 18.0);
+        assert_eq!(s.terminal_theme, "Altor Light");
+        assert!(!s.select_to_copy);
+        assert_eq!(s.terminal_tabs_position, TabsPosition::Top);
+        assert_eq!(s.app_theme, AppTheme::Dark);
+        assert!(s.option_as_alt);
+        assert!(s.right_click_paste && s.confirm_multiline_paste);
+    }
+
+    #[test]
+    fn saved_settings_reload_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("settings.json");
+        let s = Settings {
+            font_family: Some("Consolas".into()),
+            font_size: 17.5,
+            terminal_theme: "Solarized Dark".into(),
+            select_to_copy: false,
+            right_click_paste: false,
+            confirm_multiline_paste: false,
+            terminal_tabs_position: TabsPosition::Sidebar,
+            app_theme: AppTheme::Light,
+            option_as_alt: false,
+        };
+        save(&path, &s).unwrap();
+        assert_eq!(load(&path), s);
+        assert!(!dir.path().join("nested").join("settings.json.tmp").exists());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(r#""terminal_tabs_position": "sidebar""#) && text.contains(r#""app_theme": "light""#));
+    }
+
+    #[test]
+    fn unknown_enum_values_default_only_their_own_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, r#"{"terminal_tabs_position": "bottom", "app_theme": "sepia", "font_size": 20, "option_as_alt": false}"#);
+        let s = load(&path);
+        assert_eq!(s.terminal_tabs_position, TabsPosition::Top);
+        assert_eq!(s.app_theme, AppTheme::Dark);
+        assert_eq!(s.font_size, 20.0);
+        assert!(!s.option_as_alt);
+        assert!(!dir.path().join("settings.json.bak").exists());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn font_size_outside_the_supported_range_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(&file(&dir, r#"{"font_size": 2}"#)).font_size, FONT_SIZE_MIN);
+        assert_eq!(load(&file(&dir, r#"{"font_size": 400}"#)).font_size, FONT_SIZE_MAX);
+    }
+}

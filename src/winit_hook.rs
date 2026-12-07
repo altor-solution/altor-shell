@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn composition_and_commits_reach_only_the_tab_shown_at_that_moment() {
-        let mut tabs = Tabs::new(crate::text_raster::Fonts::load(), false);
+        let mut tabs = Tabs::new(crate::text_raster::Fonts::load(None), false);
         let wires: Vec<_> = (0..3)
             .map(|_| {
                 let (v, sent, tx) = view_on_wire();

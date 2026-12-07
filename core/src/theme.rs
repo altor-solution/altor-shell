@@ -172,6 +172,27 @@ pub const fn palette(mode: ThemeMode) -> &'static Palette {
     }
 }
 
+/// Ground, text and selection colours of a terminal; the ANSI colours stay the same in every theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalTheme {
+    pub name: &'static str,
+    /// Also what the settings page paints as the theme's swatch.
+    pub background: Rgba,
+    pub foreground: Rgba,
+    pub selection: Rgba,
+}
+
+pub const TERMINAL_THEMES: [TerminalTheme; 3] = [
+    TerminalTheme { name: "Altor Dark", background: Rgba::rgb(0x181c22), foreground: Rgba::rgb(0xd4d4d4), selection: Rgba::rgb(0x264f78) },
+    TerminalTheme { name: "Altor Light", background: Rgba::rgb(0xffffff), foreground: Rgba::rgb(0x1b1b1b), selection: Rgba::rgb(0xadd6ff) },
+    TerminalTheme { name: "Solarized Dark", background: Rgba::rgb(0x002b36), foreground: Rgba::rgb(0x93a1a1), selection: Rgba::rgb(0x073642) },
+];
+
+/// The built-in theme called `name`; an unknown name (a theme a newer client saved) gives Altor Dark.
+pub fn terminal_theme(name: &str) -> &'static TerminalTheme {
+    TERMINAL_THEMES.iter().find(|t| t.name == name).unwrap_or(&TERMINAL_THEMES[0])
+}
+
 /// Corner radii in px (fluentkit: control 4, button 6, card 8; overlay 10).
 pub mod radius {
     pub const SM: f32 = 4.0;
@@ -260,5 +281,11 @@ mod tests {
         assert!(EASE_OUT_EXPO.at(0.2) > 0.5);
         assert!((EASE_OUT_EXPO.at(1.0) - 1.0).abs() < 1e-3);
         assert!(EASE_STD.at(0.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn unknown_terminal_theme_falls_back_to_altor_dark() {
+        assert_eq!(terminal_theme("Solarized Dark").background, Rgba::rgb(0x002b36));
+        assert_eq!(terminal_theme("No Such Theme").name, "Altor Dark");
     }
 }

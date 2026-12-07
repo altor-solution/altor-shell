@@ -5,20 +5,41 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use altor_shell_core::term::{CursorPos, Grid, GridCell, TermColors, Terminal};
-use altor_shell_core::theme::DARK;
+use altor_shell_core::settings::{DEFAULT_TERMINAL_THEME, FONT_SIZE_DEFAULT};
+use altor_shell_core::theme::{DARK, TerminalTheme, terminal_theme};
 use slint::Image;
 use swash::text::Codepoint;
 
 use crate::text_raster::{BOLD, Canvas, Fonts, ITALIC, MonoFont, Rgb, draw_special, rgb};
 
-const FONT_PX: f32 = 12.0;
-const ROW_H: f32 = 18.0;
 const PAD_X: f32 = 10.0;
 const PAD_Y: f32 = 6.0;
 const SCROLLBAR_W: f32 = 8.0;
-const TERM_BG: Rgb = [DARK.code_bg.r, DARK.code_bg.g, DARK.code_bg.b];
-const CURSOR: Rgb = [0xcc, 0xcc, 0xcc];
-const SELECTION: Rgb = [DARK.selection.r, DARK.selection.g, DARK.selection.b];
+/// Row height as a multiple of the font size.
+const ROW_H_RATIO: f32 = 1.5;
+
+/// What a terminal looks like apart from its font face: text size and the theme's ground, text and selection colours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// Logical pixels.
+    pub font_px: f32,
+    pub bg: Rgb,
+    pub fg: Rgb,
+    pub selection: Rgb,
+}
+
+impl Look {
+    pub fn new(font_px: f32, theme: &TerminalTheme) -> Look {
+        Look { font_px, bg: rgb(theme.background), fg: rgb(theme.foreground), selection: rgb(theme.selection) }
+    }
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look::new(FONT_SIZE_DEFAULT, terminal_theme(DEFAULT_TERMINAL_THEME))
+    }
+}
+
 /// Composition text: warn underline over a warn tint.
 const PREEDIT_LINE: Rgb = [DARK.warn.r, DARK.warn.g, DARK.warn.b];
 const PREEDIT_TINT: Rgb = [DARK.warn_tint.r, DARK.warn_tint.g, DARK.warn_tint.b];
@@ -198,6 +219,7 @@ fn row_hash(grid: &Grid, r: usize, sel: Option<(usize, usize)>, cursor: Option<u
 pub struct TermView {
     fonts: Rc<Fonts>,
     font: MonoFont,
+    look: Look,
     scale: f32,
     /// Logical size of the surface.
     size: (f32, f32),
@@ -229,10 +251,12 @@ pub struct TermView {
 
 impl TermView {
     pub fn new(fonts: Rc<Fonts>) -> TermView {
-        let font = MonoFont::new(fonts.clone(), FONT_PX);
+        let look = Look::default();
+        let font = MonoFont::new(fonts.clone(), look.font_px);
         let mut v = TermView {
             fonts,
             font,
+            look,
             scale: 1.0,
             size: (0.0, 0.0),
             term: None,
@@ -263,9 +287,9 @@ impl TermView {
     }
 
     fn metrics(&mut self) {
-        self.font = MonoFont::new(self.fonts.clone(), FONT_PX * self.scale);
+        self.font = MonoFont::new(self.fonts.clone(), self.look.font_px * self.scale);
         self.cw = self.font.cell_w as i32;
-        self.rh = (ROW_H * self.scale).round() as i32;
+        self.rh = (self.look.font_px * ROW_H_RATIO * self.scale).round() as i32;
         self.pad_x = (PAD_X * self.scale).round() as i32;
         self.pad_y = (PAD_Y * self.scale).round() as i32;
         self.base = ((self.rh as f32 - self.font.natural_height()) / 2.0 + self.font.ascent).round() as i32;
@@ -280,6 +304,31 @@ impl TermView {
             return;
         }
         self.size = (w, h);
+        self.layout();
+    }
+
+    /// Text size or colours changed (settings): new cell metrics when the size moved, then every row repainted.
+    pub fn set_look(&mut self, look: Look) {
+        if self.look == look {
+            return;
+        }
+        let resized = self.look.font_px != look.font_px;
+        self.look = look;
+        if resized {
+            self.metrics();
+            if self.size != (0.0, 0.0) {
+                self.layout();
+                return;
+            }
+        }
+        self.force = true;
+        self.hashes.clear();
+        self.paint();
+    }
+
+    /// Fits the canvas, the cell grid and the shell to the surface size at the current metrics, and repaints.
+    fn layout(&mut self) {
+        let (w, h, scale) = (self.size.0, self.size.1, self.scale);
         let (pw, ph) = ((w * scale).round() as usize, (h * scale).round() as usize);
         self.canvas = Canvas::new(pw, ph);
         let sb = (SCROLLBAR_W * scale).round() as i32;
@@ -365,7 +414,7 @@ impl TermView {
         let sb_w = (SCROLLBAR_W * self.scale).round() as i32;
         let (w, h) = (self.canvas.w as i32, self.canvas.h as i32);
         if self.force {
-            self.canvas.fill_rect(0, 0, w, h, TERM_BG);
+            self.canvas.fill_rect(0, 0, w, h, self.look.bg);
             self.hashes.clear();
             self.scrollbar = (usize::MAX, 0);
         }
@@ -382,7 +431,7 @@ impl TermView {
         };
         if self.hashes.len() != grid.rows {
             self.hashes = vec![0; grid.rows];
-            self.canvas.fill_rect(0, 0, w, h, TERM_BG);
+            self.canvas.fill_rect(0, 0, w, h, self.look.bg);
         }
         if let Some(c) = grid.cursor {
             self.ime_at = c;
@@ -416,7 +465,7 @@ impl TermView {
         if self.scrollbar != (history, offset) {
             self.scrollbar = (history, offset);
             let x = w - sb_w;
-            self.canvas.fill_rect(x, 0, sb_w, h, TERM_BG);
+            self.canvas.fill_rect(x, 0, sb_w, h, self.look.bg);
             if history > 0 {
                 let total = (history + grid.rows) as f32;
                 let thumb_h = ((grid.rows as f32 / total) * h as f32).max(24.0 * self.scale);
@@ -433,10 +482,10 @@ impl TermView {
         let sb_w = (SCROLLBAR_W * self.scale).round() as i32;
         let y = self.pad_y + r as i32 * self.rh;
         let (w, cw, rh, base) = (self.canvas.w as i32 - sb_w, self.cw, self.rh, self.base);
-        self.canvas.fill_rect(0, y, w, rh, TERM_BG);
+        self.canvas.fill_rect(0, y, w, rh, self.look.bg);
         let scale = self.scale;
-        // Cells on the engine's default background show the theme's terminal ground instead.
-        let engine_bg = rgb(TermColors::default().bg);
+        // Cells on the engine's default colours show the theme's text and terminal ground instead.
+        let (engine_bg, engine_fg) = (rgb(TermColors::default().bg), rgb(TermColors::default().fg));
         for c in 0..grid.cols {
             let cell: &GridCell = grid.cell(r, c);
             if cell.spacer {
@@ -445,21 +494,24 @@ impl TermView {
             let x = self.pad_x + c as i32 * cw;
             let span = if cell.wide { 2 } else { 1 };
             let (mut fg, mut bg): (Rgb, Rgb) = (rgb(cell.fg), rgb(cell.bg));
-            if bg == engine_bg {
-                bg = TERM_BG;
+            if fg == engine_fg {
+                fg = self.look.fg;
             }
-            if bg != TERM_BG {
+            if bg == engine_bg {
+                bg = self.look.bg;
+            }
+            if bg != self.look.bg {
                 self.canvas.fill_rect(x, y, cw * span, rh, bg);
             }
             if sel.is_some_and(|(a, b)| c >= a && c <= b) {
-                self.canvas.fill_rect(x, y, cw * span, rh, SELECTION);
-                bg = SELECTION;
+                self.canvas.fill_rect(x, y, cw * span, rh, self.look.selection);
+                bg = self.look.selection;
             }
             if cur == Some(c) {
-                self.canvas.fill_rect(x, y, cw * span, rh, CURSOR);
+                self.canvas.fill_rect(x, y, cw * span, rh, self.look.fg);
                 std::mem::swap(&mut fg, &mut bg);
-                if fg == CURSOR {
-                    fg = TERM_BG;
+                if fg == self.look.fg {
+                    fg = self.look.bg;
                 }
             }
             if (cell.ch != ' ' && cell.ch != '\0') || !cell.zerowidth.is_empty() {
@@ -495,9 +547,9 @@ impl TermView {
         let span_w = width as i32 * cw;
         let line = (scale.round() as i32).max(1);
         let under = y + base + (3.0 * scale).round() as i32;
-        let fg = rgb(TermColors::default().fg);
+        let fg = self.look.fg;
         self.canvas.set_clip(Some([0, y, self.canvas.w as i32 - sb_w, y + rh]));
-        self.canvas.fill_rect(x0, y, span_w, rh, TERM_BG);
+        self.canvas.fill_rect(x0, y, span_w, rh, self.look.bg);
         self.canvas.blend_rect(x0, y, span_w, rh, PREEDIT_TINT, DARK.warn_tint.a);
         self.canvas.fill_rect(x0, under, span_w, line, PREEDIT_LINE);
         let (a, b) = self.preedit_caret.unwrap_or((usize::MAX, usize::MAX));
@@ -519,7 +571,7 @@ impl TermView {
         match caret_x {
             Some(cx) => self.canvas.fill_rect(cx, y, line, rh, fg),
             // A caret after the text shows as the terminal's own block cursor.
-            None if a == text.len() => self.canvas.fill_rect(x, y, cw, rh, CURSOR),
+            None if a == text.len() => self.canvas.fill_rect(x, y, cw, rh, self.look.fg),
             None => {}
         }
         self.preedit = text;
@@ -613,7 +665,7 @@ impl TermView {
     /// Wheel / touchpad: positive `dy` scrolls up into history.
     pub fn wheel(&mut self, dy: f32) {
         let Some(term) = self.term.as_mut() else { return };
-        let lines = (dy / ROW_H * 1.0).round() as i32;
+        let lines = (dy / (self.look.font_px * ROW_H_RATIO)).round() as i32;
         let lines = if lines == 0 { dy.signum() as i32 } else { lines };
         term.scroll_display(lines);
         self.force_rows();
@@ -715,7 +767,7 @@ pub(crate) fn view_on_wire() -> (TermView, Rc<std::cell::RefCell<Vec<u8>>>, std:
         }
     }
 
-    let mut v = TermView::new(Fonts::load());
+    let mut v = TermView::new(Fonts::load(None));
     v.resize(800.0, 400.0, 1.0);
     let sent = Rc::new(std::cell::RefCell::new(Vec::new()));
     let (tx, rx) = std::sync::mpsc::channel();
