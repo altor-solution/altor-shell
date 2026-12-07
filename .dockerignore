@@ -1,0 +1,11 @@
+# Only the cargo workspace is needed to build altor-server.
+.git
+.github
+target
+deploy
+docs
+plans
+.claude
+session-state
+Dockerfile
+.dockerignore

@@ -1,0 +1,35 @@
+# altor-server behind Caddy (automatic HTTPS). Run from this directory, see docs/server-setup.md.
+# Create the access token BEFORE the first `up`:
+#   docker compose run --rm altor-server init --data /data/altor.db
+name: altor-sync
+
+services:
+  altor-server:
+    build:
+      context: ..
+    image: altor-server:local
+    restart: unless-stopped
+    volumes:
+      - altor-data:/data
+    # No published ports: only caddy reaches 1234, over the compose network.
+
+  caddy:
+    image: caddy:2.11@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    restart: unless-stopped
+    depends_on:
+      - altor-server
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      ALTOR_DOMAIN: ${ALTOR_DOMAIN:?set ALTOR_DOMAIN (in deploy/.env) to the public DNS name of this host}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  altor-data:
+  caddy-data:
+  caddy-config:

@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use altor_proto::VaultDoc;
-use rusqlite::{Connection, OptionalExtension, params};
+use altor_proto::{AppliedItem, ItemRecord, ItemsPage, PushItem, PushResult, VaultDoc};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 const TOKEN_HASH_KEY: &str = "token_hash";
@@ -46,6 +46,15 @@ pub enum PutOutcome {
     VaultMismatch,
     /// The upload is older than the stored document; carries the stored one.
     Stale(VaultDoc),
+}
+
+/// Why an items request was refused before touching any row.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VaultRefusal {
+    /// No vault document is stored yet.
+    NoVault,
+    /// The request names a different vault than the stored document.
+    Mismatch,
 }
 
 pub fn hash_token(token: &str) -> [u8; 32] {
@@ -158,6 +167,109 @@ impl Store {
         tx.commit()?;
         Ok(PutOutcome::Stored)
     }
+
+    /// Rows with `rev > since` in ascending rev order. `latest_rev` is derived from the
+    /// returned rows only (`since` when none), never from the global counter, so a client
+    /// cannot skip past a row committed after this read.
+    pub fn items_since(&self, vault_id: &str, since: i64) -> Result<Result<ItemsPage, VaultRefusal>, StoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if let Err(refusal) = check_vault_id(&tx, vault_id)? {
+            return Ok(Err(refusal));
+        }
+        let items = {
+            let mut stmt = tx.prepare(
+                "SELECT id, kind, rev, ciphertext, deleted, updated_at FROM items WHERE rev > ?1 ORDER BY rev",
+            )?;
+            stmt.query_map([since], item_from_row)?.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        let latest_rev = items.last().map_or(since, |i| i.rev);
+        Ok(Ok(ItemsPage { items, latest_rev }))
+    }
+
+    /// Applies a batch in one write transaction. Each item is a compare-and-set on its
+    /// `base_rev`: `0` creates a missing row, otherwise it must equal the stored rev.
+    /// Anything else is a conflict and the row is left as it is. Rows are never removed;
+    /// a deletion is a row kept with `deleted = true`.
+    pub fn apply_batch(&self, vault_id: &str, items: &[PushItem]) -> Result<Result<PushResult, VaultRefusal>, StoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Err(refusal) = check_vault_id(&tx, vault_id)? {
+            return Ok(Err(refusal));
+        }
+        let start_rev = read_rev(&tx)?;
+        let mut rev = start_rev;
+        let mut result = PushResult { applied: Vec::new(), conflicts: Vec::new() };
+        for item in items {
+            let current = tx
+                .query_row(
+                    "SELECT id, kind, rev, ciphertext, deleted, updated_at FROM items WHERE id = ?1",
+                    [&item.id],
+                    item_from_row,
+                )
+                .optional()?;
+            let base_matches = match &current {
+                Some(row) => row.rev == item.base_rev,
+                None => item.base_rev == 0,
+            };
+            if !base_matches {
+                // A row the server does not have is reported at rev 0 ("absent"), so the
+                // client can re-create it with base_rev 0.
+                result.conflicts.push(current.unwrap_or_else(|| ItemRecord {
+                    id: item.id.clone(),
+                    kind: item.kind.clone(),
+                    rev: 0,
+                    ciphertext: String::new(),
+                    deleted: true,
+                    updated_at: 0,
+                }));
+                continue;
+            }
+            rev += 1;
+            tx.execute(
+                "INSERT INTO items (id, kind, rev, ciphertext, deleted, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                     kind = excluded.kind, rev = excluded.rev, ciphertext = excluded.ciphertext,
+                     deleted = excluded.deleted, updated_at = excluded.updated_at",
+                params![item.id, item.kind, rev, item.ciphertext, item.deleted, item.updated_at],
+            )?;
+            result.applied.push(AppliedItem { id: item.id.clone(), rev });
+        }
+        if rev != start_rev {
+            tx.execute("UPDATE meta SET value = ?1 WHERE key = 'rev'", [rev.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(Ok(result))
+    }
+}
+
+fn check_vault_id(conn: &Connection, vault_id: &str) -> Result<Result<(), VaultRefusal>, StoreError> {
+    let stored: Option<String> = conn
+        .query_row("SELECT vault_id FROM vault WHERE id = 1", [], |r| r.get(0))
+        .optional()?;
+    Ok(match stored {
+        None => Err(VaultRefusal::NoVault),
+        Some(id) if id != vault_id => Err(VaultRefusal::Mismatch),
+        Some(_) => Ok(()),
+    })
+}
+
+fn read_rev(conn: &Connection) -> Result<i64, StoreError> {
+    let value: String = conn.query_row("SELECT value FROM meta WHERE key = 'rev'", [], |r| r.get(0))?;
+    value.parse().map_err(|_| StoreError::Corrupt(format!("meta.rev is not an integer: {value}")))
+}
+
+fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
+    Ok(ItemRecord {
+        id: r.get(0)?,
+        kind: r.get(1)?,
+        rev: r.get(2)?,
+        ciphertext: r.get(3)?,
+        deleted: r.get(4)?,
+        updated_at: r.get(5)?,
+    })
 }
 
 fn read_vault(conn: &Connection) -> Result<Option<VaultDoc>, StoreError> {
