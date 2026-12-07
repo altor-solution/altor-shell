@@ -143,7 +143,7 @@ export component TitleBar inherits Rectangle {
         spacing: 4px;
         Rectangle {
             width: 30px;
-            IconButton { size: 30px; icon: Icons.sidebar; clicked => { root.toggle-sidebar(); } }
+            if root.tools-visible: IconButton { size: 30px; icon: Icons.sidebar; clicked => { root.toggle-sidebar(); } }
         }
         HorizontalLayout {
             padding-left: 4px;
