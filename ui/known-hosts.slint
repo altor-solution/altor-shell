@@ -1,0 +1,21 @@
+import { Theme } from "theme.slint";
+
+// The Known Hosts page. Dialogs it opens go in KnownHostsDialogs and are mounted while Ov.modal is "known-hosts"; pick the dialog with a property on the page's bridge.
+export component KnownHostsPage inherits Rectangle {
+    Text {
+        x: 24px;
+        y: 20px;
+        text: "Known Hosts";
+        color: Theme.text;
+        font-size: Theme.font-xl;
+        font-weight: 600;
+    }
+}
+
+export component KnownHostsDialogs inherits Rectangle {
+}
+
+// Set from Rust.
+export global KnownHostsBridge {
+    in property <bool> ready;
+}

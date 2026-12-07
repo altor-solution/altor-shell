@@ -1,0 +1,25 @@
+import { Theme } from "theme.slint";
+
+// The Hosts page. Dialogs it opens go in HostsDialogs and are mounted while Ov.modal is "hosts"; pick the dialog with a property on the page's bridge.
+export component HostsPage inherits Rectangle {
+    Text {
+        x: 24px;
+        y: 20px;
+        text: "Hosts";
+        color: Theme.text;
+        font-size: Theme.font-xl;
+        font-weight: 600;
+    }
+}
+
+export component HostsDialogs inherits Rectangle {
+}
+
+// Set from Rust.
+export global HostsBridge {
+    in property <bool> ready;
+}
+
+// Host groups listed in the sidebar under the nav links.
+export component GroupsList inherits Rectangle {
+}

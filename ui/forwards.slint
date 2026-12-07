@@ -1,0 +1,21 @@
+import { Theme } from "theme.slint";
+
+// The Port Forwarding page. Dialogs it opens go in ForwardsDialogs and are mounted while Ov.modal is "forwards"; pick the dialog with a property on the page's bridge.
+export component ForwardsPage inherits Rectangle {
+    Text {
+        x: 24px;
+        y: 20px;
+        text: "Port Forwarding";
+        color: Theme.text;
+        font-size: Theme.font-xl;
+        font-weight: 600;
+    }
+}
+
+export component ForwardsDialogs inherits Rectangle {
+}
+
+// Set from Rust.
+export global ForwardsBridge {
+    in property <bool> ready;
+}

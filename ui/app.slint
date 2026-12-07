@@ -9,20 +9,16 @@ import { SettingsPage, Prefs, ThemeChip } from "settings.slint";
 import { Tone } from "controls.slint";
 import { SshUi, AuthField, QuickConnectDialog, AuthPromptDialog, HostKeyDialog } from "ssh-dialogs.slint";
 import { VaultUi, UnlockScreen, CreateVaultScreen, ChangePasswordDialog } from "vault-unlock.slint";
+import { Nav, Page, VaultArea } from "vault.slint";
+import { HostsBridge, GroupsList, HostsDialogs } from "hosts.slint";
+import { KeysBridge, KeychainDialogs } from "keychain.slint";
+import { ForwardsBridge, ForwardsDialogs } from "forwards.slint";
+import { KnownHostsBridge, KnownHostsDialogs } from "known-hosts.slint";
 export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
+export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge }
 
 // Where the open terminals are listed.
 export enum TabsPosition { top, sidebar }
-
-// What the content area shows until the vault pages exist.
-component VaultPlaceholder inherits Rectangle {
-    VerticalLayout {
-        alignment: center;
-        spacing: 6px;
-        Text { text: "Vault"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; horizontal-alignment: center; }
-        Text { text: "Hosts, keys and sync are not available yet."; color: Theme.muted; font-size: Theme.font-md; horizontal-alignment: center; }
-    }
-}
 
 // Invisible strip along a window edge that starts a system resize.
 component ResizeEdge inherits TouchArea {
@@ -52,7 +48,6 @@ export component App inherits Window {
     // The strip under the terminal.
     in property <string> term-endpoint;
     in property <string> term-size;
-    in property <string> term-forward;
     in property <bool> term-composing;
     in property <string> term-hint;
     callback term-key <=> term.key;
@@ -181,7 +176,18 @@ export component App inherits Window {
                     settings-enabled: true;
                     settings-active: root.settings-shown;
                     footer-title: "Vault unlocked";
-                    footer-sub: "Local only";
+                    footer-sub: Nav.vault-subline;
+                    nav-enabled: [Nav.hosts-enabled, Nav.keychain-enabled, Nav.forwards-enabled, Nav.known-hosts-enabled];
+                    nav-count: [Nav.hosts-count, Nav.keychain-count, Nav.forwards-count, Nav.known-hosts-count];
+                    forwards-on: Nav.forwards-on;
+                    nav-active: root.vault-shown && !root.settings-shown ? (Nav.page == Page.hosts ? 0 : Nav.page == Page.keychain ? 1 : Nav.page == Page.forwards ? 2 : 3) : -1;
+                    nav(i) => {
+                        Nav.page = i == 0 ? Page.hosts : i == 1 ? Page.keychain : i == 2 ? Page.forwards : Page.known-hosts;
+                        Nav.navigate(Nav.page);
+                        root.settings-shown = false;
+                        root.show-vault();
+                        shortcuts.focus();
+                    }
                     lock-visible: !root.locked;
                     lock => { root.lock-vault(); }
                     settings => {
@@ -205,6 +211,7 @@ export component App inherits Window {
                     tab-rename(id, text) => { root.tab-rename(id, text); }
                     new-menu(x, y) => { root.new-menu(x, y); }
                     editing-done => { root.focus-terminal(); }
+                    GroupsList { }
                 }
                 // Content: no panel of its own, the terminal fills it with the status strip under it.
                 VerticalLayout {
@@ -220,13 +227,13 @@ export component App inherits Window {
                             ime-textinput: root.ime-textinput;
                             ime-area: root.term-ime-area;
                         }
-                        if root.vault-shown && !root.settings-shown: VaultPlaceholder { }
+                        if root.vault-shown && !root.settings-shown: VaultArea { width: parent.width; height: parent.height; }
                         if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
                     }
                     if !root.vault-shown && !root.settings-shown: TermStatusBar {
                         endpoint: root.term-endpoint;
                         size: root.term-size;
-                        forward: root.term-forward;
+                        forward: Nav.forward-status;
                         composing: root.term-composing;
                         hint: root.term-hint;
                     }
@@ -286,6 +293,11 @@ export component App inherits Window {
         if Ov.modal == "ssh-auth": AuthPromptDialog { }
         if Ov.modal == "ssh-hostkey": HostKeyDialog { }
         if Ov.modal == "vault-password": ChangePasswordDialog { }
+        // One modal id per page ("hosts", "keys", "forwards", "known-hosts"); the page picks its dialog through its own bridge.
+        if Ov.modal == "hosts": HostsDialogs { }
+        if Ov.modal == "keys": KeychainDialogs { }
+        if Ov.modal == "forwards": ForwardsDialogs { }
+        if Ov.modal == "known-hosts": KnownHostsDialogs { }
     }
     ToastHost { width: parent.width; height: parent.height; }
 }

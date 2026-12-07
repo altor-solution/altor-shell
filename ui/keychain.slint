@@ -1,0 +1,21 @@
+import { Theme } from "theme.slint";
+
+// The Keychain page. Dialogs it opens go in KeychainDialogs and are mounted while Ov.modal is "keys"; pick the dialog with a property on the page's bridge.
+export component KeychainPage inherits Rectangle {
+    Text {
+        x: 24px;
+        y: 20px;
+        text: "Keychain";
+        color: Theme.text;
+        font-size: Theme.font-xl;
+        font-weight: 600;
+    }
+}
+
+export component KeychainDialogs inherits Rectangle {
+}
+
+// Set from Rust.
+export global KeysBridge {
+    in property <bool> ready;
+}

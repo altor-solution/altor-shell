@@ -135,10 +135,11 @@ export component Sidebar inherits Rectangle {
                     width: parent.width;
                     name: item.title;
                     sub: item.sub;
+                    status-text: item.status == Tone.warn ? item.sub : "";
                     monogram: item.monogram;
                     avatar-bg: item.local ? Theme.avatar-accent-bg : Theme.avatar-slate-bg;
                     avatar-fg: item.local ? Theme.avatar-accent-fg : Theme.avatar-slate-fg;
-                    status: item.running ? Tone.ok : Tone.neutral;
+                    status: item.status;
                     meta: item.shortcut;
                     active: item.active;
                 }

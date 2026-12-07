@@ -1,0 +1,36 @@
+import { HostsPage } from "hosts.slint";
+import { KeychainPage } from "keychain.slint";
+import { ForwardsPage } from "forwards.slint";
+import { KnownHostsPage } from "known-hosts.slint";
+
+// The vault pages the sidebar links switch between.
+export enum Page { hosts, keychain, forwards, known-hosts }
+
+// Page router state shared by the sidebar, the content area and the status strip. Rust sets the `in` properties.
+export global Nav {
+    in-out property <Page> page: Page.hosts;
+    callback navigate(Page);
+    // Whether each sidebar link works, and its right-hand count.
+    in property <bool> hosts-enabled: true;
+    in property <bool> keychain-enabled: true;
+    in property <bool> forwards-enabled: true;
+    in property <bool> known-hosts-enabled: true;
+    in property <string> hosts-count;
+    in property <string> keychain-count;
+    in property <string> forwards-count;
+    in property <string> known-hosts-count;
+    // The forwards count reads "N on", drawn in the ok colour.
+    in property <bool> forwards-on;
+    // Sidebar footer sub-line.
+    in property <string> vault-subline: "Local only";
+    // Port-forward summary in the terminal status strip; empty hides it.
+    in property <string> forward-status;
+}
+
+// The content area while the vault is shown: exactly one page, by Nav.page.
+export component VaultArea inherits Rectangle {
+    if Nav.page == Page.hosts: HostsPage { width: parent.width; height: parent.height; }
+    if Nav.page == Page.keychain: KeychainPage { width: parent.width; height: parent.height; }
+    if Nav.page == Page.forwards: ForwardsPage { width: parent.width; height: parent.height; }
+    if Nav.page == Page.known-hosts: KnownHostsPage { width: parent.width; height: parent.height; }
+}
