@@ -2,7 +2,8 @@ import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Ov } from "state.slint";
 import { Icon, Icons, ScrollThumb } from "primitives.slint";
-import { PillTab, Sw, Seg } from "controls.slint";
+import { Btn, PillTab, Sw, Seg } from "controls.slint";
+import { VaultUi } from "vault-unlock.slint";
 
 // A terminal theme the settings page offers: its name and the colour of its swatch.
 export struct ThemeChip { name: string, swatch: color }
@@ -31,6 +32,9 @@ export global Prefs {
     callback font-size-picked(int);
     callback terminal-theme-picked(string);
     callback toggle-picked(string, bool);
+    // Security: open the change-password dialog; keep or forget the vault key in the OS keychain.
+    callback change-password();
+    callback remember-picked(bool);
 }
 
 // Select trigger: shows `label` and opens the shared select list under it.
@@ -422,7 +426,21 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
                     sync := EmptySection { title: "Sync"; }
-                    security := EmptySection { title: "Security"; }
+                    security := SetSection {
+                        title: "Security";
+                        SetRow {
+                            label: "Master password";
+                            tip: "Opens the vault. It never leaves this device and cannot be recovered.";
+                            Btn { label: "Change master password…"; clicked => { Prefs.change-password(); } }
+                        }
+                        ToggleRow {
+                            rule: true;
+                            label: "Remember on this device";
+                            tip: "Keeps the vault key in " + VaultUi.keychain + " so Altor Shell opens without the password. Other apps running as you can read it there. Lock always asks for the password.";
+                            on <=> VaultUi.remember;
+                            toggled(v) => { Prefs.remember-picked(v); }
+                        }
+                    }
                     about := Rectangle {
                         max-width: 760px;
                         height: card.preferred-height;

@@ -3,6 +3,7 @@
 //! The store only moves raw rows: ciphertext and the plaintext metadata sync needs. It never
 //! sees keys or decrypted data; all cryptography lives in [`crate::vault`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -290,6 +291,18 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Number of live (not deleted) items per `kind`, read from the plaintext metadata alone: the locked screen shows
+    /// it without the vault key.
+    pub fn count_live_by_kind(&self) -> StoreResult<BTreeMap<String, usize>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT kind, COUNT(*) FROM items WHERE deleted = 0 GROUP BY kind")?;
+        let counts = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .map(|r| r.map(|(kind, n)| (kind, usize::try_from(n).unwrap_or(0))))
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        Ok(counts)
+    }
+
     /// Reads a `meta` value (e.g. `last_pulled_rev`).
     pub fn meta(&self, key: &str) -> StoreResult<Option<String>> {
         let conn = self.conn();
@@ -309,5 +322,43 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, kind: &str, deleted: bool) -> RawRow {
+        RawRow {
+            id: id.into(),
+            kind: kind.into(),
+            rev: 0,
+            ciphertext: vec![0; 40],
+            deleted,
+            updated_at: 1,
+            dirty: true,
+        }
+    }
+
+    #[test]
+    fn live_counts_leave_out_deleted_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        assert!(store.count_live_by_kind().unwrap().is_empty());
+        let rows = [
+            row("h1", "host", false),
+            row("h2", "host", false),
+            row("h3", "host", true),
+            row("k1", "key", false),
+            row("f1", "forward", true),
+        ];
+        for r in &rows {
+            store.put_row(r).unwrap();
+        }
+        let counts = store.count_live_by_kind().unwrap();
+        assert_eq!(counts.get("host"), Some(&2));
+        assert_eq!(counts.get("key"), Some(&1));
+        assert_eq!(counts.get("forward"), None);
     }
 }

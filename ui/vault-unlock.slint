@@ -1,0 +1,370 @@
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "primitives.slint";
+import { Btn, Hr, Note, Spinner } from "controls.slint";
+import { Ov } from "state.slint";
+
+// State of the vault gate: written by src/vault_ui.rs, read by the screens and the dialog below.
+export global VaultUi {
+    // No vault yet: the card creates one instead of unlocking it.
+    in property <bool> creating;
+    // "5 hosts · 3 keys · 4 forwards", from the vault's plaintext metadata.
+    in property <string> counts;
+    // Where "Remember on this device" keeps the key: "Windows Credential Manager", "macOS Keychain".
+    in property <string> keychain;
+    // The vault key is kept in the keychain (the card's checkbox, the Settings switch).
+    in-out property <bool> remember;
+    // Key derivation is running.
+    in property <bool> busy;
+    in-out property <string> error;
+    in-out property <string> password;
+    in-out property <string> confirm;
+    callback unlock(string, bool);
+    callback create(string, string, bool);
+
+    // Change master password dialog.
+    in-out property <string> cp-old;
+    in-out property <string> cp-new;
+    in-out property <string> cp-confirm;
+    in property <bool> cp-busy;
+    in-out property <string> cp-error;
+    callback change-password(string, string, string);
+}
+
+// Labelled password field; `tall` is the unlock card's 32 px, 14 px variant.
+component SecretField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> tall;
+    in property <bool> invalid;
+    in property <bool> enabled: true;
+    in-out property <string> text <=> input.text;
+    callback edited();
+    callback accepted();
+    public function focus-input() {
+        input.focus();
+    }
+    spacing: 5px;
+    Text { text: root.label; color: Theme.muted; font-size: 12px; }
+    Rectangle {
+        height: root.tall ? 32px : Theme.control-height;
+        border-radius: Theme.radius-field;
+        background: Theme.field;
+        border-width: 1px;
+        border-color: root.invalid ? Theme.danger-tint-border : input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+        opacity: root.enabled ? 1.0 : 0.45;
+        if input.has-focus: Rectangle {
+            x: -3px;
+            y: -3px;
+            width: parent.width + 6px;
+            height: parent.height + 6px;
+            border-radius: Theme.radius-field + 3px;
+            border-width: 3px;
+            border-color: Theme.accent.with-alpha(0.1);
+        }
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            enabled: root.enabled;
+            input-type: InputType.password;
+            color: Theme.text;
+            font-size: root.tall ? 14px : Theme.font-md;
+            selection-background-color: Theme.selection;
+            accessible-label: root.label;
+            edited => { root.edited(); }
+            accepted => { root.accepted(); }
+        }
+    }
+    if root.hint != "": Text { text: root.hint; color: Theme.faint; font-size: 11.5px; wrap: word-wrap; }
+}
+
+// Checkbox with its label; Space toggles it while focused.
+component CheckRow inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    height: max(16px, label.preferred-height);
+    opacity: root.enabled ? 1.0 : 0.45;
+    fs := FocusScope {
+        accessible-role: checkbox;
+        accessible-label: root.text;
+        accessible-checked: root.checked;
+        key-pressed(e) => {
+            if e.text == " " && root.enabled {
+                root.checked = !root.checked;
+                return accept;
+            }
+            return reject;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 16px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: root.checked ? Theme.accent : fs.has-focus ? Theme.accent.with-alpha(0.5) : Theme.control-border;
+                    background: root.checked ? Theme.accent : Theme.field;
+                    animate background { duration: Theme.d-hover; }
+                    if root.checked: Icon { source: Icons.check; width: 12px; height: 12px; tint: Theme.on-accent; }
+                }
+            }
+            label := Text {
+                text: root.text;
+                color: Theme.text-secondary;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+        TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                if root.enabled {
+                    root.checked = !root.checked;
+                    fs.focus();
+                }
+            }
+        }
+    }
+}
+
+// Full-width primary button; shows a spinner instead of taking clicks while `busy`.
+component WideButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> busy;
+    callback clicked;
+    height: 32px;
+    border-radius: Theme.radius-control;
+    background: Theme.accent;
+    border-width: 1px;
+    border-color: Theme.accent-border;
+    accessible-role: button;
+    accessible-label: root.label;
+    Rectangle {
+        border-radius: root.border-radius;
+        background: ta.has-hover && !root.busy ? Theme.on-accent.with-alpha(0.12) : transparent;
+        animate background { duration: Theme.d-hover; }
+    }
+    HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.busy: Rectangle {
+            width: 14px;
+            Spinner { y: (parent.height - self.height) / 2; tone: Theme.on-accent; }
+        }
+        Text { text: root.label; color: Theme.on-accent; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+    }
+    ta := TouchArea {
+        enabled: !root.busy;
+        mouse-cursor: root.busy ? default : pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The locked window's content: an opaque surface with a centred 380 px card (logo, title, sub-line), the screen's
+// own rows, and the note about the master password.
+component LockCard inherits Rectangle {
+    in property <string> title;
+    in property <string> sub;
+    background: Theme.app-bg;
+    // Nothing behind the card takes the pointer.
+    TouchArea { }
+    card := Rectangle {
+        width: min(380px, root.width - 48px);
+        height: body.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: max(24px, (root.height - self.height) / 2);
+        background: Theme.surface-overlay;
+        border-radius: Theme.radius-dialog;
+        border-width: 1px;
+        border-color: Theme.overlay-border;
+        drop-shadow-blur: 48px;
+        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.55 : 0.25);
+        drop-shadow-offset-y: 16px;
+        body := VerticalLayout {
+            padding: 28px;
+            spacing: 16px;
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    border-radius: 10px;
+                    background: @linear-gradient(135deg, Theme.accent 0%, Theme.violet 100%);
+                    Icon { source: Icons.lock; width: 20px; height: 20px; tint: Theme.on-accent; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: root.title; color: Theme.text; font-size: 17px; font-weight: 600; overflow: elide; }
+                    if root.sub != "": Text { text: root.sub; color: Theme.muted; font-size: 12px; overflow: elide; }
+                }
+            }
+            @children
+            Note { text: "The master password never leaves this device and cannot be recovered. Everything in the vault is encrypted before it is saved or synced."; }
+        }
+    }
+}
+
+// Master password prompt for an existing vault. Children go under the divider (the sync set-up link).
+export component UnlockScreen inherits Rectangle {
+    LockCard {
+        width: parent.width;
+        height: parent.height;
+        title: "Unlock your vault";
+        sub: VaultUi.counts;
+        VerticalLayout {
+            spacing: 6px;
+            SecretField {
+                label: "Master password";
+                tall: true;
+                invalid: VaultUi.error != "";
+                enabled: !VaultUi.busy;
+                text <=> VaultUi.password;
+                edited => { VaultUi.error = ""; }
+                accepted => {
+                    if !VaultUi.busy { VaultUi.unlock(VaultUi.password, VaultUi.remember); }
+                }
+                init => { self.focus-input(); }
+            }
+            if VaultUi.error != "": Text { text: VaultUi.error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        }
+        CheckRow {
+            text: "Remember on this device (" + VaultUi.keychain + ")";
+            enabled: !VaultUi.busy;
+            checked <=> VaultUi.remember;
+        }
+        WideButton {
+            label: VaultUi.busy ? "Unlocking…" : "Unlock";
+            busy: VaultUi.busy;
+            clicked => { VaultUi.unlock(VaultUi.password, VaultUi.remember); }
+        }
+        Hr { }
+        @children
+    }
+}
+
+// First run: choose the master password that will encrypt the vault.
+export component CreateVaultScreen inherits Rectangle {
+    LockCard {
+        width: parent.width;
+        height: parent.height;
+        title: "Create your vault";
+        sub: "Hosts, keys and settings are kept encrypted on this device.";
+        SecretField {
+            label: "Master password";
+            hint: "At least 8 characters.";
+            tall: true;
+            enabled: !VaultUi.busy;
+            text <=> VaultUi.password;
+            edited => { VaultUi.error = ""; }
+            accepted => { again.focus-input(); }
+            init => { self.focus-input(); }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            again := SecretField {
+                label: "Confirm master password";
+                tall: true;
+                invalid: VaultUi.error != "";
+                enabled: !VaultUi.busy;
+                text <=> VaultUi.confirm;
+                edited => { VaultUi.error = ""; }
+                accepted => {
+                    if !VaultUi.busy { VaultUi.create(VaultUi.password, VaultUi.confirm, VaultUi.remember); }
+                }
+            }
+            if VaultUi.error != "": Text { text: VaultUi.error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        }
+        CheckRow {
+            text: "Remember on this device (" + VaultUi.keychain + ")";
+            enabled: !VaultUi.busy;
+            checked <=> VaultUi.remember;
+        }
+        WideButton {
+            label: VaultUi.busy ? "Creating…" : "Create vault";
+            busy: VaultUi.busy;
+            clicked => { VaultUi.create(VaultUi.password, VaultUi.confirm, VaultUi.remember); }
+        }
+    }
+}
+
+// Settings → Security → Change master password: the current password, the new one twice. Only the vault key's
+// wrapping changes; items and the remembered key stay as they are.
+export component ChangePasswordDialog inherits FocusScope {
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape && !VaultUi.cp-busy {
+            Ov.modal = "";
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: "Change master password"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text {
+                text: "Your hosts and keys stay as they are; only the password that opens the vault changes. It cannot be recovered.";
+                color: Theme.text-secondary;
+                font-size: Theme.font-md;
+                wrap: word-wrap;
+            }
+        }
+        old := SecretField {
+            label: "Current password";
+            enabled: !VaultUi.cp-busy;
+            text <=> VaultUi.cp-old;
+            edited => { VaultUi.cp-error = ""; }
+            accepted => { fresh.focus-input(); }
+            init => { self.focus-input(); }
+        }
+        fresh := SecretField {
+            label: "New password";
+            hint: "At least 8 characters.";
+            enabled: !VaultUi.cp-busy;
+            text <=> VaultUi.cp-new;
+            edited => { VaultUi.cp-error = ""; }
+            accepted => { again.focus-input(); }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            again := SecretField {
+                label: "Confirm new password";
+                invalid: VaultUi.cp-error != "";
+                enabled: !VaultUi.cp-busy;
+                text <=> VaultUi.cp-confirm;
+                edited => { VaultUi.cp-error = ""; }
+                accepted => {
+                    if !VaultUi.cp-busy { VaultUi.change-password(VaultUi.cp-old, VaultUi.cp-new, VaultUi.cp-confirm); }
+                }
+            }
+            if VaultUi.cp-error != "": Text { text: VaultUi.cp-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            if VaultUi.cp-busy: Rectangle {
+                width: 14px;
+                Spinner { y: (parent.height - self.height) / 2; }
+            }
+            Btn { label: "Cancel"; enabled: !VaultUi.cp-busy; clicked => { Ov.modal = ""; } }
+            Btn {
+                label: "Change password";
+                kind: 1;
+                enabled: !VaultUi.cp-busy;
+                clicked => { VaultUi.change-password(VaultUi.cp-old, VaultUi.cp-new, VaultUi.cp-confirm); }
+            }
+        }
+    }
+}

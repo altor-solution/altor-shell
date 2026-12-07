@@ -8,7 +8,8 @@ import { Sidebar } from "sidebar.slint";
 import { SettingsPage, Prefs, ThemeChip } from "settings.slint";
 import { Tone } from "controls.slint";
 import { SshUi, AuthField, QuickConnectDialog, AuthPromptDialog, HostKeyDialog } from "ssh-dialogs.slint";
-export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink }
+import { VaultUi, UnlockScreen, CreateVaultScreen, ChangePasswordDialog } from "vault-unlock.slint";
+export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
 
 // Where the open terminals are listed.
 export enum TabsPosition { top, sidebar }
@@ -96,9 +97,13 @@ export component App inherits Window {
     callback win-maximize();
     callback win-close();
     callback win-resize(int);
+    // The vault is locked: only the create / unlock card shows. Terminals keep running behind it.
+    in property <bool> locked: true;
+    // The sidebar footer's Lock button.
+    callback lock-vault();
 
     public function focus-terminal() {
-        if !root.vault-shown && !root.settings-shown { term.focus(); }
+        if !root.locked && !root.vault-shown && !root.settings-shown { term.focus(); }
     }
 
     // Std widgets (scrollbars, list) follow the app's own light/dark switch.
@@ -113,7 +118,7 @@ export component App inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
-            if e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
+            if !root.locked && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
                 if e.text.character-count == 1 && e.text.is-float() && e.text != "0" {
                     root.settings-shown = false;
                     root.activate-nth(e.text.to-float());
@@ -131,12 +136,15 @@ export component App inherits Window {
         VerticalLayout {
             titlebar := TitleBar {
                 tabs: root.tabs;
-                tabs-visible: root.tabs-position == TabsPosition.top;
+                tabs-visible: !root.locked && root.tabs-position == TabsPosition.top;
+                tools-visible: !root.locked;
                 vault-shown: root.vault-shown || root.settings-shown;
                 show-theme-toggle: true;
                 apple: root.apple;
                 caption-buttons: root.frameless;
-                toggle-sidebar => { root.sidebar-visible = !root.sidebar-visible; }
+                toggle-sidebar => {
+                    if !root.locked { root.sidebar-visible = !root.sidebar-visible; }
+                }
                 show-vault => {
                     root.settings-shown = false;
                     root.show-vault();
@@ -165,11 +173,17 @@ export component App inherits Window {
                 win-close => { root.win-close(); }
             }
             HorizontalLayout {
+                // Hidden, not removed, while locked: the terminal keeps its size, so nothing reflows behind the card.
                 if root.sidebar-visible: Sidebar {
+                    visible: !root.locked;
                     tabs: root.tabs;
                     tabs-visible: root.tabs-position == TabsPosition.sidebar;
                     settings-enabled: true;
                     settings-active: root.settings-shown;
+                    footer-title: "Vault unlocked";
+                    footer-sub: "Local only";
+                    lock-visible: !root.locked;
+                    lock => { root.lock-vault(); }
                     settings => {
                         root.settings-shown = true;
                         shortcuts.focus();
@@ -200,7 +214,7 @@ export component App inherits Window {
                         term := TerminalSurface {
                             width: parent.width;
                             height: parent.height;
-                            visible: !root.vault-shown && !root.settings-shown;
+                            visible: !root.locked && !root.vault-shown && !root.settings-shown;
                             frame: root.term-frame;
                             apple: root.apple;
                             ime-textinput: root.ime-textinput;
@@ -221,6 +235,14 @@ export component App inherits Window {
         }
     }
 
+    // Locked: the card covers everything under the title bar.
+    if root.locked: Rectangle {
+        y: Theme.titlebar-height;
+        height: root.height - Theme.titlebar-height;
+        if VaultUi.creating: CreateVaultScreen { width: parent.width; height: parent.height; }
+        if !VaultUi.creating: UnlockScreen { width: parent.width; height: parent.height; }
+    }
+
     // Resize edges of the frameless window.
     if root.frameless: Rectangle {
         ResizeEdge { x: 0px; y: 6px; width: 4px; height: parent.height - 12px; dir: 0; mouse-cursor: ew-resize; resize(d) => { root.win-resize(d); } }
@@ -233,7 +255,7 @@ export component App inherits Window {
         ResizeEdge { x: parent.width - 6px; y: parent.height - 6px; width: 6px; height: 6px; dir: 7; mouse-cursor: nwse-resize; resize(d) => { root.win-resize(d); } }
     }
 
-    if root.search-error != "": Rectangle {
+    if !root.locked && root.search-error != "": Rectangle {
         x: titlebar.search-x;
         y: Theme.titlebar-height + 2px;
         width: titlebar.search-width;
@@ -263,6 +285,7 @@ export component App inherits Window {
         if Ov.modal == "ssh-quick": QuickConnectDialog { }
         if Ov.modal == "ssh-auth": AuthPromptDialog { }
         if Ov.modal == "ssh-hostkey": HostKeyDialog { }
+        if Ov.modal == "vault-password": ChangePasswordDialog { }
     }
     ToastHost { width: parent.width; height: parent.height; }
 }

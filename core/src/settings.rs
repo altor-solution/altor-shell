@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::vault::{Item, ItemData, UnlockedVault, VaultError};
+
 pub const FONT_SIZE_MIN: f32 = 8.0;
 pub const FONT_SIZE_MAX: f32 = 32.0;
 pub const FONT_SIZE_DEFAULT: f32 = 13.0;
@@ -134,6 +136,39 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     })
 }
 
+/// Id of the vault item holding the settings. Fixed, so every device writes (and syncs) the same item.
+pub const VAULT_ITEM_ID: &str = "settings";
+
+/// The settings kept in the vault; `None` while it holds none, or when the stored item cannot be read.
+pub fn load_from_vault(vault: &UnlockedVault) -> Option<Settings> {
+    match vault.get(VAULT_ITEM_ID) {
+        Ok(Some(Item { data: ItemData::Settings(s), .. })) => {
+            let mut settings = s.clone();
+            settings.font_size = settings.clamped_font_size();
+            Some(settings)
+        }
+        _ => None,
+    }
+}
+
+/// Stores `settings` as the vault's settings item.
+pub fn save_to_vault(vault: &mut UnlockedVault, settings: &Settings) -> Result<(), VaultError> {
+    vault.put(Item { id: VAULT_ITEM_ID.to_owned(), data: ItemData::Settings(settings.clone()) })
+}
+
+/// Moves the settings file written before the vault existed into the vault. The file is deleted only after the item
+/// is stored. A vault that already holds settings keeps them and the file is left alone, so calling this again is a
+/// no-op. Returns whether the file was moved.
+pub fn import_into_vault(vault: &mut UnlockedVault, path: &Path) -> Result<bool, VaultError> {
+    if !path.exists() || !matches!(vault.get(VAULT_ITEM_ID), Ok(None)) {
+        return Ok(false);
+    }
+    save_to_vault(vault, &load(path))?;
+    // Best effort: the settings are already in the vault, and a file left behind is skipped by the check above.
+    let _ = std::fs::remove_file(path);
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +249,82 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load(&file(&dir, r#"{"font_size": 2}"#)).font_size, FONT_SIZE_MIN);
         assert_eq!(load(&file(&dir, r#"{"font_size": 400}"#)).font_size, FONT_SIZE_MAX);
+    }
+}
+
+#[cfg(test)]
+mod vault_tests {
+    use super::*;
+    use crate::store::{Store, db_path};
+    use crate::vault::{KdfParams, Vault};
+
+    const PW: &str = "correct horse battery staple";
+
+    /// Cheap Argon2id params so the tests stay fast.
+    fn cheap() -> KdfParams {
+        KdfParams { m: 64, t: 1, p: 1, ..KdfParams::default() }
+    }
+
+    fn new_vault(dir: &tempfile::TempDir) -> UnlockedVault {
+        Vault::create(Store::open(&db_path(dir.path())).unwrap(), PW, cheap()).unwrap()
+    }
+
+    fn reopen(dir: &tempfile::TempDir) -> UnlockedVault {
+        Vault::unlock(Store::open(&db_path(dir.path())).unwrap(), PW).unwrap()
+    }
+
+    #[test]
+    fn settings_file_moves_into_the_vault_and_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"font_size": 18, "app_theme": "light", "autoreconnect": true}"#).unwrap();
+        let mut vault = new_vault(&dir);
+
+        assert!(import_into_vault(&mut vault, &path).unwrap());
+        assert!(!path.exists());
+        drop(vault);
+
+        let s = load_from_vault(&reopen(&dir)).unwrap();
+        assert_eq!(s.font_size, 18.0);
+        assert_eq!(s.app_theme, AppTheme::Light);
+        assert!(s.autoreconnect);
+    }
+
+    #[test]
+    fn importing_again_keeps_what_the_vault_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"font_size": 18}"#).unwrap();
+        let mut vault = new_vault(&dir);
+        assert!(import_into_vault(&mut vault, &path).unwrap());
+
+        // Nothing left to import.
+        assert!(!import_into_vault(&mut vault, &path).unwrap());
+        // A file that shows up again (an older build wrote it) does not replace the vault's settings.
+        std::fs::write(&path, r#"{"font_size": 25}"#).unwrap();
+        assert!(!import_into_vault(&mut vault, &path).unwrap());
+        assert_eq!(load_from_vault(&vault).unwrap().font_size, 18.0);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn without_a_settings_file_the_vault_holds_no_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = new_vault(&dir);
+        assert!(!import_into_vault(&mut vault, &dir.path().join("settings.json")).unwrap());
+        assert_eq!(load_from_vault(&vault), None);
+    }
+
+    #[test]
+    fn settings_saved_while_unlocked_reload_from_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = new_vault(&dir);
+        let s = Settings { font_size: 400.0, terminal_tabs_position: TabsPosition::Sidebar, ..Settings::default() };
+        save_to_vault(&mut vault, &s).unwrap();
+        drop(vault);
+
+        let back = load_from_vault(&reopen(&dir)).unwrap();
+        assert_eq!(back.terminal_tabs_position, TabsPosition::Sidebar);
+        assert_eq!(back.font_size, FONT_SIZE_MAX);
     }
 }

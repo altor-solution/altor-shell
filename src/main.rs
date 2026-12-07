@@ -6,6 +6,7 @@ mod ssh_session;
 mod tabs;
 mod term_view;
 mod text_raster;
+mod vault_ui;
 mod window;
 mod winit_hook;
 
@@ -44,14 +45,15 @@ fn app_mode(ui: &App, choice: AppTheme) -> ThemeMode {
     }
 }
 
-/// What the callbacks share: the tabs, the SSH session, whether the terminal has keyboard focus, and the last
-/// rectangle the input method's candidate window was anchored to.
+/// What the callbacks share: the tabs, the SSH session, whether the terminal has keyboard focus, the last
+/// rectangle the input method's candidate window was anchored to, and the terminal surface's last size and scale.
 #[derive(Clone)]
 struct Shared {
     tabs: Rc<RefCell<Tabs>>,
     ssh: Rc<RefCell<SshSession>>,
     focused: Rc<Cell<bool>>,
     anchor: Rc<Cell<[f32; 4]>>,
+    surface: Rc<Cell<Option<(f32, f32, f32)>>>,
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -81,10 +83,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ssh: Rc::new(RefCell::new(SshSession::new())),
         focused: Rc::new(Cell::new(false)),
         anchor: Rc::new(Cell::new([0.0f32; 4])),
+        surface: Rc::new(Cell::new(None)),
     };
     shared.tabs.borrow_mut().set_look(Look::new(settings.clamped_font_size(), terminal_theme(&settings.terminal_theme)));
     ui.set_tabs(shared.tabs.borrow().model());
-    shared.tabs.borrow_mut().new_local();
+    // The first terminal opens with the first unlock: none exists while the vault is locked.
     show_active(&ui, &shared);
     wire(&ui, &shared);
     wire_tabs(&ui, &shared);
@@ -108,7 +111,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.pump_all();
             let Some(ui) = weak.upgrade() else { return };
-            if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
+            // While locked the SSH events wait in their queue (sign-in and host-key prompts included); the shells
+            // themselves keep running through pump_all above.
+            if !ui.get_locked()
+                && let Ok(mut ssh) = shared.ssh.try_borrow_mut()
+            {
                 ssh.drain(&ui, &mut tabs);
             }
             let endpoint = tabs.endpoint();
@@ -131,8 +138,33 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Settings page, title-bar theme toggle and the follow-the-OS timer.
-    let _follow_os = settings::install(&ui, &shared, settings::Store::new(settings, path));
+    // Settings page, title-bar theme toggle and the follow-the-OS timer. Settings are saved in the vault once open.
+    let vault: vault_ui::VaultCell = Rc::default();
+    let boot_font = settings.font_family.clone();
+    let prefs = settings::Store::new(settings, path.clone(), vault.clone());
+    let _follow_os = settings::install(&ui, &shared, prefs.clone());
+
+    // Launch shows the create or unlock card, or opens the vault with the remembered key.
+    let first_unlock = Cell::new(true);
+    vault_ui::start(&ui, vault, path, move |ui| {
+        let s = settings::unlocked(ui, &shared, &prefs);
+        if first_unlock.replace(false) {
+            // The fonts were loaded from the settings file read at launch; the vault's choice wins. No terminal is
+            // open yet, so the tabs are simply rebuilt with the right fonts.
+            if s.font_family != boot_font {
+                let mut tabs = shared.tabs.borrow_mut();
+                *tabs = Tabs::new(text_raster::Fonts::load(s.font_family.as_deref()), apple);
+                tabs.set_look(Look::new(s.clamped_font_size(), terminal_theme(&s.terminal_theme)));
+                if let Some((w, h, scale)) = shared.surface.get() {
+                    tabs.resize(w, h, scale);
+                }
+                ui.set_tabs(tabs.model());
+            }
+            shared.tabs.borrow_mut().new_local();
+            show_active(ui, &shared);
+        }
+        ui.invoke_focus_terminal();
+    });
 
     ui.run()
 }
@@ -303,6 +335,7 @@ fn wire(ui: &App, shared: &Shared) {
     ui.on_term_resized({
         let (shared, push) = (shared.clone(), push.clone());
         move |w, h, scale| {
+            shared.surface.set(Some((w, h, scale)));
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.resize(w, h, scale);
             if let Some(v) = tabs.active_view_mut() {

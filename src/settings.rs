@@ -13,30 +13,38 @@ use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use crate::overlay;
 use crate::term_view::Look;
 use crate::text_raster::Fonts;
+use crate::vault_ui::{self, VaultCell};
 use crate::{App, MenuRow, Ov, Prefs, Shared, TabsPosition, ThemeChip, app_mode, apply_theme};
 
 /// Id of the font list in the shared select.
 const FONT_SELECT: &str = "font";
 
-/// What the page's callbacks share: the settings being edited and where they are saved.
+/// What the page's callbacks share: the settings being edited and where they are saved. While the vault is open they
+/// are saved in it; the file at `path` is only used before a vault exists.
 #[derive(Clone)]
 pub struct Store {
     settings: Rc<RefCell<Settings>>,
     path: Option<PathBuf>,
+    vault: VaultCell,
 }
 
 impl Store {
-    pub fn new(settings: Settings, path: Option<PathBuf>) -> Store {
-        Store { settings: Rc::new(RefCell::new(settings)), path }
+    pub fn new(settings: Settings, path: Option<PathBuf>, vault: VaultCell) -> Store {
+        Store { settings: Rc::new(RefCell::new(settings)), path, vault }
     }
 
     /// Changes the settings with `f` and saves them; a failed save is reported and the change stays for this run.
     fn update(&self, f: impl FnOnce(&mut Settings)) {
         let mut settings = self.settings.borrow_mut();
         f(&mut settings);
-        if let Some(path) = &self.path
-            && settings::save(path, &settings).is_err()
-        {
+        let saved = match self.vault.try_borrow_mut() {
+            Ok(mut vault) => match vault.as_mut() {
+                Some(vault) => settings::save_to_vault(vault, &settings).is_ok(),
+                None => self.path.as_ref().is_none_or(|path| settings::save(path, &settings).is_ok()),
+            },
+            Err(_) => false,
+        };
+        if !saved {
             overlay::toast_error("Could not save settings");
         }
     }
@@ -167,6 +175,24 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
         }
     });
 
+    // Security.
+    p.on_change_password({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                vault_ui::open_change_password(&ui);
+            }
+        }
+    });
+    p.on_remember_picked({
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                vault_ui::set_remember(&ui, on);
+            }
+        }
+    });
+
     // The font list: read once per opening, filtered as the user types.
     let families: Rc<RefCell<Vec<String>>> = Rc::default();
     p.on_font_open({
@@ -230,6 +256,27 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
         }
     });
     follow_os
+}
+
+/// The vault was opened: the settings it holds replace the ones shown and are applied to the running app. A vault
+/// without settings keeps the current ones. Returns what is in effect now.
+pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
+    let from_vault = store.vault.borrow().as_ref().and_then(settings::load_from_vault);
+    if let Some(s) = from_vault {
+        *store.settings.borrow_mut() = s;
+    }
+    let s = store.snapshot();
+    show(ui, &s);
+    apply_app_theme(ui, s.app_theme);
+    ui.set_tabs_position(match s.terminal_tabs_position {
+        settings::TabsPosition::Top => TabsPosition::Top,
+        settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
+    });
+    apply_look(shared, &s);
+    if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
+        ssh.set_autoreconnect(s.autoreconnect);
+    }
+    s
 }
 
 /// Hands every terminal the font size and colours `s` asks for.

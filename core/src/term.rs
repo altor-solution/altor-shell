@@ -740,7 +740,8 @@ mod tests {
         let printed: String = (0..10).map(|i| format!("line-{i}\r\n")).collect();
         tx_old.send(PtyEvent::Data(printed.into_bytes())).unwrap();
         tx_old.send(PtyEvent::Lost("keepalive timeout".into())).unwrap();
-        t.pump();
+        // Parsing is budgeted per pump, so drain until idle instead of assuming one call reaches the loss.
+        while t.pump() {}
         assert_eq!(t.lost(), Some("keepalive timeout"));
 
         t.write(b"typed-while-down");
