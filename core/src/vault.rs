@@ -84,6 +84,8 @@ pub enum VaultError {
     UnsupportedItem(String),
     /// Item ids must be non-empty and must not contain NUL bytes.
     InvalidId,
+    /// A group cannot be moved under itself or one of its descendants.
+    GroupCycle,
     Encode(serde_json::Error),
     Random(getrandom::Error),
     Crypto,
@@ -108,6 +110,9 @@ impl fmt::Display for VaultError {
                 )
             }
             VaultError::InvalidId => f.write_str("invalid vault item id"),
+            VaultError::GroupCycle => {
+                f.write_str("a group cannot be moved under itself or one of its subgroups")
+            }
             VaultError::Encode(e) => write!(f, "could not encode vault item: {e}"),
             VaultError::Random(e) => write!(f, "system random generator failed: {e}"),
             VaultError::Crypto => f.write_str("encryption failed"),
@@ -348,6 +353,8 @@ pub struct Host {
     #[serde(with = "secret_string")]
     pub password: Zeroizing<String>,
     pub icon: String,
+    /// Operating system detected on the remote side; empty until first detected.
+    pub os: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -386,6 +393,16 @@ pub struct Forward {
     pub auto_start: bool,
 }
 
+/// How a known-host entry got into the vault.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnownHostSource {
+    /// Accepted by the user on first connection.
+    #[default]
+    Tofu,
+    Imported,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KnownHost {
@@ -393,6 +410,12 @@ pub struct KnownHost {
     pub key_type: String,
     pub fingerprint: String,
     pub public_key: String,
+    /// The host name is stored hashed (OpenSSH `|1|salt|hash` form).
+    pub hashed: bool,
+    pub source: KnownHostSource,
+    pub algorithm: String,
+    /// Unix milliseconds; 0 when unknown.
+    pub added_at: i64,
 }
 
 /// Decrypted payload of one item; the variant determines the stored `kind`.
@@ -547,6 +570,13 @@ fn unwrap_key(kek: &[u8; KEY_LEN], row: &VaultRow) -> Result<Zeroizing<[u8; KEY_
 fn key_check_matches(key: &[u8; KEY_LEN], row: &VaultRow) -> bool {
     open(key, &row.key_check, row.vault_id.as_bytes())
         .is_some_and(|p| p.as_slice() == KEY_CHECK_PLAINTEXT)
+}
+
+/// What `delete_group` re-parented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteGroupOutcome {
+    pub moved_hosts: usize,
+    pub moved_groups: usize,
 }
 
 /// An open vault: the vault key plus every item decrypted in memory. Dropping it zeroizes the
@@ -712,6 +742,123 @@ impl UnlockedVault {
         Ok(())
     }
 
+    fn group_data(&self, id: &str) -> Result<&Group, VaultError> {
+        match self.get(id)? {
+            Some(Item {
+                data: ItemData::Group(g),
+                ..
+            }) => Ok(g),
+            _ => Err(VaultError::NotFound(id.to_owned())),
+        }
+    }
+
+    /// Ids of the hosts and direct subgroups of a group.
+    fn group_member_ids(&self, id: &str) -> (Vec<String>, Vec<String>) {
+        let mut hosts = Vec::new();
+        let mut groups = Vec::new();
+        for item in self.items() {
+            match &item.data {
+                ItemData::Host(h) if h.group_id.as_deref() == Some(id) => {
+                    hosts.push(item.id.clone())
+                }
+                ItemData::Group(g) if g.parent_id.as_deref() == Some(id) => {
+                    groups.push(item.id.clone())
+                }
+                _ => {}
+            }
+        }
+        (hosts, groups)
+    }
+
+    /// `(hosts, direct subgroups)` that deleting the group would move to its parent.
+    pub fn count_group_members(&self, id: &str) -> (usize, usize) {
+        let (hosts, groups) = self.group_member_ids(id);
+        (hosts.len(), groups.len())
+    }
+
+    /// Moves a group under `new_parent` (`None` = root). Rejected when `new_parent` is the group
+    /// itself or one of its descendants; nothing is written in that case.
+    pub fn move_group(&mut self, id: &str, new_parent: Option<&str>) -> Result<(), VaultError> {
+        let mut group = self.group_data(id)?.clone();
+        if group.parent_id.as_deref() == new_parent {
+            return Ok(());
+        }
+        let mut cursor = new_parent.map(str::to_owned);
+        let mut hops = 0usize;
+        while let Some(current) = cursor {
+            if current == id {
+                return Err(VaultError::GroupCycle);
+            }
+            hops += 1;
+            if hops > self.slots.len() {
+                // A loop already above the target (synced data); refuse rather than spin.
+                return Err(VaultError::GroupCycle);
+            }
+            cursor = self.group_data(&current)?.parent_id.clone();
+        }
+        group.parent_id = new_parent.map(str::to_owned);
+        self.put(Item {
+            id: id.to_owned(),
+            data: ItemData::Group(group),
+        })
+    }
+
+    /// Deletes a group: its hosts and direct subgroups move to the group's parent (root when it
+    /// has none), then the group becomes a tombstone. Moved items are written before the
+    /// tombstone, so an interrupted run leaves the group alive and can simply be repeated.
+    pub fn delete_group(&mut self, id: &str) -> Result<DeleteGroupOutcome, VaultError> {
+        let parent = self.group_data(id)?.parent_id.clone();
+        let (host_ids, group_ids) = self.group_member_ids(id);
+        for host_id in &host_ids {
+            if let Some(Item {
+                data: ItemData::Host(h),
+                ..
+            }) = self.get(host_id)?
+            {
+                let mut h = h.clone();
+                h.group_id = parent.clone();
+                self.put(Item {
+                    id: host_id.clone(),
+                    data: ItemData::Host(h),
+                })?;
+            }
+        }
+        for group_id in &group_ids {
+            let mut g = self.group_data(group_id)?.clone();
+            g.parent_id = parent.clone();
+            self.put(Item {
+                id: group_id.clone(),
+                data: ItemData::Group(g),
+            })?;
+        }
+        self.delete(id)?;
+        Ok(DeleteGroupOutcome {
+            moved_hosts: host_ids.len(),
+            moved_groups: group_ids.len(),
+        })
+    }
+
+    /// Stores the detected OS on a host. Writes (and marks the host dirty) only when it differs
+    /// from the stored value; returns whether a write happened.
+    pub fn set_host_os(&mut self, host_id: &str, os: &str) -> Result<bool, VaultError> {
+        let mut host = match self.get(host_id)? {
+            Some(Item {
+                data: ItemData::Host(h),
+                ..
+            }) => h.clone(),
+            _ => return Err(VaultError::NotFound(host_id.to_owned())),
+        };
+        if host.os == os {
+            return Ok(false);
+        }
+        host.os = os.to_owned();
+        self.put(Item {
+            id: host_id.to_owned(),
+            data: ItemData::Host(host),
+        })?;
+        Ok(true)
+    }
+
     /// Re-wraps the vault key under a new password (new salt, same KDF params). Item rows are
     /// untouched; only the vault row changes and is marked dirty.
     pub fn change_password(&mut self, old: &str, new: &str) -> Result<(), VaultError> {
@@ -842,6 +989,10 @@ mod tests {
             key_type: "ssh-ed25519".into(),
             fingerprint: "SHA256:abc".into(),
             public_key: "AAAA".into(),
+            hashed: true,
+            source: KnownHostSource::Imported,
+            algorithm: "ssh-ed25519".into(),
+            added_at: 1_700_000_000_000,
         }));
         let settings = Item::new(ItemData::Settings(Settings::default()));
         vec![group, key, h, fwd, known, settings]
@@ -1235,5 +1386,209 @@ mod tests {
         let err = Vault::create(fresh.store(), PW, KdfParams { t: 11, ..prod }).unwrap_err();
         assert!(matches!(err, VaultError::BadKdfParams), "{err:?}");
         assert!(fresh.store().vault_row().unwrap().is_none());
+    }
+
+    fn group(name: &str, parent: Option<&str>) -> Item {
+        Item::new(ItemData::Group(Group {
+            name: name.into(),
+            parent_id: parent.map(str::to_owned),
+        }))
+    }
+
+    fn host_in(label: &str, group_id: Option<&str>) -> Item {
+        let mut h = host(label);
+        if let ItemData::Host(d) = &mut h.data {
+            d.group_id = group_id.map(str::to_owned);
+        }
+        h
+    }
+
+    fn clear_all_dirty(db: &Db) {
+        let s = db.store();
+        for r in s.dirty_rows().unwrap() {
+            s.clear_item_dirty(&r.id, r.updated_at, r.rev).unwrap();
+        }
+    }
+
+    fn dirty_ids(db: &Db) -> Vec<String> {
+        let mut ids: Vec<String> = db
+            .store()
+            .dirty_rows()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn host_group(v: &UnlockedVault, id: &str) -> Option<String> {
+        match &v.get(id).unwrap().unwrap().data {
+            ItemData::Host(h) => h.group_id.clone(),
+            _ => panic!("not a host"),
+        }
+    }
+
+    fn group_parent(v: &UnlockedVault, id: &str) -> Option<String> {
+        match &v.get(id).unwrap().unwrap().data {
+            ItemData::Group(g) => g.parent_id.clone(),
+            _ => panic!("not a group"),
+        }
+    }
+
+    #[test]
+    fn deleting_a_group_moves_hosts_and_subgroups_to_its_parent() {
+        let db = Db::new();
+        let mut v = new_vault(&db);
+        let top = group("top", None);
+        let mid = group("mid", Some(&top.id));
+        let sub = group("sub", Some(&mid.id));
+        let h1 = host_in("a", Some(&mid.id));
+        let h2 = host_in("b", Some(&mid.id));
+        let bystander = host_in("c", Some(&top.id));
+        for i in [&top, &mid, &sub, &h1, &h2, &bystander] {
+            v.put(i.clone()).unwrap();
+        }
+        clear_all_dirty(&db);
+        assert_eq!(v.count_group_members(&mid.id), (2, 1));
+
+        let out = v.delete_group(&mid.id).unwrap();
+        assert_eq!((out.moved_hosts, out.moved_groups), (2, 1));
+        assert_eq!(host_group(&v, &h1.id), Some(top.id.clone()));
+        assert_eq!(host_group(&v, &h2.id), Some(top.id.clone()));
+        assert_eq!(group_parent(&v, &sub.id), Some(top.id.clone()));
+        assert_eq!(host_group(&v, &bystander.id), Some(top.id.clone()));
+        assert_eq!(v.get(&mid.id).unwrap(), None);
+        assert!(db.store().row(&mid.id).unwrap().unwrap().deleted);
+        let mut expected = vec![h1.id.clone(), h2.id.clone(), sub.id.clone(), mid.id.clone()];
+        expected.sort();
+        assert_eq!(dirty_ids(&db), expected);
+
+        drop(v);
+        let v = Vault::unlock(db.store(), PW).unwrap();
+        assert_eq!(host_group(&v, &h1.id), Some(top.id));
+    }
+
+    #[test]
+    fn deleting_a_root_group_moves_members_to_root() {
+        let db = Db::new();
+        let mut v = new_vault(&db);
+        let g = group("g", None);
+        let h = host_in("a", Some(&g.id));
+        v.put(g.clone()).unwrap();
+        v.put(h.clone()).unwrap();
+        v.delete_group(&g.id).unwrap();
+        assert_eq!(host_group(&v, &h.id), None);
+        assert!(v.get(&h.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn moving_a_group_under_itself_or_a_descendant_is_rejected() {
+        let db = Db::new();
+        let mut v = new_vault(&db);
+        let a = group("a", None);
+        let b = group("b", Some(&a.id));
+        let c = group("c", Some(&b.id));
+        for i in [&a, &b, &c] {
+            v.put(i.clone()).unwrap();
+        }
+        clear_all_dirty(&db);
+        let before = db.snapshot();
+
+        assert!(matches!(
+            v.move_group(&a.id, Some(&a.id)),
+            Err(VaultError::GroupCycle)
+        ));
+        assert!(matches!(
+            v.move_group(&a.id, Some(&c.id)),
+            Err(VaultError::GroupCycle)
+        ));
+        assert_eq!(group_parent(&v, &a.id), None);
+        assert_eq!(group_parent(&v, &c.id), Some(b.id.clone()));
+        assert_eq!(db.snapshot(), before);
+
+        v.move_group(&c.id, None).unwrap();
+        assert_eq!(group_parent(&v, &c.id), None);
+        assert_eq!(dirty_ids(&db), vec![c.id.clone()]);
+    }
+
+    #[test]
+    fn editing_a_host_keeps_its_id_and_dirties_only_that_host() {
+        let db = Db::new();
+        let mut v = new_vault(&db);
+        let h = host("a");
+        v.put(h.clone()).unwrap();
+        v.put(host("b")).unwrap();
+        clear_all_dirty(&db);
+
+        let mut edited = h.clone();
+        if let ItemData::Host(d) = &mut edited.data {
+            d.label = "renamed".into();
+        }
+        v.put(edited).unwrap();
+        assert_eq!(v.items().count(), 2);
+        assert_eq!(dirty_ids(&db), vec![h.id.clone()]);
+    }
+
+    #[test]
+    fn host_os_is_written_only_when_it_changes() {
+        let db = Db::new();
+        let mut v = new_vault(&db);
+        let h = host("a");
+        v.put(h.clone()).unwrap();
+        v.put(host("b")).unwrap();
+        clear_all_dirty(&db);
+
+        assert!(v.set_host_os(&h.id, "ubuntu").unwrap());
+        assert_eq!(dirty_ids(&db), vec![h.id.clone()]);
+
+        clear_all_dirty(&db);
+        let before = db.snapshot();
+        assert!(!v.set_host_os(&h.id, "ubuntu").unwrap());
+        assert_eq!(db.snapshot(), before);
+        assert!(dirty_ids(&db).is_empty());
+
+        assert!(v.set_host_os(&h.id, "debian").unwrap());
+        assert_eq!(dirty_ids(&db), vec![h.id.clone()]);
+        match &v.get(&h.id).unwrap().unwrap().data {
+            ItemData::Host(d) => assert_eq!(d.os, "debian"),
+            _ => panic!("not a host"),
+        }
+        assert!(matches!(
+            v.set_host_os("missing", "x"),
+            Err(VaultError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn known_host_rows_without_new_fields_decode_with_defaults() {
+        let legacy = br#"{"host_port":"h:22","key_type":"ssh-ed25519","fingerprint":"SHA256:x","public_key":"AAAA"}"#;
+        match ItemData::decode(KIND_KNOWN_HOST, legacy) {
+            Some(ItemData::KnownHost(k)) => {
+                assert!(!k.hashed);
+                assert_eq!(k.source, KnownHostSource::Tofu);
+                assert_eq!(k.added_at, 0);
+                assert_eq!(k.algorithm, "");
+            }
+            _ => panic!("legacy known_host must decode"),
+        }
+
+        let db = Db::new();
+        let full = Item::new(ItemData::KnownHost(KnownHost {
+            host_port: "|1|salt|hash".into(),
+            key_type: "ssh-rsa".into(),
+            fingerprint: "SHA256:y".into(),
+            public_key: "BBBB".into(),
+            hashed: true,
+            source: KnownHostSource::Imported,
+            algorithm: "rsa-sha2-512".into(),
+            added_at: 1_700_000_000_123,
+        }));
+        {
+            let mut v = new_vault(&db);
+            v.put(full.clone()).unwrap();
+        }
+        let v = Vault::unlock(db.store(), PW).unwrap();
+        assert_eq!(v.get(&full.id).unwrap(), Some(&full));
     }
 }
