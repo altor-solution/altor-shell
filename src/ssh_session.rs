@@ -5,21 +5,24 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, JsonHostKeyStore, KnownHostEntry, match_known_host};
-use altor_shell_core::settings as core_settings;
+use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, KnownHostEntry, match_known_host};
 use altor_shell_core::ssh::{
-    self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostKeyVerdict, Lease, LostKind, PromptKind,
-    QuickConnect, RuntimeOptions, Target,
+    self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostId, HostKeyVerdict, Lease, LostKind, OsId,
+    PromptKind, QuickConnect, RuntimeOptions, Target,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use crate::app_ctx::AppCtx;
+use crate::{hosts, known_hosts};
 use crate::tabs::{Reconnect, Signin, TabId, Tabs};
+use crate::vault_ui::VaultCell;
 use crate::{App, AuthField, Ov, Shared, SshUi, TermLink, overlay, show_active};
 
 /// Modal ids of the dialogs in `ui/ssh-dialogs.slint`.
@@ -107,23 +110,41 @@ pub struct SshSession {
     key_file: Option<PathBuf>,
     /// Settings → "Reconnect when a connection drops".
     autoreconnect: bool,
+    /// Saved hosts whose system was detected, waiting for `dispatch_os_detected`.
+    os_detected: Vec<(HostId, OsId)>,
+}
+
+/// How a saved host signs in.
+#[allow(dead_code)] // Called by the Hosts page.
+pub enum HostAuth {
+    /// The stored password, or `None` to ask for it.
+    Password(Option<Zeroizing<String>>),
+    Interactive,
+}
+
+/// What `connect_host` needs besides the host's id.
+#[allow(dead_code)]
+pub struct ConnectSpec {
+    pub target: Target,
+    /// The tab's title.
+    pub title: String,
+    /// Letters on the tab's badge.
+    pub avatar: String,
+    pub auth: HostAuth,
 }
 
 impl SshSession {
-    pub fn new() -> SshSession {
-        let store = core_settings::default_path()
-            .map(|p| p.with_file_name("known_hosts.json"))
-            .ok_or_else(|| "no home directory".to_string())
-            .and_then(|path| JsonHostKeyStore::open(path).map_err(|e| e.to_string()))
-            .map(|store| Box::new(store) as Box<dyn HostKeyStore>);
+    /// `vault` is the open vault the host-key store may read.
+    pub fn new(vault: VaultCell) -> SshSession {
         SshSession {
             options: RuntimeOptions::default(),
             runtime: None,
-            store,
+            store: known_hosts::initial_store(vault),
             queue: VecDeque::new(),
             shown: None,
             key_file: None,
             autoreconnect: false,
+            os_detected: Vec::new(),
         }
     }
 
@@ -153,6 +174,13 @@ impl SshSession {
             Auth::Key { .. } => self.key_file.clone().map_or(Signin::Password, Signin::KeyFile),
         };
         let id = tabs.new_ssh(key.clone(), target.clone(), &host, signin);
+        self.start(tabs, id, key, target, auth);
+        id
+    }
+
+    /// Asks the pool for the connection tab `id` waits on.
+    fn start(&mut self, tabs: &mut Tabs, id: TabId, key: ConnKey, target: Target, auth: Auth) {
+        let (host, port) = (target.host.clone(), target.port);
         // The stored keys' algorithms are negotiated first, so a known host presents a key that can be compared.
         let stored = self.store.as_ref().map(|s| s.entries_for(&host, port)).unwrap_or_default();
         let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
@@ -161,7 +189,6 @@ impl SshSession {
             tabs.ssh_failed(id);
             overlay::toast_error(&format!("{host}: {e}"));
         }
-        id
     }
 
     /// Releases the leases of closed tabs, handles every event the runtime queued, and moves the prompts along.
@@ -301,6 +328,7 @@ impl SshSession {
                 }
             }
             // Detected systems are recorded for saved hosts; quick-connect tabs have nowhere to keep them.
+            Event::OsDetected { key: ConnKey::Host(id), os } => self.os_detected.push((id, os)),
             Event::OsDetected { .. } => {}
             Event::Lost { key, generation, reason, kind } => {
                 tabs.ssh_lost(&key, generation, &reason, kind, self.autoreconnect, Instant::now());
@@ -557,6 +585,40 @@ pub fn connect_address(ui: &App, shared: &Shared, address: &str, auth: Auth) -> 
     show_active(ui, shared);
     ui.invoke_focus_terminal();
     Ok(())
+}
+
+/// Opens an SSH tab on the saved host `host_id` and shows it.
+#[allow(dead_code)]
+pub fn connect_host(ctx: &Rc<AppCtx>, host_id: HostId, spec: ConnectSpec) -> Result<(), String> {
+    let ConnectSpec { target, title, avatar, auth } = spec;
+    let (signin, auth) = match auth {
+        HostAuth::Password(password) => (Signin::Password, Auth::Password(password)),
+        HostAuth::Interactive => (Signin::KeyboardInteractive, Auth::KeyboardInteractive),
+    };
+    let key = ConnKey::Host(host_id);
+    {
+        let mut session = ctx.ssh.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
+        let mut tabs = ctx.tabs.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
+        let id = tabs.open_ssh(key.clone(), target.clone(), &title, Some(avatar), signin);
+        session.start(&mut tabs, id, key, target, auth);
+    }
+    if let Some(ui) = ctx.app.upgrade() {
+        show_active(&ui, &ctx.shared);
+        ui.invoke_focus_terminal();
+    }
+    Ok(())
+}
+
+/// Hands the systems detected since the last call to the Hosts page. Called from the frame timer while no
+/// borrow of the session or the tabs is held.
+pub fn dispatch_os_detected(ctx: &Rc<AppCtx>) {
+    let detected = match ctx.ssh.try_borrow_mut() {
+        Ok(mut session) if !session.os_detected.is_empty() => std::mem::take(&mut session.os_detected),
+        _ => return,
+    };
+    for (host, os) in detected {
+        hosts::on_os_detected(ctx, host, os);
+    }
 }
 
 /// Connects the dialogs' callbacks. Call once after the window exists.

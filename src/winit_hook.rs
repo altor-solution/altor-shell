@@ -5,34 +5,81 @@
 //! never sees committed text. While the terminal has focus the filter takes those events itself: composition is
 //! drawn at the cursor, committed text goes to the shell.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use slint::ComponentHandle;
 use slint::winit_030::winit::dpi::{PhysicalPosition, PhysicalSize};
-use slint::winit_030::winit::event::{Ime, WindowEvent};
-use slint::winit_030::winit::keyboard::{Key, NamedKey};
+use slint::winit_030::winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
+use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 
-use crate::App;
+use crate::app_ctx::AppCtx;
+use crate::{App, Ov, Page, keychain};
 use crate::tabs::Tabs;
 use crate::term_view::TermView;
 
 /// Registers the window's event filter. `focused` is true while the terminal has keyboard focus.
-pub fn install(ui: &App, tabs: Rc<RefCell<Tabs>>, focused: Rc<Cell<bool>>) {
+pub fn install(ui: &App, ctx: Rc<AppCtx>, focused: Rc<Cell<bool>>) {
+    let mods = Cell::new(ModifiersState::empty());
     ui.window().on_winit_window_event(move |_window, event| {
         // AppKit puts the traffic lights back at their own position whenever the window's size changes.
         #[cfg(target_os = "macos")]
         if matches!(event, WindowEvent::Resized(_)) {
             crate::window::place_traffic_lights(_window);
         }
+        if let WindowEvent::ModifiersChanged(m) = event {
+            mods.set(m.state());
+        }
+        // The vault pages take their input before any terminal logic. No borrow of the tabs is held here.
+        if page_input(event, mods.get(), &ctx) {
+            return EventResult::PreventDefault;
+        }
         // Winit events are dispatched from the event loop, never while a surface callback or the frame timer holds
         // the tabs.
-        match tabs.try_borrow_mut() {
+        match ctx.tabs.try_borrow_mut() {
             Ok(mut t) => dispatch(event, focused.get(), &mut t),
             Err(_) => EventResult::Propagate,
         }
     });
+}
+
+/// Input meant for the Keychain page: a file dropped on the window, or Ctrl/Cmd+V while no dialog is open. True when
+/// the page took it; the clipboard text of a paste is only offered, so a paste meant for a text field goes on to it.
+fn page_input(event: &WindowEvent, mods: ModifiersState, ctx: &Rc<AppCtx>) -> bool {
+    let is_paste = |e: &KeyEvent| {
+        let command = if cfg!(target_os = "macos") { mods.super_key() } else { mods.control_key() };
+        e.state == ElementState::Pressed
+            && !e.repeat
+            && command
+            && !mods.alt_key()
+            && matches!(&e.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"))
+    };
+    let wanted = match event {
+        WindowEvent::DroppedFile(_) => true,
+        WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => is_paste(event),
+        _ => false,
+    };
+    if !wanted || !keychain_shown(ctx) {
+        return false;
+    }
+    match event {
+        WindowEvent::DroppedFile(path) => keychain::on_dropped_file(ctx, path),
+        _ => {
+            let Some(text) = arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()) else { return false };
+            keychain::on_paste(ctx, &text)
+        }
+    }
+}
+
+/// The Keychain page is on screen and nothing modal covers it.
+fn keychain_shown(ctx: &AppCtx) -> bool {
+    let Some(ui) = ctx.app.upgrade() else { return false };
+    ui.get_vault_shown()
+        && !ui.get_settings_shown()
+        && !ui.get_locked()
+        && ui.global::<Ov>().get_modal().is_empty()
+        && ctx.page() == Page::Keychain
 }
 
 /// Hands the event to the shown terminal, looked up again for every event so that composition and committed text

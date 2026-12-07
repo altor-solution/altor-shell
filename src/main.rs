@@ -1,5 +1,10 @@
 //! altor-shell desktop app: one window with a title bar, a sidebar and any number of local terminals in tabs.
 
+mod app_ctx;
+mod forwards;
+mod hosts;
+mod keychain;
+mod known_hosts;
 mod overlay;
 mod settings;
 mod ssh_session;
@@ -21,6 +26,7 @@ use slint::winit_030::winit::window::Theme as OsTheme;
 use slint::{Timer, TimerMode};
 
 use altor_shell_core::ssh::Auth;
+use app_ctx::AppCtx;
 use ssh_session::SshSession;
 use tabs::{Active, Tabs};
 use term_view::{InputPrefs, Look, TermView, ViewEvent};
@@ -78,9 +84,10 @@ fn main() -> Result<(), slint::PlatformError> {
     overlay::install(&ui);
     wire_window(&ui);
 
+    let vault: vault_ui::VaultCell = Rc::default();
     let shared = Shared {
         tabs: Rc::new(RefCell::new(Tabs::new(text_raster::Fonts::load(settings.font_family.as_deref()), apple))),
-        ssh: Rc::new(RefCell::new(SshSession::new())),
+        ssh: Rc::new(RefCell::new(SshSession::new(vault.clone()))),
         focused: Rc::new(Cell::new(false)),
         anchor: Rc::new(Cell::new([0.0f32; 4])),
         surface: Rc::new(Cell::new(None)),
@@ -90,12 +97,13 @@ fn main() -> Result<(), slint::PlatformError> {
     // The first terminal opens with the first unlock: none exists while the vault is locked.
     show_active(&ui, &shared);
     wire(&ui, &shared);
-    wire_tabs(&ui, &shared);
+    let ctx = AppCtx::new(&ui, &shared, vault.clone());
+    wire_tabs(&ui, &shared, &ctx);
     ssh_session::install(&ui, &shared);
 
     // ALTOR_IME=textinput composes through a hidden text field at the cursor instead of the window's event filter.
     ui.set_ime_textinput(std::env::var("ALTOR_IME").is_ok_and(|v| v == "textinput"));
-    winit_hook::install(&ui, shared.tabs.clone(), shared.focused.clone());
+    winit_hook::install(&ui, ctx.clone(), shared.focused.clone());
     wire_ime(&ui, &shared);
 
     ui.set_term_endpoint(format!("Local · {}", shell_name()).into());
@@ -103,10 +111,13 @@ fn main() -> Result<(), slint::PlatformError> {
     // Pumps every shell and hands the shown one's picture to Slint at most once per frame.
     let frames = Timer::default();
     {
-        let (shared, weak) = (shared.clone(), ui.as_weak());
+        let (shared, weak, ctx) = (shared.clone(), ui.as_weak(), ctx.clone());
         #[cfg(target_os = "macos")]
         let option_alt = Cell::new(option_as_alt);
         frames.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+            // Hooks that read the tabs or the session run before this tick borrows them.
+            ssh_session::dispatch_os_detected(&ctx);
+            show_forward_status(&ctx);
             // A tick that lands while a callback holds the tabs is skipped; the next one catches up.
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.pump_all();
@@ -139,10 +150,14 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     // Settings page, title-bar theme toggle and the follow-the-OS timer. Settings are saved in the vault once open.
-    let vault: vault_ui::VaultCell = Rc::default();
     let boot_font = settings.font_family.clone();
     let prefs = settings::Store::new(settings, path.clone(), vault.clone());
     let _follow_os = settings::install(&ui, &shared, prefs.clone());
+
+    hosts::install(&ctx);
+    keychain::install(&ctx);
+    forwards::install(&ctx);
+    known_hosts::install(&ctx);
 
     // Launch shows the create or unlock card, or opens the vault with the remembered key.
     let first_unlock = Cell::new(true);
@@ -163,6 +178,10 @@ fn main() -> Result<(), slint::PlatformError> {
             shared.tabs.borrow_mut().new_local();
             show_active(ui, &shared);
         }
+        // The pages read the vault that just opened; an empty list means any item may have changed.
+        ctx.notify_items_changed(&[]);
+        forwards::on_unlocked(&ctx);
+        known_hosts::on_unlocked(&ctx);
         ui.invoke_focus_terminal();
     });
 
@@ -373,7 +392,7 @@ fn wire(ui: &App, shared: &Shared) {
 }
 
 /// Tab views (title-bar pills and sidebar rows) into the tab model.
-fn wire_tabs(ui: &App, shared: &Shared) {
+fn wire_tabs(ui: &App, shared: &Shared, ctx: &Rc<AppCtx>) {
     // Runs `f` on the tabs and, when it reports a change of what is shown, puts the new one on screen.
     let act = {
         let (shared, weak) = (shared.clone(), ui.as_weak());
@@ -460,12 +479,21 @@ fn wire_tabs(ui: &App, shared: &Shared) {
             });
         }
     });
-    // Enter in the title-bar search field: an address connects straight away with a password prompt.
+    // Typing in the title-bar search field filters the page that is shown.
+    ui.on_search_edited({
+        let ctx = ctx.clone();
+        move |text| match ctx.page() {
+            Page::KnownHosts => known_hosts::on_search(&ctx, &text),
+            _ => hosts::on_search(&ctx, &text),
+        }
+    });
+    // Enter in the title-bar search field: the Hosts page may take it; an address otherwise connects straight away
+    // with a password prompt.
     ui.on_search_accepted({
-        let (shared, weak) = (shared.clone(), ui.as_weak());
+        let (shared, weak, ctx) = (shared.clone(), ui.as_weak(), ctx.clone());
         move |text| {
             let Some(ui) = weak.upgrade() else { return };
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || hosts::on_search_enter(&ctx, &text) {
                 return;
             }
             match ssh_session::connect_address(&ui, &shared, &text, Auth::Password(None)) {
@@ -500,4 +528,15 @@ fn wire_window(ui: &App) {
             window::resize(&ui, dir);
         }
     });
+}
+
+/// Puts the shown tab's port-forward summary on the status strip; only a change is set.
+fn show_forward_status(ctx: &Rc<AppCtx>) {
+    let key = ctx.tabs.try_borrow().ok().and_then(|tabs| tabs.active_conn_key());
+    let text = key.and_then(|key| forwards::status_text_for(ctx, &key)).unwrap_or_default();
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let nav = ui.global::<Nav>();
+    if nav.get_forward_status() != text.as_str() {
+        nav.set_forward_status(text.into());
+    }
 }

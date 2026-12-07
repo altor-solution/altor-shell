@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use altor_shell_core::ssh::{ConnKey, LostKind, SshTransport, Target, backoff, should_retry};
+use altor_shell_core::ssh::{ConnKey, HostId, LostKind, SshTransport, Target, backoff, should_retry};
 use altor_shell_core::term::{PtyEvent, Terminal};
 use slint::{Model, ModelRc, VecModel};
 
@@ -45,6 +45,8 @@ pub struct SshTab {
     pub target: Target,
     /// The host's name as the user knows it (the host typed into quick connect).
     pub label: String,
+    /// Letters shown on the tab's badge; derived from `label` when `None`.
+    pub avatar: Option<String>,
     /// The host key's type as the status strip shows it ("ED25519"), once the host presented it.
     pub key_type: Option<String>,
     /// When the shell opened.
@@ -106,6 +108,10 @@ pub enum Status {
     Reconnecting,
     Exited,
 }
+
+/// A tab's connection state, as the Hosts page reads it.
+#[allow(dead_code)]
+pub type TabStatus = Status;
 
 pub struct Tab {
     pub id: TabId,
@@ -190,6 +196,55 @@ impl Tabs {
         self.active
     }
 
+    /// The connection of the shown tab; `None` for a local terminal or while the vault is shown.
+    pub fn active_conn_key(&self) -> Option<ConnKey> {
+        let Active::Tab(id) = self.active else { return None };
+        self.list.iter().find(|t| t.id == id).and_then(|t| match &t.kind {
+            Kind::Ssh(s) => Some(s.conn_key.clone()),
+            Kind::Local => None,
+        })
+    }
+
+    /// How many tabs are open on `key`.
+    #[allow(dead_code)] // Used by the Hosts page.
+    pub fn count_open(&self, key: &ConnKey) -> usize {
+        self.ssh_tabs(key).count()
+    }
+
+    /// Shows the most recently opened tab on `key`; false when none is open.
+    #[allow(dead_code)]
+    pub fn activate_latest(&mut self, key: &ConnKey) -> bool {
+        let Some(id) = self.ssh_tabs(key).last().map(|t| t.id) else { return false };
+        self.activate(Active::Tab(id));
+        true
+    }
+
+    /// The state of each saved host that has a tab open; a host with any broken tab reads as broken.
+    #[allow(dead_code)]
+    pub fn status_by_host(&self) -> HashMap<HostId, TabStatus> {
+        let rank = |s: Status| match s {
+            Status::Failed | Status::Disconnected => 4,
+            Status::Reconnecting => 3,
+            Status::Connecting => 2,
+            Status::Running => 1,
+            Status::Exited => 0,
+        };
+        let mut out: HashMap<HostId, TabStatus> = HashMap::new();
+        for tab in &self.list {
+            if let Kind::Ssh(SshTab { conn_key: ConnKey::Host(id), .. }) = &tab.kind {
+                let slot = out.entry(id.clone()).or_insert(tab.status);
+                if rank(tab.status) > rank(*slot) {
+                    *slot = tab.status;
+                }
+            }
+        }
+        out
+    }
+
+    fn ssh_tabs<'a>(&'a self, key: &'a ConnKey) -> impl Iterator<Item = &'a Tab> {
+        self.list.iter().filter(move |t| matches!(&t.kind, Kind::Ssh(s) if s.conn_key == *key))
+    }
+
     /// The shown terminal; `None` while the vault is shown.
     pub fn active_view_mut(&mut self) -> Option<&mut TermView> {
         match self.active {
@@ -220,6 +275,11 @@ impl Tabs {
 
     /// Opens a connecting SSH tab titled `label` and shows it. Its shell arrives later through `attach_shell`.
     pub fn new_ssh(&mut self, conn_key: ConnKey, target: Target, label: &str, signin: Signin) -> TabId {
+        self.open_ssh(conn_key, target, label, None, signin)
+    }
+
+    /// Like `new_ssh`, with the badge letters the tab shows instead of the ones derived from `label`.
+    pub fn open_ssh(&mut self, conn_key: ConnKey, target: Target, label: &str, avatar: Option<String>, signin: Signin) -> TabId {
         let view = TermView::new(self.fonts.clone());
         // A tab joining a connection that is already up sees no host-key check of its own.
         let key_type = self.list.iter().find_map(|t| match &t.kind {
@@ -231,6 +291,7 @@ impl Tabs {
             lease_gen: None,
             target,
             label: label.to_string(),
+            avatar,
             key_type,
             connected_at: None,
             signin,
@@ -655,7 +716,7 @@ impl Tabs {
         };
         let (sub, monogram) = match &tab.kind {
             Kind::Local => (format!("Local · {}", self.shell), monogram(&self.shell).to_string()),
-            Kind::Ssh(ssh) => (ssh_sub(ssh, tab.status), host_monogram(&ssh.label)),
+            Kind::Ssh(ssh) => (ssh_sub(ssh, tab.status), ssh.avatar.clone().unwrap_or_else(|| host_monogram(&ssh.label))),
         };
         let status = tone(tab.status);
         TabItem {
