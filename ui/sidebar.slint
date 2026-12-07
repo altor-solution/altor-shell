@@ -112,6 +112,7 @@ export component Sidebar inherits Rectangle {
         }
         if root.tabs-visible: SectionHead {
             title: "Terminals";
+            icon: Icons.terminal;
             summary: root.tabs.length + " open";
             show-add: true;
             add => { root.new-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
@@ -127,8 +128,8 @@ export component Sidebar inherits Rectangle {
                 init => { root.tab-extent(self.tid, self.y, self.height); }
                 // The row's own hover cannot show under the pointer area below, so it is drawn here.
                 if ta.has-hover && !item.active: Rectangle {
-                    x: 8px;
-                    width: parent.width - 8px;
+                    x: 21px;
+                    width: parent.width - 21px;
                     border-radius: Theme.radius-control;
                     background: Theme.hover.with-alpha(0.05);
                 }
@@ -155,8 +156,8 @@ export component Sidebar inherits Rectangle {
                     double-clicked => { root.renaming = item.id; }
                 }
                 if item.id == root.renaming: TabRename {
-                    x: 8px;
-                    width: parent.width - 8px;
+                    x: 21px;
+                    width: parent.width - 21px;
                     initial: item.title;
                     commit(text) => {
                         root.tab-rename(item.id, text);

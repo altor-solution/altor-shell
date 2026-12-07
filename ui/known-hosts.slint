@@ -10,12 +10,18 @@ global Cols {
     out property <length> type-w: 90px;
     out property <length> added-w: 110px;
     out property <length> delete-w: 40px;
+    // The two flexible columns share what the fixed ones leave of a row `w` wide, 1.2 : 2.
+    pure public function flex-w(w: length) -> length {
+        return max(0px, w - 2 * 14px - 4 * 12px - type-w - added-w - delete-w) / 3.2;
+    }
 }
 
 component KnownTableRow inherits Rectangle {
     in property <KnownRow> entry;
+    // Width of each flexible column unit (Cols.flex-w of the table width), so every row lines up with the header.
+    in property <length> flex;
     callback delete();
-    height: 40px;
+    height: 49px;
     background: ta.has-hover ? Theme.hover : transparent;
     Rectangle { y: 0px; height: 1px; background: Theme.line; }
     ta := TouchArea { }
@@ -24,10 +30,10 @@ component KnownTableRow inherits Rectangle {
         padding-right: 14px;
         spacing: 12px;
         HorizontalLayout {
-            horizontal-stretch: 1.2;
+            width: root.flex * 1.2;
             spacing: 8px;
             if entry.hashed: Rectangle {
-                width: hashed-badge.preferred-width;
+                width: hashed-badge.width;
                 hashed-badge := Badge { text: "hashed"; tone: Tone.neutral; y: (parent.height - self.height) / 2; }
             }
             Text {
@@ -39,9 +45,9 @@ component KnownTableRow inherits Rectangle {
                 overflow: elide;
             }
         }
-        Text { width: Cols.type-w; text: entry.key-type; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+        Text { width: Cols.type-w; text: entry.key-type; color: Theme.text-secondary; font-size: Theme.font-md; vertical-alignment: center; }
         Text {
-            horizontal-stretch: 2;
+            width: root.flex * 2;
             text: entry.fingerprint;
             color: Theme.dim;
             font-family: Theme.mono;
@@ -49,7 +55,7 @@ component KnownTableRow inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
-        Text { width: Cols.added-w; text: entry.added; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+        Text { width: Cols.added-w; text: entry.added; color: Theme.dim; font-size: Theme.font-md; vertical-alignment: center; }
         Rectangle {
             width: Cols.delete-w;
             IconButton {
@@ -58,6 +64,7 @@ component KnownTableRow inherits Rectangle {
                 size: 28px;
                 icon-size: 13px;
                 icon: Icons.close;
+                tint: Theme.danger;
                 clicked => { root.delete(); }
             }
         }
@@ -66,8 +73,11 @@ component KnownTableRow inherits Rectangle {
 
 // The Known Hosts page. It needs no dialogs of its own: deleting asks through the text confirm.
 export component KnownHostsPage inherits Rectangle {
+    property <length> flex: Cols.flex-w(root.width - 2 * 28px - 2px);
     init => { KnownHostsBridge.page-shown(); }
     VerticalLayout {
+        // The table is as tall as its rows, with the note right under it; a long list scrolls inside the table.
+        alignment: start;
         padding-left: 28px;
         padding-right: 28px;
         padding-top: 24px;
@@ -77,7 +87,7 @@ export component KnownHostsPage inherits Rectangle {
             spacing: 12px;
             Text { text: "Known Hosts"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; }
             Rectangle {
-                width: count.preferred-width;
+                width: count.width;
                 count := Badge { text: KnownHostsBridge.count-text; tone: Tone.ok; y: (parent.height - self.height) / 2; }
             }
             Rectangle { horizontal-stretch: 1; }
@@ -90,15 +100,16 @@ export component KnownHostsPage inherits Rectangle {
         }
         Card {
             vertical-stretch: 1;
+            preferred-height: 36px + (KnownHostsBridge.rows.length == 0 ? 120px : KnownHostsBridge.rows.length * 49px) + 2px;
             VerticalLayout {
                 HorizontalLayout {
                     height: 36px;
                     padding-left: 14px;
                     padding-right: 14px;
                     spacing: 12px;
-                    Text { horizontal-stretch: 1.2; text: "Host"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    Text { width: root.flex * 1.2; text: "Host"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
                     Text { width: Cols.type-w; text: "Key type"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-                    Text { horizontal-stretch: 2; text: "Fingerprint"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    Text { width: root.flex * 2; text: "Fingerprint"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
                     Text { width: Cols.added-w; text: "Added"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
                     Rectangle { width: Cols.delete-w; }
                 }
@@ -118,6 +129,7 @@ export component KnownHostsPage inherits Rectangle {
                     vertical-stretch: 1;
                     for row in KnownHostsBridge.rows: KnownTableRow {
                         entry: row;
+                        flex: root.flex;
                         delete => { KnownHostsBridge.delete-clicked(row.id); }
                     }
                 }

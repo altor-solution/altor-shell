@@ -193,13 +193,14 @@ export component TermStatusBar inherits Rectangle {
         spacing: 18px;
         HorizontalLayout {
             spacing: 7px;
+            horizontal-stretch: 0;
             Rectangle {
                 width: 7px;
                 StatusDot { tone: TermLink.tone; y: (parent.height - self.height) / 2; }
             }
             Text { text: root.endpoint; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; overflow: elide; }
         }
-        Text { text: root.size; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+        Text { text: root.size; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; horizontal-stretch: 0; }
         if root.forward != "": Text { text: root.forward; color: Theme.violet; font-size: Theme.font-md - 1px; vertical-alignment: center; }
         Rectangle { horizontal-stretch: 1; }
         if root.composing: Text { text: "IME · composing"; color: Theme.warn; font-size: Theme.font-md - 1px; vertical-alignment: center; }

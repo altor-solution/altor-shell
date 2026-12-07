@@ -1,0 +1,265 @@
+//! Debug builds only: puts every screen on display without typing into the app, so it can be captured and compared
+//! with the design boards. `ALTOR_DATA_DIR` names a throwaway data directory (core settings resolves its paths
+//! there); while it is set the OS keychain is never read or written, and a vault filled with made-up items is created
+//! in it on first launch. `ALTOR_START_PAGE` picks the screen: hosts, keychain, forwards, known-hosts, settings,
+//! terminal, terminal-side, unlock, hostkey-new or hostkey-mismatch.
+
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use altor_shell_core::keys::{GenKind, generate_key};
+use altor_shell_core::store::Store;
+use altor_shell_core::vault::{
+    AuthMethod, Forward, ForwardKind, Group, Host, Item, ItemData, KdfParams, Key, KnownHost, KnownHostSource, Vault,
+};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
+use zeroize::Zeroizing;
+
+use crate::app_ctx::AppCtx;
+use crate::vault_ui::KeyStore;
+use crate::{App, ForwardsBridge, HostsBridge, KeysBridge, KnownHostsBridge, Nav, Ov, Page, SshUi, TabsPosition, overlay};
+
+/// Master password of the demo vault.
+pub const PASSWORD: &str = "correct horse battery";
+
+const HOST_OVH: &str = "demo-host-ovh-relay";
+const FORWARD_POSTGRES: &str = "demo-forward-postgres";
+
+/// The harness is on: a throwaway data directory was named.
+pub fn active() -> bool {
+    std::env::var_os("ALTOR_DATA_DIR").is_some_and(|d| !d.is_empty())
+}
+
+fn page() -> String {
+    std::env::var("ALTOR_START_PAGE").unwrap_or_default()
+}
+
+/// The start screen is the Unlock card.
+pub fn wants_locked() -> bool {
+    page() == "unlock"
+}
+
+/// Stands in for the OS keychain: remembers nothing, so the real one is never touched.
+pub struct NoKeychain;
+
+impl KeyStore for NoKeychain {
+    fn get(&self, _: &str) -> Result<Option<Zeroizing<[u8; altor_shell_core::vault::KEY_LEN]>>, String> {
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &[u8; altor_shell_core::vault::KEY_LEN]) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The window size the design boards are drawn at.
+pub fn size_window(ui: &App) {
+    if !active() {
+        return;
+    }
+    let height = if page() == "settings" { 1300.0 } else { 900.0 };
+    ui.window().set_size(slint::LogicalSize::new(1440.0, height));
+}
+
+/// Creates the demo vault at `db` when there is none yet.
+pub fn seed(db: &Path) -> Result<(), String> {
+    if db.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = db.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let store = Store::open(db).map_err(|e| e.to_string())?;
+    let mut vault = Vault::create(store, PASSWORD, KdfParams::default()).map_err(|e| e.to_string())?;
+    for item in demo_items()? {
+        vault.put(item).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn item(id: &str, data: ItemData) -> Item {
+    Item { id: id.to_owned(), data }
+}
+
+fn demo_items() -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
+    items.push(item("demo-group-production", ItemData::Group(Group { name: "Production".into(), parent_id: None })));
+    items.push(item("demo-group-homelab", ItemData::Group(Group { name: "Home lab".into(), parent_id: None })));
+
+    let keys = [("demo-key-laptop", "laptop-2026", None), ("demo-key-legacy", "legacy-rsa", Some("demo")), ("demo-key-ci", "ci-deploy", None)];
+    for (id, label, pass) in keys {
+        let made = generate_key(GenKind::Ed25519, "altor-shell", pass)?;
+        let kind = if id == "demo-key-legacy" { "RSA 4096".to_owned() } else { made.info.kind };
+        items.push(item(
+            id,
+            ItemData::Key(Key {
+                label: label.into(),
+                kind,
+                private: made.private,
+                public: made.info.public,
+                passphrase: Zeroizing::new(String::new()),
+            }),
+        ));
+    }
+
+    let hosts = [
+        (HOST_OVH, "ovh-relay", "203.0.113.50", 22, "root", "demo-group-production", Some("demo-key-laptop"), "ubuntu"),
+        ("demo-host-db-primary", "db-primary", "198.51.100.7", 22, "deploy", "demo-group-production", Some("demo-key-laptop"), "ubuntu"),
+        ("demo-host-build-runner", "build-runner", "198.51.100.21", 2222, "ci", "demo-group-production", Some("demo-key-laptop"), "debian"),
+        ("demo-host-raspberry", "raspberry", "192.168.1.99", 22, "pi", "demo-group-homelab", Some("demo-key-legacy"), "debian"),
+        ("demo-host-nas", "nas", "192.168.1.20", 22, "admin", "demo-group-homelab", None, "linux"),
+    ];
+    for (id, label, address, port, user, group, key, os) in hosts {
+        items.push(item(
+            id,
+            ItemData::Host(Host {
+                label: label.into(),
+                address: address.into(),
+                port,
+                user: user.into(),
+                group_id: Some(group.into()),
+                auth: if key.is_some() { AuthMethod::Key } else { AuthMethod::Password },
+                key_id: key.map(str::to_owned),
+                os: os.into(),
+                ..Host::default()
+            }),
+        ));
+    }
+
+    // Nothing starts by itself: the addresses are documentation ranges and must not be dialled.
+    let forwards = [
+        (FORWARD_POSTGRES, "postgres tunnel", ForwardKind::Local, "demo-host-db-primary", "127.0.0.1", 5433, "localhost", 5432),
+        ("demo-forward-webhook", "webhook dev", ForwardKind::Remote, HOST_OVH, "", 8080, "127.0.0.1", 3000),
+        ("demo-forward-socks", "socks via relay", ForwardKind::Dynamic, HOST_OVH, "127.0.0.1", 1080, "", 0),
+        ("demo-forward-grafana", "grafana for LAN", ForwardKind::Local, "demo-host-nas", "0.0.0.0", 3001, "localhost", 3000),
+    ];
+    for (id, label, kind, host, bind_addr, bind_port, dest_host, dest_port) in forwards {
+        items.push(item(
+            id,
+            ItemData::Forward(Forward {
+                label: label.into(),
+                kind,
+                host_id: Some(host.into()),
+                bind_addr: bind_addr.into(),
+                bind_port,
+                dest_host: dest_host.into(),
+                dest_port,
+                auto_start: false,
+            }),
+        ));
+    }
+
+    let known = [
+        ("203.0.113.50:22", "ssh-ed25519", "SHA256:9aKfR2cLw0pV7mXqT8yH3nB5vD1sE6gJ4kL0oP2T2wQ", false, KnownHostSource::Tofu, 1_764_892_800_000),
+        ("192.168.1.99:22", "ssh-ed25519", "SHA256:Hk4Pz8bNs3yTq1mWr5Lx7Vd2Ce9Fg6Ja0Ko3Uh8c9Ev", false, KnownHostSource::Tofu, 1_764_288_000_000),
+        ("[198.51.100.21]:2222", "ecdsa-sha2-nistp256", "SHA256:Qz7Lm2xVb5nRk0tYp8Ws3Dh6Jf1Gc4Ae9Mu2Ko7Wd3a", false, KnownHostSource::Tofu, 1_762_041_600_000),
+        ("|1|Zx9q3rT0mPa1bC2dE3fG4hI5jK=|aB1cD2eF3gH4iJ5kL6mN7oP8qR=", "ssh-rsa", "SHA256:b3Tn8QwLp6cYz2mK5Rv1Xs9Dg4Hj7Fa0Ue3Lo2Ni8Hf0r", true, KnownHostSource::Imported, 0),
+    ];
+    for (i, (host_port, alg, fingerprint, hashed, source, added_at)) in known.into_iter().enumerate() {
+        items.push(item(
+            &format!("demo-known-{i}"),
+            ItemData::KnownHost(KnownHost {
+                host_port: host_port.into(),
+                key_type: alg.into(),
+                fingerprint: fingerprint.into(),
+                public_key: String::new(),
+                hashed,
+                source,
+                algorithm: alg.into(),
+                added_at,
+            }),
+        ));
+    }
+    Ok(items)
+}
+
+/// Shows the start screen once the vault is open and the pages have read it.
+pub fn show_start_page(ui: &App, ctx: &Rc<AppCtx>) {
+    if !active() {
+        return;
+    }
+    let (weak, ctx) = (ui.as_weak(), ctx.clone());
+    Timer::single_shot(Duration::from_millis(400), move || {
+        if let Some(ui) = weak.upgrade() {
+            show(&ui, &ctx);
+        }
+    });
+}
+
+fn vault_page(ui: &App, page: Page) {
+    let nav = ui.global::<Nav>();
+    nav.set_page(page);
+    nav.invoke_navigate(page);
+    ui.invoke_show_vault();
+}
+
+/// Two more terminals next to the first, so the tab strip shows several.
+fn more_tabs(ctx: &Rc<AppCtx>) {
+    let Ok(mut tabs) = ctx.tabs.try_borrow_mut() else { return };
+    let first = tabs.new_local();
+    tabs.rename(first, "ovh-relay");
+    let second = tabs.new_local();
+    tabs.rename(second, "raspberry");
+    tabs.activate_nth(0);
+}
+
+fn show(ui: &App, ctx: &Rc<AppCtx>) {
+    match page().as_str() {
+        "hosts" | "" => {
+            vault_page(ui, Page::Hosts);
+            ui.global::<HostsBridge>().invoke_select_host(HOST_OVH.into());
+        }
+        "keychain" => {
+            vault_page(ui, Page::Keychain);
+            // Keys are listed by label: laptop-2026 is the second, the one the hosts use.
+            ui.global::<KeysBridge>().invoke_select(1);
+        }
+        "forwards" => {
+            vault_page(ui, Page::Forwards);
+            ui.global::<ForwardsBridge>().invoke_select(FORWARD_POSTGRES.into());
+        }
+        "known-hosts" => {
+            vault_page(ui, Page::KnownHosts);
+            // The page clears the banner when it first shows; the import result is put up after that.
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(300), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<KnownHostsBridge>().set_banner("Imported 14 entries · 6 hashed by OpenSSH, so their host names stay hidden · 2 already known, skipped".into());
+                }
+            });
+        }
+        "settings" => {
+            ui.invoke_show_vault();
+            ui.set_settings_shown(true);
+        }
+        "terminal" => more_tabs(ctx),
+        "terminal-side" => {
+            ui.set_tabs_position(TabsPosition::Sidebar);
+            more_tabs(ctx);
+        }
+        "hostkey-new" | "hostkey-mismatch" => {
+            let s = ui.global::<SshUi>();
+            let mismatch = page() == "hostkey-mismatch";
+            s.set_hk_mismatch(mismatch);
+            if mismatch {
+                s.set_hk_label("ovh-relay".into());
+                s.set_hk_host("203.0.113.50:22".into());
+                let trusted: Vec<SharedString> = vec!["ED25519 · SHA256:9aKf…T2wQ".into()];
+                s.set_hk_trusted(ModelRc::new(VecModel::from(trusted)));
+                s.set_hk_presented("RSA · SHA256:Xc7b…pL0s".into());
+            } else {
+                s.set_hk_label("db-primary".into());
+                s.set_hk_host("198.51.100.7:22".into());
+                s.set_hk_key_type("ED25519".into());
+                s.set_hk_fingerprint("SHA256:Lq3v9cXk2mJ7pQwE8tYrB5nH1fZsD4aG6uKoIcVx0eM".into());
+            }
+            s.set_countdown("1:54".into());
+            overlay::show_modal(ui, "ssh-hostkey");
+            ui.global::<Ov>().set_modal_danger(mismatch);
+        }
+        _ => {}
+    }
+}

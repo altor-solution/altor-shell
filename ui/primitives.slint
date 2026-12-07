@@ -20,6 +20,8 @@ export component IconSlot inherits Rectangle {
 // The icon set the shell draws, as stroke SVGs tinted through Icon.
 export global Icons {
     out property <image> terminal: @image-url("icons/terminal.svg");
+    out property <image> hosts: @image-url("icons/hosts.svg");
+    out property <image> hash: @image-url("icons/hash.svg");
     out property <image> key: @image-url("icons/key-round.svg");
     out property <image> forward: @image-url("icons/forward.svg");
     out property <image> shield: @image-url("icons/shield.svg");
@@ -58,6 +60,8 @@ export component IconButton inherits Rectangle {
     in property <length> size: 28px;
     in property <length> icon-size: 15px;
     in property <length> radius: Theme.radius-control;
+    // Icon colour at rest; hover shows it in the text colour.
+    in property <brush> tint: Theme.text-secondary;
     callback clicked;
     width: size;
     height: size;
@@ -68,7 +72,7 @@ export component IconButton inherits Rectangle {
         source: icon;
         width: icon-size;
         height: icon-size;
-        tint: ta.has-hover || root.pressed-look ? Theme.text : Theme.text-secondary;
+        tint: ta.has-hover || root.pressed-look ? Theme.text : root.tint;
     }
     ta := TouchArea {
         mouse-cursor: pointer;

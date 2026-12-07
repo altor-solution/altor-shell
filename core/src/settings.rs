@@ -99,6 +99,11 @@ impl Settings {
 
 /// `<config dir>/settings.json`; `None` when the OS offers no home directory.
 pub fn default_path() -> Option<PathBuf> {
+    // Debug builds can be pointed at a throwaway data directory, so screenshots never touch the real one.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("ALTOR_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir).join("settings.json"));
+    }
     ProjectDirs::from("dev", "altor", "altor-shell").map(|d| d.config_dir().join("settings.json"))
 }
 

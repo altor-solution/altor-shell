@@ -140,14 +140,17 @@ component ForwardEditor inherits Panel {
     }
     VerticalLayout {
         spacing: 5px;
+        vertical-stretch: 0;
         Text { text: "Type"; color: Theme.muted; font-size: 12px; }
         Seg {
+            fill: true;
             items: ["Local", "Remote", "Dynamic"];
             current <=> ForwardsBridge.ed-kind;
         }
     }
     VerticalLayout {
         spacing: 5px;
+        vertical-stretch: 0;
         Text { text: "Through host"; color: Theme.muted; font-size: 12px; }
         host := Rectangle {
             height: Theme.control-height;
@@ -184,38 +187,37 @@ component ForwardEditor inherits Panel {
     HorizontalLayout {
         spacing: 8px;
         Field {
-            horizontal-stretch: 3;
+            horizontal-stretch: 2;
             label: ForwardsBridge.ed-kind == 1 ? "Listen on (server)" : "Listen on";
-            mono: true;
             placeholder: "127.0.0.1";
             text <=> ForwardsBridge.ed-bind-addr;
             edited(text) => { ForwardsBridge.bind-edited(text); }
         }
         Field {
-            horizontal-stretch: 1;
+            // One of three grid tracks of the panel, as the boards draw it; the address takes the other two.
+            width: 81px;
             label: "Port";
-            mono: true;
             text <=> ForwardsBridge.ed-bind-port;
         }
     }
     if ForwardsBridge.ed-kind != 2: HorizontalLayout {
         spacing: 8px;
         Field {
-            horizontal-stretch: 3;
+            horizontal-stretch: 2;
             label: ForwardsBridge.ed-kind == 1 ? "Destination (this machine)" : "Destination";
-            mono: true;
             placeholder: "localhost";
             text <=> ForwardsBridge.ed-dest-host;
         }
         Field {
-            horizontal-stretch: 1;
+            // One of three grid tracks of the panel, as the boards draw it; the address takes the other two.
+            width: 81px;
             label: "Port";
-            mono: true;
             text <=> ForwardsBridge.ed-dest-port;
         }
     }
     HorizontalLayout {
         min-height: 36px;
+        vertical-stretch: 0;
         spacing: 12px;
         Text {
             horizontal-stretch: 1;

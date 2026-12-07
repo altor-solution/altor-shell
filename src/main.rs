@@ -6,6 +6,8 @@ mod hosts;
 mod keychain;
 mod known_hosts;
 mod overlay;
+#[cfg(debug_assertions)]
+mod screenshot_harness;
 mod settings;
 mod ssh_session;
 mod tabs;
@@ -95,6 +97,8 @@ fn main() -> Result<(), slint::PlatformError> {
         .select()?;
 
     let ui = App::new()?;
+    #[cfg(debug_assertions)]
+    screenshot_harness::size_window(&ui);
     apply_theme(&ui, app_mode(&ui, settings.app_theme));
     let apple = cfg!(target_os = "macos");
     ui.set_apple(apple);
@@ -222,6 +226,8 @@ fn main() -> Result<(), slint::PlatformError> {
         forwards::on_unlocked(&ctx);
         known_hosts::on_unlocked(&ctx);
         ui.invoke_focus_terminal();
+        #[cfg(debug_assertions)]
+        screenshot_harness::show_start_page(ui, &ctx);
     });
 
     let result = ui.run();

@@ -145,7 +145,7 @@ export component TitleBar inherits Rectangle {
         padding-left: root.apple ? 78px : 8px;
         spacing: 4px;
         Rectangle {
-            width: 30px;
+            width: root.tools-visible ? 30px : 0px;
             if root.tools-visible: IconButton { size: 30px; icon: Icons.sidebar; clicked => { root.toggle-sidebar(); } }
         }
         HorizontalLayout {
@@ -154,7 +154,7 @@ export component TitleBar inherits Rectangle {
             Text {
                 text: "Altor Shell";
                 color: Theme.text;
-                font-size: Theme.font-md;
+                font-size: root.tools-visible ? Theme.font-md : Theme.font-lg - 1px;
                 font-weight: 600;
                 vertical-alignment: center;
             }
@@ -241,7 +241,8 @@ export component TitleBar inherits Rectangle {
         }
         Rectangle {
             visible: root.tools-visible;
-            width: root.tools-visible ? 240px : 0px;
+            // A 240 px field plus its padding and border, as the boards draw it.
+            width: root.tools-visible ? 240px + 2 * 10px + 2px : 0px;
             search-box := Rectangle {
                 y: (parent.height - self.height) / 2;
                 height: 28px;

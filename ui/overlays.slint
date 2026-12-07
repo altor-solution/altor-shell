@@ -165,7 +165,8 @@ export component OverlayFrame inherits Rectangle {
 // Generic modal: feature dialogs are its children, each shown while Ov.modal holds its id.
 export component ModalHost inherits OverlayFrame {
     open: Ov.modal != "";
-    card-w: 500px;
+    // A 500 px body plus the card's padding and border, as the boards draw a dialog.
+    card-w: 500px + 2 * 24px + 2px;
     card-border: Ov.modal-danger ? Theme.danger-tint-border : Theme.overlay-border;
     dismiss => { Ov.modal = ""; }
 }

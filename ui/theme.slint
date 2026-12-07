@@ -50,13 +50,13 @@ export global Theme {
 
     // Avatar tiles: background and letter colour.
     out property <color> avatar-orange-bg: rgba(251, 146, 60, 0.2);
-    out property <color> avatar-orange-fg: #fdba74;
+    out property <color> avatar-orange-fg: dark ? #fdba74 : #c2410c;
     out property <color> avatar-pink-bg: rgba(244, 114, 182, 0.2);
-    out property <color> avatar-pink-fg: #f9a8d4;
+    out property <color> avatar-pink-fg: dark ? #f9a8d4 : #be185d;
     out property <color> avatar-slate-bg: rgba(148, 163, 184, 0.2);
-    out property <color> avatar-slate-fg: #cbd5e1;
-    out property <color> avatar-accent-bg: rgba(96, 205, 255, 0.15);
-    out property <color> avatar-accent-fg: #60cdff;
+    out property <color> avatar-slate-fg: dark ? #cbd5e1 : #616161;
+    out property <color> avatar-accent-bg: dark ? rgba(96, 205, 255, 0.15) : rgba(0, 95, 184, 0.12);
+    out property <color> avatar-accent-fg: dark ? #60cdff : #005fb8;
 
     out property <length> radius-control: 6px;
     out property <length> radius-field: 6px;
@@ -71,7 +71,8 @@ export global Theme {
     out property <length> avatar-lg: 34px;
     out property <length> control-height: 30px;
     out property <length> titlebar-height: 40px;
-    out property <length> sidebar-width: 248px;
+    // The boards size boxes by their content: 248 px of links, 8 px padding each side and the hairline.
+    out property <length> sidebar-width: 248px + 2 * 8px + 1px;
 
     out property <length> font-md: 13px;
     out property <length> font-xs: font-md - 3px;

@@ -149,6 +149,8 @@ export component Field inherits VerticalLayout {
     callback edited(string);
     callback accepted(string);
     spacing: 5px;
+    // Takes its own height in a panel; the panel's spacer takes the rest.
+    vertical-stretch: 0;
     if label != "": Text { text: root.label; color: Theme.muted; font-size: 12px; }
     Rectangle {
         height: Theme.control-height;
@@ -324,7 +326,7 @@ export component SessionRow inherits Rectangle {
     property <color> ring: active ? Theme.app-bg.mix(Theme.text, 0.075) : Theme.app-bg;
     height: max(42px, body.preferred-height);
     Rectangle {
-        x: 0px;
+        x: 10px;
         y: active ? 7px : 3px;
         width: 3px;
         height: parent.height - (active ? 14px : 6px);
@@ -333,8 +335,8 @@ export component SessionRow inherits Rectangle {
         animate y, height { duration: Theme.d-hover; }
     }
     Rectangle {
-        x: 8px;
-        width: parent.width - 8px;
+        x: 21px;
+        width: parent.width - 21px;
         border-radius: Theme.radius-control;
         background: active ? Theme.selected : ta.has-hover ? Theme.hover.with-alpha(0.05) : transparent;
         animate background { duration: Theme.d-hover; }
@@ -379,7 +381,7 @@ export component SessionRow inherits Rectangle {
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } double-clicked => { root.double-clicked(); } }
 }
 
-// Vault bucket header: `#` icon box, name, collapse chevron, count, add button.
+// Vault bucket header: `#` icon, name, collapse chevron, count, add button.
 export component BucketHead inherits Rectangle {
     in property <string> name;
     in property <string> count;
@@ -399,16 +401,14 @@ export component BucketHead inherits Rectangle {
         Rectangle {
             width: 21px;
             height: 21px;
-            border-radius: 5px;
-            background: root.tint.with-alpha(0.16);
-            Text { text: "#"; color: root.tint; font-size: 12px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+            Icon { source: Icons.hash; width: 14px; height: 14px; tint: root.tint; }
         }
         Text { text: root.name; color: Theme.bucket; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
         Rectangle {
             width: 12px;
             Chev { open: root.open; y: (parent.height - self.height) / 2; }
         }
-        Text { text: root.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: root.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
         IconButton { size: 22px; icon-size: 13px; icon: Icons.plus; radius: 5px; clicked => { root.add(); } }
     }
 }
@@ -418,6 +418,8 @@ export component SectionHead inherits Rectangle {
     in property <string> title;
     in property <string> summary;
     in property <bool> show-add;
+    in property <image> icon;
+    in property <color> icon-tint: Theme.accent;
     callback add;
     height: 13px + 4px + 22px;
     HorizontalLayout {
@@ -426,6 +428,7 @@ export component SectionHead inherits Rectangle {
         padding-top: 13px;
         padding-bottom: 4px;
         spacing: 6px;
+        if root.icon.width > 0: IconSlot { source: root.icon; size: 14px; tint: root.icon-tint; }
         Text { text: root.title; color: Theme.muted; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
         Text { text: root.summary; color: Theme.faint; font-size: 11.5px; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
         if show-add: IconButton { size: 22px; icon-size: 13px; icon: Icons.plus; radius: 5px; clicked => { root.add(); } }
@@ -446,7 +449,7 @@ export component StatCard inherits Rectangle {
         padding-right: 12px;
         padding-top: 10px;
         padding-bottom: 10px;
-        spacing: 2px;
+        spacing: 4px;
         Text { text: root.label; color: Theme.muted; font-size: 12px; overflow: elide; }
         Text { text: root.value; color: root.tone == Tone.neutral ? Theme.text : ToneColor.ink(root.tone); font-size: 15px; font-weight: 600; overflow: elide; }
     }
@@ -459,19 +462,27 @@ export component Seg inherits Rectangle {
     in property <bool> compact;
     callback selected(int);
     height: (compact ? 24px : 26px) + 4px;
-    width: row.preferred-width;
+    // Spans the width it is given, items sharing it equally (editor panels); otherwise as wide as its items.
+    in property <bool> fill;
+    min-width: row.min-width;
+    preferred-width: row.preferred-width;
+    max-width: fill ? 100000px : row.preferred-width;
+    horizontal-stretch: fill ? 1 : 0;
     border-radius: 7px;
     background: Theme.seg-track;
     row := HorizontalLayout {
         padding: 2px;
         spacing: 2px;
         for item[i] in root.items: Rectangle {
-            width: label.preferred-width + 20px;
+            min-width: label.preferred-width + 20px;
+            horizontal-stretch: root.fill ? 1 : 0;
             border-radius: 5px;
             background: i == root.current ? Theme.seg-on : ta.has-hover ? Theme.hover : transparent;
             animate background { duration: Theme.d-hover; }
             label := Text {
-                x: 10px;
+                x: root.fill ? 0px : 10px;
+                width: root.fill ? parent.width : self.preferred-width;
+                horizontal-alignment: center;
                 text: item;
                 color: i == root.current ? Theme.text : Theme.muted;
                 font-size: 12px;
@@ -499,7 +510,7 @@ export component Panel inherits Rectangle {
     callback close;
     min-width: 300px;
     max-width: 340px;
-    preferred-width: 320px;
+    preferred-width: 300px;
     Rectangle { x: 0px; width: 1px; background: Theme.line; }
     VerticalLayout {
         padding-left: 20px;
@@ -520,18 +531,22 @@ export component Panel inherits Rectangle {
 export component Note inherits Rectangle {
     in property <string> text;
     in property <Tone> tone: Tone.neutral;
+    // A status dot in the tone before the text.
+    in property <bool> dot;
+    vertical-stretch: 0;
     border-radius: Theme.radius-control;
     background: ToneColor.tint(tone);
     preferred-height: t.preferred-height + 18px;
     t := Text {
-        x: 11px;
+        x: root.dot ? 10px + 7px + 8px : 11px;
         y: 9px;
-        width: parent.width - 22px;
+        width: parent.width - self.x - 11px;
         text: root.text;
         color: root.tone == Tone.neutral ? Theme.text-secondary : ToneColor.ink(root.tone);
         font-size: 12px;
         wrap: word-wrap;
     }
+    if root.dot: StatusDot { x: 10px; y: t.y + (min(t.height, 16px) - self.height) / 2; tone: root.tone; }
 }
 
 export component Banner inherits Rectangle {

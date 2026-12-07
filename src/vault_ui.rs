@@ -308,7 +308,7 @@ pub fn start(
         vault,
         db,
         store: RefCell::new(None),
-        keys: Arc::new(OsKeychain),
+        keys: keychain(),
         settings_path,
         on_unlocked: Box::new(on_unlocked),
         runtime: Box::new(runtime),
@@ -382,6 +382,12 @@ pub fn start(
         ui.global::<VaultUi>().set_error("No home directory: the vault cannot be stored.".into());
         return;
     };
+    #[cfg(debug_assertions)]
+    if crate::screenshot_harness::active()
+        && let Err(e) = crate::screenshot_harness::seed(&db)
+    {
+        overlay::toast_error(&format!("Demo vault: {e}"));
+    }
     match boot(&db, gate.keys.as_ref()) {
         Ok((Boot::Create(store), _)) => {
             *gate.store.borrow_mut() = store;
@@ -403,6 +409,25 @@ pub fn start(
             ui.global::<VaultUi>().set_error(format!("Could not open the vault database: {e}").into());
         }
     }
+    // The demo vault opens by itself, unless the Unlock card is the screen asked for (shown filled in).
+    #[cfg(debug_assertions)]
+    if crate::screenshot_harness::active() && ui.get_locked() {
+        let password = crate::screenshot_harness::PASSWORD;
+        if crate::screenshot_harness::wants_locked() {
+            ui.global::<VaultUi>().set_password(password.into());
+        } else {
+            submit_unlock(ui, Zeroizing::new(password.to_owned()), false);
+        }
+    }
+}
+
+/// The keychain "Remember on this device" uses; debug builds pointed at a throwaway data directory use none.
+fn keychain() -> Arc<dyn KeyStore> {
+    #[cfg(debug_assertions)]
+    if crate::screenshot_harness::active() {
+        return Arc::new(crate::screenshot_harness::NoKeychain);
+    }
+    Arc::new(OsKeychain)
 }
 
 /// Shows the Create or Unlock card with empty fields and the current counts.

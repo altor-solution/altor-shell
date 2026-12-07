@@ -15,8 +15,8 @@ use swash::text::Codepoint;
 
 use crate::text_raster::{BOLD, Canvas, Fonts, ITALIC, MonoFont, Rgb, draw_special, rgb};
 
-const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 6.0;
+const PAD_X: f32 = 18.0;
+const PAD_Y: f32 = 14.0;
 const SCROLLBAR_W: f32 = 8.0;
 /// Row height as a multiple of the font size.
 const ROW_H_RATIO: f32 = 1.5;
@@ -335,8 +335,8 @@ impl TermView {
             rows: 24,
             cw: 7,
             rh: 18,
-            pad_x: 10,
-            pad_y: 6,
+            pad_x: 18,
+            pad_y: 14,
             base: 13,
             canvas: Canvas::new(1, 1),
             hashes: Vec::new(),

@@ -155,16 +155,19 @@ export component SetRow inherits Rectangle {
     in property <string> tip;
     // A divider line above the row.
     in property <bool> rule;
-    height: max(44px, line.preferred-height);
+    // The label sits at the top instead of centred (rows whose control is tall).
+    in property <bool> label-top;
+    // 44 px of content plus the 8 px padding above and below, as the boards draw a row.
+    height: max(60px, line.preferred-height);
     if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line; }
     line := HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
-        padding-top: 8px;
-        padding-bottom: 8px;
+        padding-top: root.label-top ? 12px : 8px;
+        padding-bottom: root.label-top ? 12px : 8px;
         spacing: 16px;
         VerticalLayout {
-            alignment: center;
+            alignment: root.label-top ? LayoutAlignment.start : LayoutAlignment.center;
             spacing: 3px;
             horizontal-stretch: 1;
             Text { text: root.label; color: Theme.text; font-size: Theme.font-md; wrap: word-wrap; }
@@ -233,6 +236,7 @@ component TabsTile inherits Rectangle {
         Rectangle { y: 16px; height: 1px; background: Theme.line; }
         if !root.sidebar: HorizontalLayout {
             x: 6px;
+            y: 0px;
             height: 17px;
             spacing: 4px;
             alignment: start;
@@ -248,16 +252,16 @@ component TabsTile inherits Rectangle {
             x: 5px;
             y: 17px + 8px;
             width: 30px;
-            spacing: 5px;
+            spacing: root.sidebar ? 3px : 5px;
             alignment: start;
             Rectangle { height: 4px; border-radius: 2px; background: Theme.accent; }
             Rectangle { height: 4px; width: 80%; border-radius: 2px; background: Theme.text.with-alpha(0.16); }
             Rectangle { height: 4px; width: 90%; border-radius: 2px; background: Theme.text.with-alpha(0.16); }
             Rectangle { height: 4px; width: 70%; border-radius: 2px; background: Theme.text.with-alpha(0.16); }
             if root.sidebar: Rectangle { height: 1px; background: Theme.line; }
-            if root.sidebar: Rectangle { height: 8px; border-radius: 2px; background: Theme.text.with-alpha(0.22); }
-            if root.sidebar: Rectangle { height: 8px; border-radius: 2px; background: Theme.text.with-alpha(0.08); }
-            if root.sidebar: Rectangle { height: 8px; border-radius: 2px; background: Theme.text.with-alpha(0.08); }
+            if root.sidebar: Rectangle { height: 6px; border-radius: 2px; background: Theme.text.with-alpha(0.22); }
+            if root.sidebar: Rectangle { height: 6px; border-radius: 2px; background: Theme.text.with-alpha(0.08); }
+            if root.sidebar: Rectangle { height: 6px; border-radius: 2px; background: Theme.text.with-alpha(0.08); }
         }
         Rectangle { x: 46px; y: 17px + 6px; width: parent.width - 46px - 6px; height: parent.height - 17px - 12px - 2px; border-radius: 3px; background: Theme.code-bg; }
     }
@@ -342,6 +346,7 @@ export component SettingsPage inherits Rectangle {
                         title: "Appearance";
                         SetRow {
                             label: "Terminal tabs";
+                            label-top: true;
                             tip: "Where open terminals are listed. The vault menu always stays in the sidebar.";
                             HorizontalLayout {
                                 spacing: 10px;

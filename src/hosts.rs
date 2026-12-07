@@ -554,12 +554,13 @@ fn open_editor(ctx: &Rc<AppCtx>, id: &str) {
         let Ok(guard) = ctx.vault.try_borrow() else { return };
         let Some(vault) = guard.as_ref() else { return };
         let Some(Item { data: ItemData::Host(h), .. }) = vault.get(id).ok().flatten() else { return };
+        // Same "label · TYPE" form the key picker writes.
         let key_name = match h.key_id.as_deref() {
             None => "No key selected".to_string(),
-            Some(k) => match vault.get(k).ok().flatten().map(|k| k.data.clone()) {
-                Some(ItemData::Key(key)) => key.label.clone(),
-                _ => "Key missing".to_string(),
-            },
+            Some(k) => keychain::key_options(ctx)
+                .into_iter()
+                .find(|(id, _)| id.as_str() == k)
+                .map_or_else(|| "Key missing".to_string(), |(_, label)| label),
         };
         (h.clone(), key_name)
     };

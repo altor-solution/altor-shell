@@ -91,6 +91,7 @@ component PickBox inherits VerticalLayout {
     in property <bool> enabled: true;
     callback open(length, length, length);
     spacing: 5px;
+    vertical-stretch: 0;
     Text { text: root.label; color: Theme.muted; font-size: 12px; }
     box := Rectangle {
         height: Theme.control-height;
@@ -115,8 +116,9 @@ component HostEditor inherits Panel {
     Field { label: "Label"; text <=> HostsBridge.ed-label; }
     HorizontalLayout {
         spacing: 8px;
-        Field { label: "Address"; mono: true; horizontal-stretch: 3; text <=> HostsBridge.ed-address; }
-        Field { label: "Port"; mono: true; horizontal-stretch: 1; text <=> HostsBridge.ed-port; }
+        Field { label: "Address"; horizontal-stretch: 3; text <=> HostsBridge.ed-address; }
+        // One of four grid tracks of the panel, as the boards draw it; the address takes the other three.
+        Field { label: "Port"; width: 59px; text <=> HostsBridge.ed-port; }
     }
     Field { label: "Username"; text <=> HostsBridge.ed-user; }
     PickBox {
@@ -126,8 +128,9 @@ component HostEditor inherits Panel {
     }
     VerticalLayout {
         spacing: 5px;
+        vertical-stretch: 0;
         Text { text: "Authentication"; color: Theme.muted; font-size: 12px; }
-        Seg { items: ["Password", "Key", "Interactive"]; current <=> HostsBridge.ed-auth; }
+        Seg { fill: true; items: ["Password", "Key", "Interactive"]; current <=> HostsBridge.ed-auth; }
     }
     if HostsBridge.ed-auth == 0: Field {
         label: "Password";
@@ -144,10 +147,21 @@ component HostEditor inherits Panel {
     Rectangle { vertical-stretch: 1; }
     HorizontalLayout {
         spacing: 8px;
-        Btn { label: "Save"; clicked => { HostsBridge.ed-save(); } }
-        Btn { label: "Connect"; kind: 1; clicked => { HostsBridge.ed-connect(); } }
+        Rectangle {
+            horizontal-stretch: 1;
+            height: Theme.control-height;
+            Btn { width: parent.width; label: "Save"; clicked => { HostsBridge.ed-save(); } }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            height: Theme.control-height;
+            Btn { width: parent.width; label: "Connect"; kind: 1; clicked => { HostsBridge.ed-connect(); } }
+        }
     }
-    if !HostsBridge.ed-new: Btn { label: "Delete host"; kind: 3; clicked => { HostsBridge.ed-delete(); } }
+    if !HostsBridge.ed-new: Rectangle {
+        height: 28px;
+        Btn { width: parent.width; height: parent.height; label: "Delete host"; kind: 3; clicked => { HostsBridge.ed-delete(); } }
+    }
 }
 
 // The Hosts page. Dialogs it opens go in HostsDialogs and are mounted while Ov.modal is "hosts".
@@ -178,12 +192,12 @@ export component HostsPage inherits Rectangle {
                 Rectangle {
                     property <int> c: HostsStyle.cols(self.width, 150px, 10px);
                     property <length> w: (self.width - (c - 1) * 10px) / c;
-                    height: max(0px, ceil(HostsBridge.stats.length / c) * 68px - 10px);
+                    height: max(0px, ceil(HostsBridge.stats.length / c) * 72px - 10px);
                     for s[i] in HostsBridge.stats: StatCard {
                         x: mod(i, parent.c) * (parent.w + 10px);
-                        y: floor(i / parent.c) * 68px;
+                        y: floor(i / parent.c) * 72px;
                         width: parent.w;
-                        height: 58px;
+                        height: 62px;
                         label: s.label;
                         value: s.value;
                         tone: s.tone;
@@ -193,7 +207,10 @@ export component HostsPage inherits Rectangle {
                     spacing: 10px;
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "#"; color: HostsStyle.group-ink(sec.tint); font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                        Rectangle {
+                            width: 14px;
+                            Icon { y: (parent.height - self.height) / 2; source: Icons.hash; width: 14px; height: 14px; tint: HostsStyle.group-ink(sec.tint); }
+                        }
                         Text { text: sec.name; color: Theme.bucket; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
                         Text { text: sec.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
                         Rectangle {
@@ -211,12 +228,12 @@ export component HostsPage inherits Rectangle {
                     Rectangle {
                         property <int> c: HostsStyle.cols(self.width, 230px, 10px);
                         property <length> w: (self.width - (c - 1) * 10px) / c;
-                        height: max(0px, ceil(sec.cards.length / c) * 68px - 10px);
+                        height: max(0px, ceil(sec.cards.length / c) * 70px - 10px);
                         for card[i] in sec.cards: Rectangle {
                             x: mod(i, parent.c) * (parent.w + 10px);
-                            y: floor(i / parent.c) * 68px;
+                            y: floor(i / parent.c) * 70px;
                             width: parent.w;
-                            height: 58px;
+                            height: 60px;
                             Card {
                                 selected: card.selected;
                                 HorizontalLayout {
@@ -312,8 +329,8 @@ component HostRow inherits Rectangle {
     callback double-clicked;
     height: 42px;
     if ta.has-hover && !item.active: Rectangle {
-        x: 8px;
-        width: parent.width - 8px;
+        x: 21px;
+        width: parent.width - 21px;
         border-radius: Theme.radius-control;
         background: Theme.hover.with-alpha(0.05);
     }
@@ -345,6 +362,8 @@ export component GroupsList inherits Rectangle {
     VerticalLayout {
         SectionHead {
             title: "Groups";
+            icon: Icons.hosts;
+            icon-tint: Theme.violet;
             summary: HostsBridge.side-summary;
             show-add: true;
             add => { HostsBridge.new-group(); }
@@ -353,6 +372,7 @@ export component GroupsList inherits Rectangle {
             content-height: rows.preferred-height;
             rows := VerticalLayout {
                 width: parent.width;
+                spacing: 2px;
                 for item in HostsBridge.side-rows: Rectangle {
                     height: item.kind == 0 ? 29px : 42px;
                     if item.kind == 0: Rectangle {
