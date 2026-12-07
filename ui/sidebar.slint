@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { IconButton, Icons } from "primitives.slint";
+import { IconButton, Icon, Icons } from "primitives.slint";
 import { NavLink, SessionRow, SectionHead, Tone } from "controls.slint";
 import { TabItem, TabRename } from "titlebar.slint";
 
@@ -44,6 +44,8 @@ export component Sidebar inherits Rectangle {
     in property <string> footer-title: "Altor Shell";
     in property <string> footer-sub: "Local terminals";
     in property <bool> settings-enabled;
+    // The Settings page is the one shown.
+    in property <bool> settings-active;
     in property <bool> lock-visible;
 
     callback nav(int);
@@ -198,7 +200,28 @@ export component Sidebar inherits Rectangle {
                 Rectangle {
                     width: 28px;
                     opacity: root.settings-enabled ? 1.0 : 0.45;
-                    IconButton { y: (parent.height - self.height) / 2; size: 28px; icon: Icons.gear; clicked => { if root.settings-enabled { root.settings(); } } }
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: Theme.radius-control;
+                        background: root.settings-active ? Theme.accent-tint : gear-ta.has-hover ? Theme.hover : transparent;
+                        animate background { duration: Theme.d-hover; }
+                        Icon {
+                            source: Icons.gear;
+                            width: 15px;
+                            height: 15px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            tint: root.settings-active ? Theme.accent : gear-ta.has-hover ? Theme.text : Theme.text-secondary;
+                        }
+                        gear-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Settings";
+                            clicked => { if root.settings-enabled { root.settings(); } }
+                        }
+                    }
                     if !root.settings-enabled: TouchArea { }
                 }
                 if root.lock-visible: Rectangle {

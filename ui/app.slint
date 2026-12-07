@@ -5,7 +5,8 @@ import { Ov, MenuRow, ToastRow } from "state.slint";
 import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlays.slint";
 import { TitleBar, TabItem } from "titlebar.slint";
 import { Sidebar } from "sidebar.slint";
-export { Theme, Ov, MenuRow, ToastRow, TabItem }
+import { SettingsPage, Prefs, ThemeChip } from "settings.slint";
+export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip }
 
 // Where the open terminals are listed.
 export enum TabsPosition { top, sidebar }
@@ -65,6 +66,8 @@ export component App inherits Window {
     // The content area shows the vault instead of a terminal.
     in property <bool> vault-shown;
     in-out property <bool> sidebar-visible: true;
+    // The Settings page fills the content area (the footer gear opens it, any tab or the Vault pill leaves it).
+    in-out property <bool> settings-shown;
     callback tab-press(int, length);
     callback tab-move(length);
     callback tab-release();
@@ -73,6 +76,7 @@ export component App inherits Window {
     callback tab-rename(int, string);
     callback new-menu(length, length);
     callback show-vault();
+    callback toggle-theme <=> titlebar.toggle-theme;
     // Ctrl+N / Cmd+N: show terminal N (1-based).
     callback activate-nth(int);
     callback search-edited <=> titlebar.search-edited;
@@ -84,7 +88,7 @@ export component App inherits Window {
     callback win-resize(int);
 
     public function focus-terminal() {
-        if !root.vault-shown { term.focus(); }
+        if !root.vault-shown && !root.settings-shown { term.focus(); }
     }
 
     // Std widgets (scrollbars, list) follow the app's own light/dark switch.
@@ -101,6 +105,7 @@ export component App inherits Window {
         capture-key-pressed(e) => {
             if e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
                 if e.text.character-count == 1 && e.text.is-float() && e.text != "0" {
+                    root.settings-shown = false;
                     root.activate-nth(e.text.to-float());
                     root.focus-terminal();
                     return accept;
@@ -117,15 +122,20 @@ export component App inherits Window {
             titlebar := TitleBar {
                 tabs: root.tabs;
                 tabs-visible: root.tabs-position == TabsPosition.top;
-                vault-shown: root.vault-shown;
+                vault-shown: root.vault-shown || root.settings-shown;
+                show-theme-toggle: true;
                 apple: root.apple;
                 caption-buttons: root.frameless;
                 toggle-sidebar => { root.sidebar-visible = !root.sidebar-visible; }
                 show-vault => {
+                    root.settings-shown = false;
                     root.show-vault();
                     shortcuts.focus();
                 }
-                tab-press(id, pos) => { root.tab-press(id, pos); }
+                tab-press(id, pos) => {
+                    root.settings-shown = false;
+                    root.tab-press(id, pos);
+                }
                 tab-move(pos) => { root.tab-move(pos); }
                 tab-release => {
                     root.tab-release();
@@ -134,7 +144,7 @@ export component App inherits Window {
                 tab-extent(id, start, size) => { root.tab-extent(id, start, size); }
                 tab-close(id) => {
                     root.tab-close(id);
-                    if root.vault-shown { shortcuts.focus(); }
+                    if root.vault-shown || root.settings-shown { shortcuts.focus(); }
                 }
                 tab-rename(id, text) => { root.tab-rename(id, text); }
                 new-menu(x, y) => { root.new-menu(x, y); }
@@ -148,7 +158,16 @@ export component App inherits Window {
                 if root.sidebar-visible: Sidebar {
                     tabs: root.tabs;
                     tabs-visible: root.tabs-position == TabsPosition.sidebar;
-                    tab-press(id, pos) => { root.tab-press(id, pos); }
+                    settings-enabled: true;
+                    settings-active: root.settings-shown;
+                    settings => {
+                        root.settings-shown = true;
+                        shortcuts.focus();
+                    }
+                    tab-press(id, pos) => {
+                        root.settings-shown = false;
+                        root.tab-press(id, pos);
+                    }
                     tab-move(pos) => { root.tab-move(pos); }
                     tab-release => {
                         root.tab-release();
@@ -157,7 +176,7 @@ export component App inherits Window {
                     tab-extent(id, start, size) => { root.tab-extent(id, start, size); }
                     tab-close(id) => {
                         root.tab-close(id);
-                        if root.vault-shown { shortcuts.focus(); }
+                        if root.vault-shown || root.settings-shown { shortcuts.focus(); }
                     }
                     tab-rename(id, text) => { root.tab-rename(id, text); }
                     new-menu(x, y) => { root.new-menu(x, y); }
@@ -169,13 +188,14 @@ export component App inherits Window {
                     term := TerminalSurface {
                         width: parent.width;
                         height: parent.height;
-                        visible: !root.vault-shown;
+                        visible: !root.vault-shown && !root.settings-shown;
                         frame: root.term-frame;
                         apple: root.apple;
                         ime-textinput: root.ime-textinput;
                         ime-area: root.term-ime-area;
                     }
-                    if root.vault-shown: VaultPlaceholder { }
+                    if root.vault-shown && !root.settings-shown: VaultPlaceholder { }
+                    if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
                 }
             }
         }

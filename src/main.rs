@@ -1,6 +1,7 @@
 //! altor-shell desktop app: one window with a title bar, a sidebar and any number of local terminals in tabs.
 
 mod overlay;
+mod settings;
 mod tabs;
 mod term_view;
 mod text_raster;
@@ -11,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use altor_shell_core::settings::{self, AppTheme};
+use altor_shell_core::settings::{self as core_settings, AppTheme};
 use altor_shell_core::theme::{ThemeMode, font, terminal_theme};
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::window::Theme as OsTheme;
@@ -57,15 +58,15 @@ fn main() -> Result<(), slint::PlatformError> {
         .select()?;
 
     let ui = App::new()?;
-    let path = settings::default_path();
-    let settings = path.as_deref().map(settings::load).unwrap_or_default();
+    let path = core_settings::default_path();
+    let settings = path.as_deref().map(core_settings::load).unwrap_or_default();
     apply_theme(&ui, app_mode(&ui, settings.app_theme));
     let apple = cfg!(target_os = "macos");
     ui.set_apple(apple);
     ui.set_frameless(cfg!(windows));
     ui.set_tabs_position(match settings.terminal_tabs_position {
-        settings::TabsPosition::Top => TabsPosition::Top,
-        settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
+        core_settings::TabsPosition::Top => TabsPosition::Top,
+        core_settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
     });
     overlay::install(&ui);
     wire_window(&ui);
@@ -103,18 +104,8 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // The OS scheme can change while the app runs, and the window may not exist yet at boot: follow it by polling.
-    let follow_os = Timer::default();
-    if settings.app_theme == AppTheme::System {
-        let weak = ui.as_weak();
-        follow_os.start(TimerMode::Repeated, Duration::from_secs(1), move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let dark = app_mode(&ui, AppTheme::System) == ThemeMode::Dark;
-            if ui.global::<Theme>().get_dark() != dark {
-                ui.global::<Theme>().set_dark(dark);
-            }
-        });
-    }
+    // Settings page, title-bar theme toggle and the follow-the-OS timer.
+    let _follow_os = settings::install(&ui, &shared, settings::Store::new(settings, path));
 
     ui.run()
 }
