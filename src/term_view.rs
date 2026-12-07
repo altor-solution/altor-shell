@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use altor_shell_core::term::{CursorPos, Grid, GridCell, TermColors, Terminal};
 use altor_shell_core::theme::DARK;
 use slint::Image;
+use swash::text::Codepoint;
 
 use crate::text_raster::{BOLD, Canvas, Fonts, ITALIC, MonoFont, Rgb, draw_special, rgb};
 
@@ -127,6 +128,25 @@ fn word_at(grid: &Grid, at: CursorPos) -> (CursorPos, CursorPos) {
     (CursorPos { row: at.row, col: a }, CursorPos { row: at.row, col: b })
 }
 
+/// `base` with its combining marks composed into one precomposed character where Unicode has one (NFC), so a
+/// decomposed "ệ" draws as the font's own "ệ" glyph; marks with no composition are returned to be drawn on top.
+fn compose(base: char, marks: &[char]) -> (char, Vec<char>) {
+    let mut ordered = marks.to_vec();
+    // Canonical order (by combining class) decides which marks compose first: e + circumflex + dot below needs the
+    // dot below (class 220) before the circumflex (class 230).
+    ordered.sort_by_key(|m| m.combining_class());
+    let (mut ch, mut rest) = (base, Vec::new());
+    for m in ordered {
+        // A mark left over earlier blocks later marks of the same or a lower class from reaching the base.
+        let blocked = rest.last().is_some_and(|r: &char| r.combining_class() == 0 || r.combining_class() >= m.combining_class());
+        match (!blocked).then(|| <char as Codepoint>::compose(ch, m)).flatten() {
+            Some(c) => ch = c,
+            None => rest.push(m),
+        }
+    }
+    (ch, rest)
+}
+
 fn fnv(h: &mut u64, v: u64) {
     *h = (*h ^ v).wrapping_mul(0x100000001b3);
 }
@@ -137,6 +157,9 @@ fn row_hash(grid: &Grid, r: usize, sel: Option<(usize, usize)>, cursor: Option<u
         let cell = grid.cell(r, c);
         fnv(&mut h, cell.ch as u64 | (cell.bold as u64) << 32 | (cell.italic as u64) << 33 | (cell.underline as u64) << 34 | (cell.wide as u64) << 35);
         fnv(&mut h, u32::from_le_bytes([cell.fg.r, cell.fg.g, cell.fg.b, 0]) as u64 | (u32::from_le_bytes([cell.bg.r, cell.bg.g, cell.bg.b, 0]) as u64) << 32);
+        for m in &cell.zerowidth {
+            fnv(&mut h, *m as u64);
+        }
     }
     fnv(&mut h, sel.map_or(u64::MAX, |(a, b)| (a as u64) << 20 | b as u64));
     fnv(&mut h, cursor.map_or(u64::MAX, |c| c as u64));
@@ -371,11 +394,19 @@ impl TermView {
                     fg = TERM_BG;
                 }
             }
-            if cell.ch != ' ' && cell.ch != '\0' {
+            if (cell.ch != ' ' && cell.ch != '\0') || !cell.zerowidth.is_empty() {
                 if !draw_special(&mut self.canvas, cell.ch, x, y, cw * span, rh, fg, scale) {
                     let style = if cell.bold { BOLD } else { 0 } | if cell.italic { ITALIC } else { 0 };
-                    if let Some(g) = self.font.glyph(cell.ch, style) {
+                    let (ch, marks) = compose(cell.ch, &cell.zerowidth);
+                    if let Some(g) = self.font.glyph(ch, style) {
                         self.canvas.draw_glyph(&g, x, y + base, fg);
+                    }
+                    // Combining mark glyphs have no advance and sit left of their origin, over the preceding glyph: they
+                    // are drawn from the end of the base character's cell.
+                    for m in marks {
+                        if let Some(g) = self.font.glyph(m, style) {
+                            self.canvas.draw_glyph(&g, x + cw * span, y + base, fg);
+                        }
                     }
                 }
             }
@@ -553,12 +584,22 @@ mod tests {
     #[test]
     fn a_word_selects_path_characters_but_stops_at_spaces() {
         let cells = |s: &str| -> Grid {
-            let cell = |ch| GridCell { ch, fg: Rgba::rgb(0), bg: Rgba::rgb(0), bold: false, italic: false, underline: false, wide: false, spacer: false };
+            let cell = |ch| GridCell { ch, fg: Rgba::rgb(0), bg: Rgba::rgb(0), bold: false, italic: false, underline: false, wide: false, spacer: false, zerowidth: Vec::new() };
             Grid { cols: s.chars().count(), rows: 1, cells: s.chars().map(cell).collect(), cursor: None, selection: None }
         };
         let g = cells("cd src/main.rs now");
         let (a, b) = word_at(&g, CursorPos { row: 0, col: 6 });
         assert_eq!((a.col, b.col), (3, 13));
+    }
+
+    #[test]
+    fn decomposed_vietnamese_draws_as_one_precomposed_glyph() {
+        // "ệ" typed as e + circumflex + dot below, in either mark order.
+        assert_eq!(compose('e', &['\u{302}', '\u{323}']), ('ệ', vec![]));
+        assert_eq!(compose('e', &['\u{323}', '\u{302}']), ('ệ', vec![]));
+        assert_eq!(compose('a', &['\u{301}']), ('á', vec![]));
+        // A mark with no precomposed form stays a separate mark over its base.
+        assert_eq!(compose('q', &['\u{301}']), ('q', vec!['\u{301}']));
     }
 
     #[test]

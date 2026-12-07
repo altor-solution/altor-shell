@@ -15,7 +15,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
 use crate::pty::{LocalPty, default_shell};
@@ -50,6 +50,8 @@ pub struct GridCell {
     pub underline: bool,
     pub wide: bool,
     pub spacer: bool,
+    /// Zero-width characters drawn over `ch` (combining accents, e.g. a decomposed Vietnamese "ệ"), in input order.
+    pub zerowidth: Vec<char>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +84,11 @@ impl Grid {
     }
 
     pub fn row_text(&self, row: usize) -> String {
-        let mut s: String = (0..self.cols).map(|c| self.cell(row, c)).filter(|c| !c.spacer).map(|c| c.ch).collect();
+        let mut s: String = (0..self.cols)
+            .map(|c| self.cell(row, c))
+            .filter(|c| !c.spacer)
+            .flat_map(|c| std::iter::once(c.ch).chain(c.zerowidth.iter().copied()))
+            .collect();
         s.truncate(s.trim_end().len());
         s
     }
@@ -168,12 +174,28 @@ impl Dimensions for Size {
     }
 }
 
+/// Output parsed by one `pump` call at most, by size and by time: a flood (`yes`, `cat` of a large file) would
+/// otherwise keep the UI thread parsing and never let it paint. The rest waits for the next call.
+const PUMP_BYTES: usize = 1 << 20;
+const PUMP_TIME: Duration = Duration::from_millis(8);
+/// Chunks are parsed in slices of this size so the budgets above are checked often enough.
+const PUMP_SLICE: usize = 16 * 1024;
+
+/// Puts back every mode a dead session may have left set: the alternate screen (the primary screen and its
+/// scrollback come back), mouse and focus reporting, bracketed paste, application cursor keys and keypad, origin and
+/// insert modes, line wrap, alternate scroll, the scroll region (the cursor is saved around it because resetting the
+/// region homes the cursor), the G0 charset, a hidden or reshaped cursor and the current colors.
+const RESET_MODES: &[u8] = b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[?6l\x1b[4l\x1b[?7h\x1b[?1007h\x1b7\x1b[r\x1b8\x1b(B\x0f\x1b[?25h\x1b[0 q\x1b[0m";
+
 pub struct Terminal {
     term: Term<Replies>,
     parser: Processor,
     replies: Replies,
     transport: Box<dyn Transport>,
     rx: Receiver<PtyEvent>,
+    /// Output received but not parsed yet (`pump` ran out of budget mid-chunk); parsing resumes at `pending_at`.
+    pending: Vec<u8>,
+    pending_at: usize,
     exit: Option<Option<i32>>,
     lost: Option<String>,
     colors: TermColors,
@@ -192,20 +214,48 @@ impl Terminal {
     /// A terminal over any transport; `rx` carries what the transport's reader side receives.
     pub fn with_transport(transport: Box<dyn Transport>, rx: Receiver<PtyEvent>, cols: u16, rows: u16) -> Terminal {
         let replies = Replies::default();
-        let term = Term::new(Config::default(), &Size::new(cols, rows), replies.clone());
-        Terminal { term, parser: Processor::new(), replies, transport, rx, exit: None, lost: None, colors: TermColors::default() }
+        // OSC 52 is refused by the engine itself, not merely left unanswered by the listener: letting a remote program
+        // read or set the local clipboard is a known attack vector.
+        let config = Config { osc52: Osc52::Disabled, ..Config::default() };
+        let term = Term::new(config, &Size::new(cols, rows), replies.clone());
+        Terminal {
+            term,
+            parser: Processor::new(),
+            replies,
+            transport,
+            rx,
+            pending: Vec::new(),
+            pending_at: 0,
+            exit: None,
+            lost: None,
+            colors: TermColors::default(),
+        }
     }
 
-    /// Moves queued output into the screen and answers the program's queries; true when anything changed.
+    /// Moves queued output into the screen and answers the program's queries; true when anything changed. Parses at
+    /// most `PUMP_BYTES` / `PUMP_TIME` worth per call, so keep calling it on later ticks while it returns true.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(event) = self.rx.try_recv() {
-            match event {
-                PtyEvent::Data(bytes) => self.parser.advance(&mut self.term, &bytes),
-                PtyEvent::Exit(code) => self.exit = Some(code),
-                PtyEvent::Lost(reason) => self.lost = Some(reason),
+        let started = Instant::now();
+        let mut parsed = 0;
+        loop {
+            if self.pending_at >= self.pending.len() {
+                match self.rx.try_recv() {
+                    Ok(PtyEvent::Data(bytes)) => (self.pending, self.pending_at) = (bytes, 0),
+                    Ok(PtyEvent::Exit(code)) => self.exit = Some(code),
+                    Ok(PtyEvent::Lost(reason)) => self.lost = Some(reason),
+                    Err(_) => break,
+                }
+                changed = true;
+                continue;
             }
-            changed = true;
+            let end = (self.pending_at + PUMP_SLICE).min(self.pending.len());
+            self.parser.advance(&mut self.term, &self.pending[self.pending_at..end]);
+            parsed += end - self.pending_at;
+            self.pending_at = end;
+            if parsed >= PUMP_BYTES || started.elapsed() >= PUMP_TIME {
+                break;
+            }
         }
         // A program that opens a synchronized update (DEC 2026) and never closes it would freeze the screen; the
         // parser only buffers, so the deadline has to be enforced here.
@@ -255,6 +305,17 @@ impl Terminal {
     /// sized to the current grid.
     pub fn replace_transport(&mut self, transport: Box<dyn Transport>, rx: Receiver<PtyEvent>) {
         let _ = self.transport.close();
+        // Nothing of the dead session's state may leak into the new one: output it held back in a synchronized
+        // update is shown, a half-received escape sequence or UTF-8 character is dropped with the old parser so it
+        // cannot swallow the new stream's first bytes, and the modes it set are put back. Its unparsed output goes
+        // with its channel.
+        self.parser.stop_sync(&mut self.term);
+        self.parser = Processor::new();
+        self.parser.advance(&mut self.term, RESET_MODES);
+        self.pending.clear();
+        self.pending_at = 0;
+        // Answers to the old program's queries must not reach the new one.
+        self.replies.0.borrow_mut().clear();
         self.transport = transport;
         self.rx = rx;
         self.lost = None;
@@ -265,6 +326,9 @@ impl Terminal {
     /// Shows `text` as a dim line of its own; it is drawn locally and never sent to the transport.
     pub fn inject_notice(&mut self, text: &str) {
         let lead = if self.term.grid().cursor.point.column.0 > 0 { "\r\n" } else { "" };
+        // The text can come from the remote side (a server's disconnect reason): control characters are removed so it
+        // cannot carry escape sequences that retitle the window, switch modes or ask for a reply.
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
         self.parser.advance(&mut self.term, format!("{lead}\x1b[2m{text}\x1b[0m\r\n").as_bytes());
         // Only the program's own queries may be answered; anything the notice text provoked stays local.
         self.replies.0.borrow_mut().clear();
@@ -327,6 +391,7 @@ impl Terminal {
                 underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
                 wide: cell.flags.contains(Flags::WIDE_CHAR),
                 spacer: cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
+                zerowidth: cell.zerowidth().map(<[char]>::to_vec).unwrap_or_default(),
             });
         }
         // Engine lines count from the top of the live screen (history is negative); grid rows count from the top of
@@ -372,10 +437,13 @@ struct Replies(Rc<RefCell<Vec<u8>>>);
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
-        // Everything else is ignored, OSC 52 clipboard requests on purpose: letting a remote program read or set
-        // the local clipboard is a known attack vector.
-        if let Event::PtyWrite(text) = event {
-            self.0.borrow_mut().extend_from_slice(text.as_bytes());
+        match event {
+            Event::PtyWrite(text) => self.0.borrow_mut().extend_from_slice(text.as_bytes()),
+            // Never acted on, should the engine's OSC 52 setting ever be relaxed: letting a remote program read or set
+            // the local clipboard is a known attack vector.
+            Event::ClipboardStore(..) | Event::ClipboardLoad(..) => {}
+            // Everything else is not used yet.
+            _ => {}
         }
     }
 }
@@ -538,5 +606,100 @@ mod tests {
 
         assert_eq!(old.sent(), "", "the dead transport received bytes");
         assert_eq!(new.sent(), "typed-after");
+    }
+
+    fn wired(cols: u16, rows: u16) -> (Terminal, Wire, std::sync::mpsc::Sender<PtyEvent>) {
+        let (tx, rx) = channel();
+        let wire = Wire::default();
+        (Terminal::with_transport(Box::new(wire.clone()), rx, cols, rows), wire, tx)
+    }
+
+    #[test]
+    fn a_reconnect_drops_the_dead_sessions_modes_and_half_received_escape() {
+        let (mut t, _old, tx_old) = wired(40, 5);
+        // The shell prints, then a full-screen program takes over and the link drops mid-sequence.
+        tx_old.send(PtyEvent::Data(b"shell-output\r\n".to_vec())).unwrap();
+        tx_old.send(PtyEvent::Data(b"\x1b[?1049hin-vim\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1h\x1b=\x1b[?25l\x1b[3".to_vec())).unwrap();
+        tx_old.send(PtyEvent::Lost("keepalive timeout".into())).unwrap();
+        t.pump();
+        // Mouse modes replace each other: `?1002h` (drag reporting) is the one left on.
+        assert!(t.term.mode().contains(TermMode::ALT_SCREEN | TermMode::MOUSE_DRAG | TermMode::BRACKETED_PASTE));
+
+        let (tx_new, rx_new) = channel();
+        let new = Wire::default();
+        t.replace_transport(Box::new(new.clone()), rx_new);
+        tx_new.send(PtyEvent::Data(b"1mprompt$ ".to_vec())).unwrap();
+        let grid = t.snapshot();
+
+        let leftover = TermMode::ALT_SCREEN
+            | TermMode::MOUSE_REPORT_CLICK
+            | TermMode::MOUSE_DRAG
+            | TermMode::SGR_MOUSE
+            | TermMode::BRACKETED_PASTE
+            | TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD;
+        assert!(!t.term.mode().intersects(leftover), "modes of the dead session survived: {:?}", t.term.mode());
+        assert!(grid.cursor.is_some(), "the cursor stayed hidden");
+        let screen = grid.text();
+        assert!(screen.contains("shell-output") && !screen.contains("in-vim"), "not back on the primary screen:\n{screen}");
+        // `ESC [3` of the old stream must not combine with `1m` of the new one into a color change.
+        assert!(screen.contains("1mprompt$"), "the new stream's first bytes were swallowed:\n{screen}");
+        assert_eq!(new.sent(), "", "the new program received replies it never asked for");
+    }
+
+    #[test]
+    fn a_flood_of_output_is_parsed_across_several_pumps_without_losing_any() {
+        let (mut t, _wire, tx) = wired(80, 24);
+        let line = format!("{}\r\n", "y".repeat(78));
+        let chunk = line.repeat(64 * 1024 / line.len());
+        for _ in 0..(4 * PUMP_BYTES / chunk.len() + 1) {
+            tx.send(PtyEvent::Data(chunk.clone().into_bytes())).unwrap();
+        }
+        tx.send(PtyEvent::Data(b"END-OF-FLOOD".to_vec())).unwrap();
+
+        // `snapshot` pumps once more, so two budgets at most have been parsed here.
+        assert!(t.pump(), "parsing part of the flood is a change");
+        assert!(!t.snapshot().text().contains("END-OF-FLOOD"), "one pump parsed the whole flood");
+
+        let mut pumps = 0;
+        while t.pump() {
+            pumps += 1;
+            assert!(pumps < 10_000, "pump never caught up");
+        }
+        assert!(t.snapshot().text().contains("END-OF-FLOOD"), "output was lost");
+        assert!(!t.pump(), "nothing left, yet pump reports a change");
+    }
+
+    #[test]
+    fn a_notice_cannot_carry_escape_sequences_into_the_terminal() {
+        let (mut t, wire, _tx) = wired(80, 5);
+        t.inject_notice("closed by server\x1b]0;pwned\x07\x1b[?1049h\x1b[?1000h\x1b[6n\u{9b}?2004h\r\n");
+        let grid = t.snapshot();
+        assert!(!t.term.mode().intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_REPORT_CLICK | TermMode::BRACKETED_PASTE));
+        assert!(grid.text().starts_with("closed by server"), "notice text missing:\n{}", grid.text());
+        assert_eq!(wire.sent(), "", "the notice made the terminal answer the remote side");
+    }
+
+    #[test]
+    fn combining_accents_stay_on_their_base_character_in_text_and_selection() {
+        let (mut t, _wire, tx) = wired(20, 3);
+        // Vietnamese "Việt" in decomposed form: `e` + circumflex + dot below.
+        tx.send(PtyEvent::Data("Vie\u{302}\u{323}t".as_bytes().to_vec())).unwrap();
+        let grid = t.snapshot();
+        assert_eq!(grid.row_text(0), "Vie\u{302}\u{323}t");
+        assert_eq!(grid.cell(0, 2).zerowidth, vec!['\u{302}', '\u{323}']);
+        assert_eq!(grid.cell(0, 3).ch, 't', "an accent took a column of its own");
+        t.select(CursorPos { row: 0, col: 0 }, CursorPos { row: 0, col: 3 });
+        assert_eq!(t.selected_text().as_deref(), Some("Vie\u{302}\u{323}t"));
+    }
+
+    #[test]
+    fn a_program_cannot_set_or_read_the_clipboard_through_osc_52() {
+        let (mut t, wire, tx) = wired(40, 3);
+        // Store "hi", then ask for the clipboard back, both in the BEL- and ST-terminated forms.
+        tx.send(PtyEvent::Data(b"\x1b]52;c;aGk=\x07\x1b]52;c;?\x07\x1b]52;c;?\x1b\\visible".to_vec())).unwrap();
+        let grid = t.snapshot();
+        assert_eq!(wire.sent(), "", "the clipboard contents were sent to the program");
+        assert_eq!(grid.row_text(0), "visible", "the sequence leaked onto the screen");
     }
 }
