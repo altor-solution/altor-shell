@@ -1,0 +1,105 @@
+[package]
+name = "altor-shell"
+description = "Desktop SSH client with a native terminal, built on Slint."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+altor-shell-core = { workspace = true }
+slint = { workspace = true }
+swash = { workspace = true }
+fontique = { workspace = true }
+raw-window-handle = { workspace = true }
+arboard = { workspace = true }
+keyring = { workspace = true }
+rfd = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true }
+objc2-foundation = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
+
+[workspace]
+members = [".", "core", "proto", "server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+
+[workspace.dependencies]
+altor-shell-core = { path = "core" }
+altor-proto = { path = "proto" }
+altor-server = { path = "server" }
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+portable-pty = "0.9"
+# Pinned: slint and slint-build must match exactly.
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-femtovg",
+    "raw-window-handle-06",
+    "unstable-winit-030",
+] }
+slint-build = "=1.19.1"
+swash = "0.2"
+# Same minor as Slint's own fontique, so the graph carries a single copy.
+fontique = "0.12"
+raw-window-handle = "0.6"
+arboard = { version = "3.7", default-features = false }
+keyring = "4"
+rfd = "0.18"
+# macOS window chrome: the versions winit 0.30 already depends on.
+objc2 = "0.5.2"
+objc2-app-kit = { version = "0.2.2", features = ["NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.2.2", features = ["NSGeometry"] }
+tokio = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+russh = "0.66"
+# prebuilt-nasm: builds on Windows without a NASM install.
+aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize", "parallel"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+zeroize = "1.9"
+getrandom = "0.4"
+uuid = { version = "1", features = ["v4"] }
+# Same versions russh uses, so hashed known_hosts matching shares its crates.
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+subtle = "2.6"
+base64 = "0.23"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+# Key derivation and RSA key handling are unusably slow unoptimised; keep them fast in debug builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3

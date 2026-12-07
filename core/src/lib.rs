@@ -1,0 +1,13 @@
+//! UI-free core of altor-shell: the terminal engine, the local PTY transport and the design tokens.
+
+pub mod forward;
+pub mod keys;
+pub mod known_hosts;
+pub mod pty;
+pub mod settings;
+pub mod ssh;
+pub mod store;
+pub mod sync;
+pub mod term;
+pub mod theme;
+pub mod vault;

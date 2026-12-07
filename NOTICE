@@ -1,0 +1,19 @@
+altor-shell
+Copyright (c) 2026 altor-shell contributors
+Licensed under the MIT License (see LICENSE).
+
+This product includes or links third-party software:
+
+- alacritty_terminal (https://github.com/alacritty/alacritty)
+  Licensed under the Apache License, Version 2.0.
+
+- portable-pty (https://github.com/wezterm/wezterm)
+  Licensed under the MIT License.
+
+- Slint (https://slint.dev)
+  Used under the Slint Royalty-free Desktop, Mobile, and Web Applications
+  License, Version 2.0.
+
+Portions of the source code are derived from the altor-slint prototype
+(MIT License), including parts that prototype adapted from VSRustium
+(MIT License).
