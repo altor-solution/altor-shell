@@ -15,7 +15,7 @@ use std::sync::mpsc::{self as std_mpsc, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use russh::client::{self, KeyboardInteractiveAuthResponse};
+use russh::client::{self, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
 use russh::{ChannelMsg, Disconnect, Preferred};
@@ -142,6 +142,25 @@ impl fmt::Display for ConnError {
 
 impl std::error::Error for ConnError {}
 
+impl ConnError {
+    /// What a failed (re)connect means for retrying: only network trouble can heal by itself.
+    pub fn lost_kind(&self) -> LostKind {
+        match self {
+            ConnError::AuthFailed | ConnError::AuthCancelled | ConnError::InvalidKey(_) => LostKind::Auth,
+            ConnError::HostKeyRejected | ConnError::HostKeyMismatch(_) | ConnError::HostKeyUnanswered => LostKind::HostKey,
+            _ => LostKind::Network,
+        }
+    }
+}
+
+/// Why a connection went away, which decides whether reconnecting automatically makes sense.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostKind {
+    Network,
+    Auth,
+    HostKey,
+}
+
 /// The remote operating system, read from `/etc/os-release` or `uname -s`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OsId {
@@ -196,6 +215,9 @@ pub enum Event {
     ShellFailed { key: ConnKey, holder: HolderId, error: ConnError },
     /// The operating system of a saved host, detected after its first shell opened.
     OsDetected { key: ConnKey, os: OsId },
+    /// The connection `generation` of `key` died (once per connection). Holders of that generation keep a stale lease;
+    /// an event whose generation differs from a holder's lease is not about that holder's connection.
+    Lost { key: ConnKey, generation: u64, reason: String, kind: LostKind },
 }
 
 /// Runtime tuning; the defaults are what the app uses.
@@ -217,6 +239,25 @@ impl Default for RuntimeOptions {
 const MAX_AUTH_ATTEMPTS: u8 = 3;
 /// Output kept from each OS-detection command.
 const OS_PROBE_LIMIT: usize = 8 * 1024;
+/// A silent server is pinged after this long; `KEEPALIVE_MAX` unanswered pings declare the connection dead.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_MAX: usize = 3;
+/// How long a channel that saw its connection vanish waits for the connection's own explanation.
+const LOST_REASON_WAIT: Duration = Duration::from_secs(2);
+/// Automatic reconnect attempts per loss; the caller's counter starts at 0 and resets on success.
+const MAX_RECONNECT_ATTEMPTS: u32 = 10;
+const MAX_BACKOFF_SECS: u64 = 30;
+
+/// Delay before reconnect attempt `attempt` (0-based): 1, 2, 4, 8, 16, then 30 seconds.
+pub fn backoff(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.min(5)).min(MAX_BACKOFF_SECS))
+}
+
+/// Whether to try reconnecting after attempt number `attempt` (0-based) of a loss. Never after an authentication or
+/// host-key failure: retrying cannot fix those and must not hammer the server.
+pub fn should_retry(kind: LostKind, attempt: u32, autoreconnect: bool) -> bool {
+    autoreconnect && kind == LostKind::Network && attempt < MAX_RECONNECT_ATTEMPTS
+}
 
 /// Starts the SSH runtime thread. It stops once every command sender is dropped.
 pub fn spawn_runtime(options: RuntimeOptions) -> io::Result<(tokio_mpsc::UnboundedSender<Cmd>, Receiver<Event>)> {
@@ -241,9 +282,15 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
                 // Registered here, in command order, so a later `Release` always sees this holder.
                 let pending = pool.begin(key.clone(), holder.clone(), move || connect_ssh(request));
                 let events = events.clone();
+                let pool = pool.clone();
                 tokio::spawn(async move {
                     let event = match pending.wait().await {
-                        Ok((lease, _)) => Event::Connected { key, holder, generation: lease.generation },
+                        Ok((lease, conn)) => {
+                            if pool.claim_watch(&lease) {
+                                tokio::spawn(watch_connection(pool, lease.clone(), conn.lost.clone(), events.clone()));
+                            }
+                            Event::Connected { key, holder, generation: lease.generation }
+                        }
                         Err(error) => Event::Failed { key, holder, error },
                     };
                     let _ = events.send(event);
@@ -294,7 +341,7 @@ type ConnectOutcome<C> = Option<Result<(Arc<C>, u64), ConnError>>;
 enum Entry<C> {
     /// A connect in flight; later acquirers wait on `done` instead of connecting again.
     Connecting { generation: u64, holders: HashSet<HolderId>, done: watch::Receiver<ConnectOutcome<C>> },
-    Ready { conn: Arc<C>, generation: u64, holders: HashSet<HolderId>, os_probed: bool },
+    Ready { conn: Arc<C>, generation: u64, holders: HashSet<HolderId>, os_probed: bool, watched: bool },
 }
 
 struct PoolState<C> {
@@ -402,7 +449,7 @@ impl<C: Connection> Pool<C> {
                 let conn = Arc::new(conn);
                 match holders {
                     Some(holders) if !holders.is_empty() => {
-                        let ready = Entry::Ready { conn: conn.clone(), generation, holders, os_probed: false };
+                        let ready = Entry::Ready { conn: conn.clone(), generation, holders, os_probed: false, watched: false };
                         state.entries.insert(key, ready);
                     }
                     _ => orphan = Some(conn.clone()),
@@ -463,6 +510,39 @@ impl<C: Connection> Pool<C> {
         }
     }
 
+    /// True exactly once per connection: whoever gets it watches the connection for its death.
+    fn claim_watch(&self, lease: &Lease) -> bool {
+        match self.lock().entries.get_mut(&lease.key) {
+            Some(Entry::Ready { generation, watched, .. }) if *generation == lease.generation && !*watched => {
+                *watched = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Removes the dead connection `generation` of `key` and closes it; true exactly once per connection. A connection
+    /// of another generation (a reconnect that already happened) is never touched. Holders keep their stale lease.
+    pub fn lost(&self, key: &ConnKey, generation: u64) -> bool {
+        let dead = {
+            let mut state = self.lock();
+            match state.entries.get(key) {
+                Some(Entry::Ready { generation: g, .. }) if *g == generation => match state.entries.remove(key) {
+                    Some(Entry::Ready { conn, .. }) => Some(conn),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        match dead {
+            Some(conn) => {
+                conn.close();
+                true
+            }
+            None => false,
+        }
+    }
+
     fn holds(&self, key: &ConnKey, holder: &HolderId, generation: u64) -> bool {
         matches!(self.lock().entries.get(key), Some(Entry::Ready { generation: g, holders, .. }) if *g == generation && holders.contains(holder))
     }
@@ -498,6 +578,8 @@ impl<C: Connection> PendingLease<C> {
 /// An authenticated SSH connection in the pool.
 pub struct SshConnection {
     handle: client::Handle<SshHandler>,
+    /// Set by the handler with the reason when the session ends; closed unset when the session is simply gone.
+    lost: watch::Receiver<Option<String>>,
 }
 
 impl Connection for SshConnection {
@@ -527,6 +609,7 @@ pub struct SshHandler {
     timeout: Duration,
     /// Why the host key was refused, read back after the connect fails.
     refusal: Arc<Mutex<Option<ConnError>>>,
+    lost: watch::Sender<Option<String>>,
 }
 
 impl SshHandler {
@@ -551,6 +634,18 @@ impl client::Handler for SshHandler {
             Some(HostKeyVerdict::Reject) => self.refuse(ConnError::HostKeyRejected),
             Some(HostKeyVerdict::Mismatch(m)) => self.refuse(ConnError::HostKeyMismatch(m)),
             None => self.refuse(ConnError::HostKeyUnanswered),
+        }
+    }
+
+    async fn disconnected(&mut self, reason: DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        let why = match &reason {
+            DisconnectReason::ReceivedDisconnect(info) => format!("server closed the connection: {}", info.message),
+            DisconnectReason::Error(e) => e.to_string(),
+        };
+        self.lost.send_replace(Some(why));
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::Error(e) => Err(e),
         }
     }
 }
@@ -586,6 +681,8 @@ fn client_config(known_key_algs: &[Algorithm]) -> client::Config {
     client::Config {
         nodelay: true,
         inactivity_timeout: None,
+        keepalive_interval: Some(KEEPALIVE_INTERVAL),
+        keepalive_max: KEEPALIVE_MAX,
         preferred: Preferred { key: Cow::Owned(preferred_host_key_algs(known_key_algs)), ..Preferred::default() },
         ..client::Config::default()
     }
@@ -593,12 +690,14 @@ fn client_config(known_key_algs: &[Algorithm]) -> client::Config {
 
 async fn connect_ssh(request: ConnectRequest) -> Result<SshConnection, ConnError> {
     let refusal = Arc::new(Mutex::new(None));
+    let (lost_tx, lost) = watch::channel(None);
     let handler = SshHandler {
         host: request.target.host.clone(),
         port: request.target.port,
         events: request.events.clone(),
         timeout: request.options.prompt_timeout,
         refusal: refusal.clone(),
+        lost: lost_tx,
     };
     let config = Arc::new(client_config(&request.known_key_algs));
     let addr = (request.target.host.as_str(), request.target.port);
@@ -613,7 +712,7 @@ async fn connect_ssh(request: ConnectRequest) -> Result<SshConnection, ConnError
         let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
         return Err(e);
     }
-    Ok(SshConnection { handle })
+    Ok(SshConnection { handle, lost })
 }
 
 fn network(e: russh::Error) -> ConnError {
@@ -799,21 +898,33 @@ async fn open_shell(
     let (mut read, write) = channel.split();
 
     let (pty_tx, pty_rx) = std_mpsc::channel();
+    let mut lost = conn.lost.clone();
     tokio::spawn(async move {
         let mut status = None;
+        // The channel ending without a Close message means the connection under it died.
+        let mut ended_cleanly = false;
         while let Some(msg) = read.wait().await {
             match msg {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                     if pty_tx.send(PtyEvent::Data(data.to_vec())).is_err() {
+                        ended_cleanly = true;
                         break;
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => status = i32::try_from(exit_status).ok(),
-                ChannelMsg::Close => break,
+                ChannelMsg::Close => {
+                    ended_cleanly = true;
+                    break;
+                }
                 _ => {}
             }
         }
-        let _ = pty_tx.send(PtyEvent::Exit(status));
+        if ended_cleanly || status.is_some() {
+            let _ = pty_tx.send(PtyEvent::Exit(status));
+        } else {
+            let reason = tokio::time::timeout(LOST_REASON_WAIT, lost_reason(&mut lost)).await;
+            let _ = pty_tx.send(PtyEvent::Lost(reason.unwrap_or_else(|_| "connection closed".into())));
+        }
     });
 
     let (write_tx, mut write_rx) = tokio_mpsc::unbounded_channel();
@@ -836,6 +947,28 @@ async fn open_shell(
     });
 
     Ok((SshTransport { writes: write_tx }, pty_rx))
+}
+
+/// Waits for the connection's end and returns why.
+async fn lost_reason(lost: &mut watch::Receiver<Option<String>>) -> String {
+    match lost.wait_for(Option::is_some).await {
+        Ok(reason) => reason.clone().unwrap_or_default(),
+        Err(_) => "connection closed".into(),
+    }
+}
+
+/// Reports the death of the connection `lease` names, once, and drops it from the pool. Holds no reference to the
+/// connection itself, so it never keeps a released connection alive.
+async fn watch_connection(
+    pool: Pool<SshConnection>,
+    lease: Lease,
+    mut lost: watch::Receiver<Option<String>>,
+    events: Sender<Event>,
+) {
+    let reason = lost_reason(&mut lost).await;
+    if pool.lost(&lease.key, lease.generation) {
+        let _ = events.send(Event::Lost { key: lease.key, generation: lease.generation, reason, kind: LostKind::Network });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1610,6 +1743,142 @@ mod tests {
             }
         }
         assert_eq!(os, Some(OsId::Ubuntu));
+    }
+
+    // ---- dead connections and reconnecting
+
+    async fn acquire_fake(pool: &Pool<FakeConn>, holder: TabId) -> (Lease, Arc<FakeConn>) {
+        pool.acquire(host("h"), tab(holder), || async { Ok(FakeConn::default()) }).await.unwrap()
+    }
+
+    #[test]
+    fn ssh_reconnect_backoff_doubles_to_a_cap_and_gives_up_after_ten_attempts() {
+        let waits: Vec<u64> = (0..10).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30, 30, 30]);
+        assert!((0..10).all(|n| should_retry(LostKind::Network, n, true)));
+        assert!(!should_retry(LostKind::Network, 10, true));
+        assert_eq!(backoff(0), Duration::from_secs(1), "a counter reset by a success starts over at one second");
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn ssh_reconnect_never_retries_auth_or_host_key_failures_or_when_switched_off() {
+        for kind in [LostKind::Auth, LostKind::HostKey] {
+            assert!(!should_retry(kind, 0, true), "{kind:?}");
+        }
+        assert!(!should_retry(LostKind::Network, 0, false));
+        assert_eq!(ConnError::AuthFailed.lost_kind(), LostKind::Auth);
+        assert_eq!(ConnError::AuthCancelled.lost_kind(), LostKind::Auth);
+        assert_eq!(ConnError::HostKeyRejected.lost_kind(), LostKind::HostKey);
+        assert_eq!(ConnError::Network("reset".into()).lost_kind(), LostKind::Network);
+    }
+
+    #[tokio::test]
+    async fn ssh_pool_lost_removes_the_connection_once_and_leaves_leases_stale() {
+        let pool: Pool<FakeConn> = Pool::default();
+        let (lease, conn) = acquire_fake(&pool, 1).await;
+
+        assert!(pool.lost(&lease.key, lease.generation));
+        assert!(!pool.lost(&lease.key, lease.generation), "reported once per connection");
+        assert!(pool.connection(&lease).is_none());
+        assert_eq!(conn.closed.load(Ordering::SeqCst), 1, "the dead connection is cleaned up exactly once");
+    }
+
+    #[tokio::test]
+    async fn ssh_pool_old_holder_release_after_reconnect_keeps_the_new_connection() {
+        let pool: Pool<FakeConn> = Pool::default();
+        let (old, _) = acquire_fake(&pool, 1).await;
+        acquire_fake(&pool, 2).await;
+        assert!(pool.lost(&old.key, old.generation));
+
+        let (new, new_conn) = acquire_fake(&pool, 1).await;
+        assert!(new.generation > old.generation);
+        pool.release(&old.key, &tab(2), Some(old.generation));
+
+        assert_eq!(new_conn.closed.load(Ordering::SeqCst), 0);
+        assert!(pool.connection(&new).is_some());
+    }
+
+    #[tokio::test]
+    async fn ssh_pool_late_lost_for_old_generation_does_not_remove_the_new_connection() {
+        let pool: Pool<FakeConn> = Pool::default();
+        let (old, _) = acquire_fake(&pool, 1).await;
+        assert!(pool.lost(&old.key, old.generation));
+        let (new, new_conn) = acquire_fake(&pool, 1).await;
+
+        assert!(!pool.lost(&old.key, old.generation));
+
+        assert_eq!(new_conn.closed.load(Ordering::SeqCst), 0);
+        assert!(pool.connection(&new).is_some());
+    }
+
+    #[tokio::test]
+    async fn ssh_pool_holders_reconnecting_together_share_one_new_connection() {
+        let pool: Pool<FakeConn> = Pool::default();
+        let (old, _) = acquire_fake(&pool, 1).await;
+        acquire_fake(&pool, 2).await;
+        assert!(pool.lost(&old.key, old.generation));
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (open, gate) = oneshot::channel::<()>();
+        let counted = attempts.clone();
+        let first = pool.begin(host("h"), tab(1), move || async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = gate.await;
+            Ok(FakeConn::default())
+        });
+        let counted = attempts.clone();
+        let second = pool.begin(host("h"), tab(2), move || async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(FakeConn::default())
+        });
+        open.send(()).unwrap();
+        let (lease_1, conn_1) = first.wait().await.unwrap();
+        let (lease_2, conn_2) = second.wait().await.unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(lease_1, lease_2);
+        assert!(lease_1.generation > old.generation);
+        assert!(Arc::ptr_eq(&conn_1, &conn_2));
+    }
+
+    #[test]
+    fn ssh_dead_connection_is_reported_once_and_ends_its_shells_with_lost() {
+        let server = start_server(private_key(1), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = store_in(&dir);
+        let mut c = caller(WAIT);
+        let key = adhoc(server.port);
+        c.send(connect_cmd(key.clone(), 1, server.port, stored_password(PASSWORD), vec![]));
+        let generation = c.settle(1, &mut store, OnUnknown::Trust, &mut vec![]).unwrap();
+        let lease = Lease { key: key.clone(), generation };
+        c.send(Cmd::OpenShell { lease: lease.clone(), holder: tab(1), cols: 80, rows: 24, px_width: 0, px_height: 0 });
+        let Event::ShellOpened { events: pty, transport: _transport, .. } = c.next_shell_event() else {
+            panic!("shell did not open")
+        };
+        read_until(&pty, "welcome");
+
+        drop(server);
+
+        let (lost_key, lost_generation, kind) = loop {
+            if let Event::Lost { key, generation, kind, .. } = c.events.recv_timeout(WAIT).expect("no Lost event") {
+                break (key, generation, kind);
+            }
+        };
+        assert_eq!((lost_key, lost_generation, kind), (key, generation, LostKind::Network));
+        loop {
+            match pty.recv_timeout(WAIT).expect("the shell never reported the loss") {
+                PtyEvent::Lost(_) => break,
+                PtyEvent::Data(_) => {}
+                PtyEvent::Exit(_) => panic!("a dead connection is a loss, not a shell exit"),
+            }
+        }
+        c.send(Cmd::OpenShell { lease, holder: tab(1), cols: 80, rows: 24, px_width: 0, px_height: 0 });
+        let Event::ShellFailed { error, .. } = c.next_shell_event() else { panic!("expected a failure") };
+        assert_eq!(error, ConnError::NotConnected, "the dead connection left the pool");
+        let second_loss = std::iter::from_fn(|| c.events.recv_timeout(Duration::from_millis(300)).ok())
+            .any(|e| matches!(e, Event::Lost { .. }));
+        assert!(!second_loss, "one Lost per connection");
     }
 
     // ---- pure parsers
