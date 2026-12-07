@@ -1,21 +1,151 @@
+import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { Btn, Badge, Banner, Card, Tone } from "controls.slint";
+import { Icons, IconButton } from "primitives.slint";
 
-// The Known Hosts page. Dialogs it opens go in KnownHostsDialogs and are mounted while Ov.modal is "known-hosts"; pick the dialog with a property on the page's bridge.
-export component KnownHostsPage inherits Rectangle {
-    Text {
-        x: 24px;
-        y: 20px;
-        text: "Known Hosts";
-        color: Theme.text;
-        font-size: Theme.font-xl;
-        font-weight: 600;
+// One trusted host key as the table shows it: `hashed` rows carry the shortened `|1|salt…=` name instead of a host.
+export struct KnownRow { id: string, host: string, hashed: bool, key-type: string, fingerprint: string, added: string }
+
+global Cols {
+    out property <length> type-w: 90px;
+    out property <length> added-w: 110px;
+    out property <length> delete-w: 40px;
+}
+
+component KnownTableRow inherits Rectangle {
+    in property <KnownRow> entry;
+    callback delete();
+    height: 40px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    ta := TouchArea { }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        HorizontalLayout {
+            horizontal-stretch: 1.2;
+            spacing: 8px;
+            if entry.hashed: Rectangle {
+                width: hashed-badge.preferred-width;
+                hashed-badge := Badge { text: "hashed"; tone: Tone.neutral; y: (parent.height - self.height) / 2; }
+            }
+            Text {
+                text: entry.host;
+                color: Theme.text;
+                font-family: Theme.mono;
+                font-size: 12.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        Text { width: Cols.type-w; text: entry.key-type; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+        Text {
+            horizontal-stretch: 2;
+            text: entry.fingerprint;
+            color: Theme.dim;
+            font-family: Theme.mono;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text { width: Cols.added-w; text: entry.added; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+        Rectangle {
+            width: Cols.delete-w;
+            IconButton {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                size: 28px;
+                icon-size: 13px;
+                icon: Icons.close;
+                clicked => { root.delete(); }
+            }
+        }
     }
 }
 
+// The Known Hosts page. It needs no dialogs of its own: deleting asks through the text confirm.
+export component KnownHostsPage inherits Rectangle {
+    init => { KnownHostsBridge.page-shown(); }
+    VerticalLayout {
+        padding-left: 28px;
+        padding-right: 28px;
+        padding-top: 24px;
+        padding-bottom: 24px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text { text: "Known Hosts"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; }
+            Rectangle {
+                width: count.preferred-width;
+                count := Badge { text: KnownHostsBridge.count-text; tone: Tone.ok; y: (parent.height - self.height) / 2; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Btn { label: "Import ~/.ssh/known_hosts"; clicked => { KnownHostsBridge.import-clicked(); } }
+        }
+        if KnownHostsBridge.banner != "": Banner {
+            text: KnownHostsBridge.banner;
+            tone: Tone.ok;
+            icon: Icons.check;
+        }
+        Card {
+            vertical-stretch: 1;
+            VerticalLayout {
+                HorizontalLayout {
+                    height: 36px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    Text { horizontal-stretch: 1.2; text: "Host"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    Text { width: Cols.type-w; text: "Key type"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    Text { horizontal-stretch: 2; text: "Fingerprint"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    Text { width: Cols.added-w; text: "Added"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    Rectangle { width: Cols.delete-w; }
+                }
+                if KnownHostsBridge.rows.length == 0: Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        width: parent.width - 28px;
+                        text: KnownHostsBridge.filtered ? "No known host matches your search." : "No known hosts yet. Hosts you trust on first connect, and entries you import, are listed here.";
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        color: Theme.dim;
+                        font-size: 12.5px;
+                    }
+                }
+                if KnownHostsBridge.rows.length > 0: ListView {
+                    vertical-stretch: 1;
+                    for row in KnownHostsBridge.rows: KnownTableRow {
+                        entry: row;
+                        delete => { KnownHostsBridge.delete-clicked(row.id); }
+                    }
+                }
+            }
+        }
+        Text {
+            text: "Deleting an entry makes the next connection to that host ask you to trust it again.";
+            color: Theme.dim;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// Dialogs mounted while Ov.modal is "known-hosts". The page has none.
 export component KnownHostsDialogs inherits Rectangle {
 }
 
 // Set from Rust.
 export global KnownHostsBridge {
     in property <bool> ready;
+    in property <[KnownRow]> rows;
+    in property <string> count-text;
+    // Result of the last import; empty hides the banner.
+    in property <string> banner;
+    // The list is filtered by the title-bar search.
+    in property <bool> filtered;
+    callback page-shown();
+    callback import-clicked();
+    callback delete-clicked(string);
 }
