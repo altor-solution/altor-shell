@@ -1,21 +1,349 @@
 import { Theme } from "theme.slint";
+import { Btn, Badge, StatusDot, Tone, ToneColor, Seg, Panel, Note, Field, Sw } from "controls.slint";
+import { Icon, Icons } from "primitives.slint";
 
-// The Port Forwarding page. Dialogs it opens go in ForwardsDialogs and are mounted while Ov.modal is "forwards"; pick the dialog with a property on the page's bridge.
-export component ForwardsPage inherits Rectangle {
-    Text {
-        x: 24px;
-        y: 20px;
-        text: "Port Forwarding";
-        color: Theme.text;
-        font-size: Theme.font-xl;
-        font-weight: 600;
-    }
-}
-
-export component ForwardsDialogs inherits Rectangle {
-}
+// One rule of the table. `kind` is "L", "R" or "D"; `tone` colours the status dot and text.
+export struct ForwardRow { id: string, kind: string, label: string, route: string, host: string, status: string, tone: Tone }
 
 // Set from Rust.
 export global ForwardsBridge {
     in property <bool> ready;
+    in property <[ForwardRow]> rows;
+    in property <int> running;
+    // The rule open in the editor ("" for a new one).
+    in property <string> selected;
+    in property <bool> editor-open;
+    in property <string> ed-title;
+    in-out property <string> ed-label;
+    // 0 Local, 1 Remote, 2 Dynamic.
+    in-out property <int> ed-kind;
+    in property <string> ed-host;
+    in-out property <string> ed-bind-addr;
+    in-out property <string> ed-bind-port;
+    in-out property <string> ed-dest-host;
+    in-out property <string> ed-dest-port;
+    in-out property <bool> ed-auto-start;
+    // The listen address reaches beyond this machine.
+    in property <bool> ed-exposed;
+    // The rule is running or starting: the left button stops it.
+    in property <bool> ed-active;
+    in property <string> ed-error;
+    callback select(string);
+    callback new-rule();
+    callback close-editor();
+    // The host trigger's window position and size, to open the host menu under it.
+    callback pick-host(length, length, length, length);
+    callback bind-edited(string);
+    callback save();
+    callback start-stop();
+}
+
+component TypeChip inherits Rectangle {
+    in property <string> kind;
+    property <color> ink: kind == "R" ? Theme.warn : kind == "D" ? Theme.violet : Theme.accent;
+    width: 26px;
+    height: 22px;
+    border-radius: 6px;
+    background: kind == "R" ? Theme.warn-tint : kind == "D" ? Theme.violet-tint : Theme.accent-tint;
+    Text {
+        text: root.kind;
+        color: root.ink;
+        font-size: 12px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Type 44 px, label 1.2 fr, route 2 fr, host 110 px, status 110 px.
+component Columns inherits HorizontalLayout {
+    padding-left: 14px;
+    padding-right: 14px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+    spacing: 12px;
+}
+
+component RuleRow inherits Rectangle {
+    in property <ForwardRow> rule;
+    in property <bool> selected;
+    callback clicked;
+    background: selected ? Theme.card-raised : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.d-hover; }
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    if root.selected: Rectangle { x: 0px; width: 3px; background: Theme.accent; }
+    Columns {
+        Rectangle {
+            width: 44px;
+            TypeChip { x: 0px; kind: root.rule.kind; }
+        }
+        Text {
+            horizontal-stretch: 1.2;
+            min-width: 0px;
+            preferred-width: 0px;
+            text: root.rule.label;
+            color: Theme.text;
+            font-size: Theme.font-md;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            horizontal-stretch: 2;
+            min-width: 0px;
+            preferred-width: 0px;
+            text: root.rule.route;
+            color: Theme.text-secondary;
+            font-family: Theme.mono;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 110px;
+            text: root.rule.host;
+            color: Theme.text-secondary;
+            font-size: Theme.font-md;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            width: 110px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                StatusDot { tone: root.rule.tone; }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.rule.status;
+                color: ToneColor.ink(root.rule.tone);
+                font-size: Theme.font-md;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The rule editor on the right.
+component ForwardEditor inherits Panel {
+    title: ForwardsBridge.ed-title;
+    close => { ForwardsBridge.close-editor(); }
+    Field {
+        label: "Label";
+        text <=> ForwardsBridge.ed-label;
+    }
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: "Type"; color: Theme.muted; font-size: 12px; }
+        Seg {
+            items: ["Local", "Remote", "Dynamic"];
+            current <=> ForwardsBridge.ed-kind;
+        }
+    }
+    VerticalLayout {
+        spacing: 5px;
+        Text { text: "Through host"; color: Theme.muted; font-size: 12px; }
+        host := Rectangle {
+            height: Theme.control-height;
+            border-radius: Theme.radius-field;
+            border-width: 1px;
+            border-color: Theme.field-border;
+            background: host-ta.has-hover ? Theme.hover : Theme.field;
+            animate background { duration: Theme.d-hover; }
+            Text {
+                x: 10px;
+                width: parent.width - 36px;
+                text: ForwardsBridge.ed-host != "" ? ForwardsBridge.ed-host : "Choose a host";
+                color: ForwardsBridge.ed-host != "" ? Theme.text : Theme.faint;
+                font-size: Theme.font-md;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Icon {
+                x: parent.width - 24px;
+                y: (parent.height - self.height) / 2;
+                source: Icons.chevron-down;
+                width: 14px;
+                height: 14px;
+                tint: Theme.muted;
+            }
+            host-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    ForwardsBridge.pick-host(host.absolute-position.x, host.absolute-position.y, host.width, host.height);
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Field {
+            horizontal-stretch: 3;
+            label: ForwardsBridge.ed-kind == 1 ? "Listen on (server)" : "Listen on";
+            mono: true;
+            placeholder: "127.0.0.1";
+            text <=> ForwardsBridge.ed-bind-addr;
+            edited(text) => { ForwardsBridge.bind-edited(text); }
+        }
+        Field {
+            horizontal-stretch: 1;
+            label: "Port";
+            mono: true;
+            text <=> ForwardsBridge.ed-bind-port;
+        }
+    }
+    if ForwardsBridge.ed-kind != 2: HorizontalLayout {
+        spacing: 8px;
+        Field {
+            horizontal-stretch: 3;
+            label: ForwardsBridge.ed-kind == 1 ? "Destination (this machine)" : "Destination";
+            mono: true;
+            placeholder: "localhost";
+            text <=> ForwardsBridge.ed-dest-host;
+        }
+        Field {
+            horizontal-stretch: 1;
+            label: "Port";
+            mono: true;
+            text <=> ForwardsBridge.ed-dest-port;
+        }
+    }
+    HorizontalLayout {
+        min-height: 36px;
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1;
+            text: "Start when vault unlocks";
+            color: Theme.text;
+            font-size: Theme.font-md;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Sw { on <=> ForwardsBridge.ed-auto-start; }
+        }
+    }
+    Note {
+        text: "Listening on anything but 127.0.0.1 opens the port to your network. Such rules never auto-start and ask before starting.";
+        tone: Tone.warn;
+        border-width: ForwardsBridge.ed-exposed ? 1px : 0px;
+        border-color: Theme.warn;
+    }
+    if ForwardsBridge.ed-kind == 2: Note {
+        text: "The SOCKS5 proxy asks for no password: keep it on 127.0.0.1.";
+    }
+    Rectangle { vertical-stretch: 1; }
+    if ForwardsBridge.ed-error != "": Text {
+        text: ForwardsBridge.ed-error;
+        color: Theme.danger;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            horizontal-stretch: 1;
+            height: Theme.control-height;
+            Btn {
+                width: parent.width;
+                label: ForwardsBridge.ed-active ? "Stop" : "Start";
+                clicked => { ForwardsBridge.start-stop(); }
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            height: Theme.control-height;
+            Btn {
+                width: parent.width;
+                label: "Save";
+                kind: 1;
+                clicked => { ForwardsBridge.save(); }
+            }
+        }
+    }
+}
+
+// The Port Forwarding page: the rule table and, while a rule is open, its editor.
+export component ForwardsPage inherits Rectangle {
+    HorizontalLayout {
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 24px;
+            padding-bottom: 24px;
+            spacing: 16px;
+            HorizontalLayout {
+                height: Theme.control-height;
+                spacing: 12px;
+                Text {
+                    text: "Port Forwarding";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Badge { text: ForwardsBridge.running + " running"; tone: Tone.ok; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Btn {
+                    label: "+ New rule";
+                    kind: 1;
+                    clicked => { ForwardsBridge.new-rule(); }
+                }
+            }
+            Flickable {
+                vertical-stretch: 1;
+                content-height: max(self.height, card.preferred-height);
+                card := Rectangle {
+                    y: 0px;
+                    width: parent.width;
+                    height: self.preferred-height;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.card;
+                    clip: true;
+                    VerticalLayout {
+                        Columns {
+                            Text { width: 44px; text: "Type"; color: Theme.muted; font-size: 12px; }
+                            Text { horizontal-stretch: 1.2; min-width: 0px; preferred-width: 0px; text: "Label"; color: Theme.muted; font-size: 12px; }
+                            Text { horizontal-stretch: 2; min-width: 0px; preferred-width: 0px; text: "Route"; color: Theme.muted; font-size: 12px; }
+                            Text { width: 110px; text: "Host"; color: Theme.muted; font-size: 12px; }
+                            Text { width: 110px; text: "Status"; color: Theme.muted; font-size: 12px; }
+                        }
+                        for row in ForwardsBridge.rows: RuleRow {
+                            rule: row;
+                            selected: ForwardsBridge.editor-open && ForwardsBridge.selected == row.id;
+                            clicked => { ForwardsBridge.select(row.id); }
+                        }
+                        if ForwardsBridge.rows.length == 0: Rectangle {
+                            height: 56px;
+                            Rectangle { y: 0px; height: 1px; background: Theme.line; }
+                            Text {
+                                text: "No forwarding rules yet. Add one with + New rule.";
+                                color: Theme.muted;
+                                font-size: Theme.font-md;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ForwardsBridge.editor-open: ForwardEditor { }
+    }
+}
+
+// The page's dialogs. Starting a rule that listens beyond loopback asks through the shared confirm instead.
+export component ForwardsDialogs inherits Rectangle {
 }
