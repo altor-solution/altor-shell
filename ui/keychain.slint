@@ -1,21 +1,391 @@
+//! Private SSH keys: import, parse and use for authentication.
 import { Theme } from "theme.slint";
+import { Icon, Icons } from "primitives.slint";
+import { Btn, Badge, Card, Panel, Note, Sw, Seg, Spinner, Tone } from "controls.slint";
 
-// The Keychain page. Dialogs it opens go in KeychainDialogs and are mounted while Ov.modal is "keys"; pick the dialog with a property on the page's bridge.
-export component KeychainPage inherits Rectangle {
-    Text {
-        x: 24px;
-        y: 20px;
-        text: "Keychain";
-        color: Theme.text;
-        font-size: Theme.font-xl;
-        font-weight: 600;
+// One key card.
+export struct KeyRow { label: string, sub: string, fingerprint: string }
+
+// State of the Keychain page and its dialogs; Rust fills the `in` properties and reads the `in-out` ones on submit.
+export global KeysBridge {
+    in property <bool> ready;
+    in property <[KeyRow]> keys;
+    // "3 keys" in the header badge.
+    in property <string> count-text;
+    // The paste shortcut named in the drop zone: "Ctrl+V" or "⌘V".
+    in property <string> paste-hint: "Ctrl+V";
+
+    // The key shown in the detail panel (-1 for none), its label field, public key line and the hosts using it.
+    in property <int> selected: -1;
+    in property <string> sel-title;
+    in-out property <string> sel-label;
+    in property <string> sel-public;
+    in property <[string]> sel-used;
+    callback select(int);
+    callback close-panel();
+    callback rename(string);
+    callback copy-public();
+    callback delete-key();
+    callback open-host(int);
+    callback import-file();
+    callback generate();
+
+    // Which dialog the "keys" modal shows: "import" or "generate".
+    in-out property <string> dialog;
+    callback dialog-cancel();
+
+    // Import dialog: what the key is, whether it still needs its passphrase, and why the last attempt failed.
+    in property <string> import-summary;
+    in property <bool> import-needs-pass;
+    in property <string> import-error;
+    in-out property <string> import-label;
+    in-out property <string> import-pass;
+    in-out property <bool> import-save: true;
+    callback import-submit();
+
+    // Generate dialog: 0 Ed25519, 1 RSA 4096.
+    in-out property <string> gen-label;
+    in-out property <int> gen-kind;
+    in-out property <string> gen-pass;
+    in-out property <bool> gen-save: true;
+    in property <bool> busy;
+    in property <string> gen-error;
+    callback generate-submit();
+}
+
+// Single-line input that a dialog can focus; `committed` fires on Enter and when focus leaves.
+component KeyInput inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> secret;
+    in property <bool> invalid;
+    in-out property <string> text <=> input.text;
+    callback accepted();
+    callback committed(string);
+    public function focus-input() {
+        input.focus();
+    }
+    spacing: 5px;
+    if root.label != "": Text { text: root.label; color: Theme.muted; font-size: 12px; }
+    Rectangle {
+        height: Theme.control-height;
+        border-radius: Theme.radius-field;
+        background: Theme.field;
+        border-width: 1px;
+        border-color: root.invalid ? Theme.danger-tint-border : input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            input-type: root.secret ? InputType.password : InputType.text;
+            color: Theme.text;
+            font-size: Theme.font-md;
+            selection-background-color: Theme.selection;
+            accepted => {
+                root.accepted();
+                root.committed(self.text);
+            }
+            changed has-focus => {
+                if !self.has-focus { root.committed(self.text); }
+            }
+        }
+        if input.text == "": Text {
+            x: 10px;
+            width: parent.width - 20px;
+            text: root.placeholder;
+            color: Theme.faint;
+            font-size: Theme.font-md;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 }
 
-export component KeychainDialogs inherits Rectangle {
+component KeyCard inherits Card {
+    in property <KeyRow> info;
+    callback clicked;
+    height: 84px;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: Theme.avatar-lg;
+                height: Theme.avatar-lg;
+                border-radius: Theme.radius-avatar-lg;
+                background: Theme.warn-tint;
+                Icon { source: Icons.key; width: 17px; height: 17px; tint: Theme.warn; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text { text: root.info.label; color: Theme.text; font-size: Theme.font-md; font-weight: 600; overflow: elide; }
+                Text { text: root.info.sub; color: Theme.dim; font-size: 11.5px; overflow: elide; }
+            }
+        }
+        Text { text: root.info.fingerprint; color: Theme.dim; font-size: 11.5px; font-family: Theme.mono; overflow: elide; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
 }
 
-// Set from Rust.
-export global KeysBridge {
-    in property <bool> ready;
+// A host using the key; click opens it on the Hosts page.
+component HostChip inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    width: t.preferred-width + 18px;
+    height: 22px;
+    border-radius: Theme.radius-pill;
+    background: Theme.accent-tint;
+    t := Text { x: 9px; text: root.text; color: Theme.accent; font-size: 12px; vertical-alignment: center; }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component KeychainPage inherits Rectangle {
+    HorizontalLayout {
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 28px;
+            padding-right: 28px;
+            padding-top: 24px;
+            padding-bottom: 24px;
+            spacing: 16px;
+            HorizontalLayout {
+                spacing: 12px;
+                height: Theme.control-height;
+                Text { text: "Keychain"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    Badge { tone: Tone.warn; text: KeysBridge.count-text; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Btn { label: "Import key file"; clicked => { KeysBridge.import-file(); } }
+                Btn { label: "+ Generate key"; kind: 1; clicked => { KeysBridge.generate(); } }
+            }
+            list := Flickable {
+                // Cards fill the width in columns at least 240px wide, 10px apart.
+                property <int> cols: max(1, floor((self.width + 10px) / 250px));
+                property <length> card-w: (self.width - (cols - 1) * 10px) / cols;
+                property <int> rows: ceil(KeysBridge.keys.length / cols);
+                content-height: content.preferred-height;
+                content := VerticalLayout {
+                    spacing: 10px;
+                    Rectangle {
+                        height: list.rows == 0 ? 0px : list.rows * 84px + (list.rows - 1) * 10px;
+                        for row[i] in KeysBridge.keys: KeyCard {
+                            x: mod(i, list.cols) * (list.card-w + 10px);
+                            y: floor(i / list.cols) * 94px;
+                            width: list.card-w;
+                            info: row;
+                            selected: KeysBridge.selected == i;
+                            clicked => { KeysBridge.select(i); }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: Theme.radius-card;
+                        border-width: 1px;
+                        border-color: Theme.control-border;
+                        preferred-height: zone.preferred-height;
+                        zone := VerticalLayout {
+                            padding: 22px;
+                            spacing: 6px;
+                            alignment: center;
+                            Text {
+                                text: "Drop a private key file here, or paste one with " + KeysBridge.paste-hint;
+                                color: Theme.muted;
+                                font-size: Theme.font-md;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "OpenSSH, PEM and PuTTY .ppk · passphrase asked when needed";
+                                color: Theme.dim;
+                                font-size: 11.5px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if KeysBridge.selected >= 0: Panel {
+            title: KeysBridge.sel-title;
+            close => { KeysBridge.close-panel(); }
+            KeyInput {
+                label: "Label";
+                text <=> KeysBridge.sel-label;
+                committed(text) => { KeysBridge.rename(text); }
+            }
+            VerticalLayout {
+                spacing: 5px;
+                HorizontalLayout {
+                    Text { text: "Public key"; color: Theme.muted; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+                    Btn { small: true; label: "Copy"; clicked => { KeysBridge.copy-public(); } }
+                }
+                Rectangle {
+                    border-radius: Theme.radius-field;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    background: Theme.sunken;
+                    preferred-height: pub.preferred-height + 20px;
+                    pub := Text {
+                        x: 10px;
+                        y: 10px;
+                        width: parent.width - 20px;
+                        text: KeysBridge.sel-public;
+                        color: Theme.text-secondary;
+                        font-size: 11.5px;
+                        font-family: Theme.mono;
+                        wrap: char-wrap;
+                    }
+                }
+            }
+            Note { tone: Tone.ok; text: "Private key encrypted in your vault"; }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "Used by"; color: Theme.muted; font-size: 12px; }
+                if KeysBridge.sel-used.length == 0: Text { text: "No host uses this key."; color: Theme.dim; font-size: 12px; }
+                for host[i] in KeysBridge.sel-used: HorizontalLayout {
+                    alignment: start;
+                    HostChip { text: host; clicked => { KeysBridge.open-host(i); } }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                alignment: start;
+                Btn { label: "Delete key"; kind: 2; enabled: KeysBridge.sel-used.length == 0; clicked => { KeysBridge.delete-key(); } }
+            }
+            if KeysBridge.sel-used.length > 0: Text { text: "Blocked while hosts still use this key."; color: Theme.dim; font-size: 11.5px; wrap: word-wrap; }
+        }
+    }
+}
+
+// Asks only for what the key lacks: its label, and its passphrase when it has one.
+component ImportKeyDialog inherits FocusScope {
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            KeysBridge.dialog-cancel();
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: "Import private key"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text { text: KeysBridge.import-summary; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
+        }
+        KeyInput {
+            label: "Label";
+            text <=> KeysBridge.import-label;
+            accepted => { if !KeysBridge.import-needs-pass { KeysBridge.import-submit(); } }
+            init => { if !KeysBridge.import-needs-pass { self.focus-input(); } }
+        }
+        if KeysBridge.import-needs-pass: KeyInput {
+            label: "Passphrase";
+            secret: true;
+            invalid: KeysBridge.import-error != "";
+            text <=> KeysBridge.import-pass;
+            accepted => { KeysBridge.import-submit(); }
+            init => { self.focus-input(); }
+        }
+        if KeysBridge.import-needs-pass: HorizontalLayout {
+            spacing: 8px;
+            Sw { on <=> KeysBridge.import-save; y: 0px; }
+            Text { text: "Save passphrase in vault"; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+        }
+        if KeysBridge.import-error != "": Text { text: KeysBridge.import-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn { label: "Cancel"; clicked => { KeysBridge.dialog-cancel(); } }
+            Btn { label: "Import"; kind: 1; clicked => { KeysBridge.import-submit(); } }
+        }
+    }
+}
+
+component GenerateKeyDialog inherits FocusScope {
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            KeysBridge.dialog-cancel();
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: "Generate key"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text { text: "Creates a new key pair kept in your vault. Add the public key to the server's authorized_keys."; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
+        }
+        KeyInput {
+            label: "Label";
+            placeholder: "laptop-2026";
+            invalid: KeysBridge.gen-error != "";
+            text <=> KeysBridge.gen-label;
+            accepted => { KeysBridge.generate-submit(); }
+            init => { self.focus-input(); }
+        }
+        VerticalLayout {
+            spacing: 5px;
+            Text { text: "Type"; color: Theme.muted; font-size: 12px; }
+            HorizontalLayout {
+                alignment: start;
+                Seg { items: ["Ed25519 (recommended)", "RSA 4096"]; current <=> KeysBridge.gen-kind; }
+            }
+        }
+        KeyInput {
+            label: "Passphrase (optional)";
+            secret: true;
+            text <=> KeysBridge.gen-pass;
+            accepted => { KeysBridge.generate-submit(); }
+        }
+        if KeysBridge.gen-pass != "": HorizontalLayout {
+            spacing: 8px;
+            Sw { on <=> KeysBridge.gen-save; }
+            Text { text: "Save passphrase in vault"; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+        }
+        if KeysBridge.gen-error != "": Text { text: KeysBridge.gen-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        if KeysBridge.busy: HorizontalLayout {
+            spacing: 8px;
+            Spinner { y: 2px; }
+            Text {
+                text: KeysBridge.gen-kind == 1 ? "Generating RSA 4096 — this can take a while…" : "Generating…";
+                color: Theme.muted;
+                font-size: 12.5px;
+                vertical-alignment: center;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn { label: "Cancel"; clicked => { KeysBridge.dialog-cancel(); } }
+            Btn { label: "Generate"; kind: 1; enabled: !KeysBridge.busy; clicked => { KeysBridge.generate-submit(); } }
+        }
+    }
+}
+
+// Dialogs the page opens; mounted while Ov.modal is "keys", picked by KeysBridge.dialog.
+export component KeychainDialogs inherits Rectangle {
+    preferred-height: box.preferred-height;
+    min-height: box.min-height;
+    box := VerticalLayout {
+        if KeysBridge.dialog == "import": ImportKeyDialog { }
+        if KeysBridge.dialog == "generate": GenerateKeyDialog { }
+    }
 }
