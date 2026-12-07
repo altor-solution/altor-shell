@@ -15,18 +15,33 @@ use slint::winit_030::winit::keyboard::{Key, NamedKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 
 use crate::App;
+use crate::tabs::Tabs;
 use crate::term_view::TermView;
 
 /// Registers the window's event filter. `focused` is true while the terminal has keyboard focus.
-pub fn install(ui: &App, view: Rc<RefCell<TermView>>, focused: Rc<Cell<bool>>) {
-    ui.window().on_winit_window_event(move |_, event| {
+pub fn install(ui: &App, tabs: Rc<RefCell<Tabs>>, focused: Rc<Cell<bool>>) {
+    ui.window().on_winit_window_event(move |_window, event| {
+        // AppKit puts the traffic lights back at their own position whenever the window's size changes.
+        #[cfg(target_os = "macos")]
+        if matches!(event, WindowEvent::Resized(_)) {
+            crate::window::place_traffic_lights(_window);
+        }
         // Winit events are dispatched from the event loop, never while a surface callback or the frame timer holds
-        // the view.
-        match view.try_borrow_mut() {
-            Ok(mut v) => route(event, focused.get(), &mut v),
+        // the tabs.
+        match tabs.try_borrow_mut() {
+            Ok(mut t) => dispatch(event, focused.get(), &mut t),
             Err(_) => EventResult::Propagate,
         }
     });
+}
+
+/// Hands the event to the shown terminal, looked up again for every event so that composition and committed text
+/// always land in the tab that is shown now. With the vault shown there is no terminal and the app keeps the event.
+fn dispatch(event: &WindowEvent, focused: bool, tabs: &mut Tabs) -> EventResult {
+    match tabs.active_view_mut() {
+        Some(view) => route(event, focused, view),
+        None => EventResult::Propagate,
+    }
 }
 
 /// What the filter does with one event: input-method events and the key presses the input method consumes belong
@@ -94,6 +109,35 @@ mod tests {
         assert_eq!(route(&ime(Ime::Commit("日本語".into())), false, &mut v), EventResult::Propagate);
         assert_eq!(route(&ime(Ime::Preedit("にほ".into(), None)), false, &mut v), EventResult::Propagate);
         assert!(sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn composition_and_commits_reach_only_the_tab_shown_at_that_moment() {
+        let mut tabs = Tabs::new(crate::text_raster::Fonts::load(), false);
+        let wires: Vec<_> = (0..3)
+            .map(|_| {
+                let (v, sent, tx) = view_on_wire();
+                tabs.open(v);
+                (sent, tx)
+            })
+            .collect();
+        let text = |i: usize| String::from_utf8_lossy(&wires[i].0.borrow()).into_owned();
+
+        // Tab 3 is shown (the last opened): a Telex commit lands there and nowhere else.
+        dispatch(&ime(Ime::Preedit("Tieeng".into(), None)), true, &mut tabs);
+        assert_eq!(dispatch(&ime(Ime::Commit("Tiếng".into())), true, &mut tabs), EventResult::PreventDefault);
+        assert_eq!((text(0), text(1), text(2)), (String::new(), String::new(), "Tiếng".into()));
+
+        // Switching to tab 1 mid-composition: the rest of the composition and its commit go to tab 1.
+        dispatch(&ime(Ime::Preedit("にほ".into(), None)), true, &mut tabs);
+        tabs.activate_nth(0);
+        assert_eq!(dispatch(&ime(Ime::Commit("日本".into())), true, &mut tabs), EventResult::PreventDefault);
+        assert_eq!((text(0), text(1), text(2)), ("日本".into(), String::new(), "Tiếng".into()));
+
+        // With the vault shown no terminal takes input-method text.
+        tabs.activate(crate::tabs::Active::Vault);
+        assert_eq!(dispatch(&ime(Ime::Commit("x".into())), true, &mut tabs), EventResult::Propagate);
+        assert_eq!(text(0), "日本");
     }
 
     #[test]

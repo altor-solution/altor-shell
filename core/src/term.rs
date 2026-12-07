@@ -296,6 +296,16 @@ impl Terminal {
         self.exit
     }
 
+    /// The window title the program last set (OSC 0 / 2), `None` before it set one or after it reset it.
+    pub fn title(&self) -> Option<String> {
+        self.replies.1.borrow().clone()
+    }
+
+    /// Ends the session: kills the local program or closes the channel. Its exit arrives through `pump` as usual.
+    pub fn close(&mut self) {
+        let _ = self.transport.close();
+    }
+
     /// Why the connection dropped, until `replace_transport` swaps in a new one.
     pub fn lost(&self) -> Option<&str> {
         self.lost.as_deref()
@@ -431,9 +441,13 @@ impl Terminal {
     }
 }
 
-/// Collects the program's query replies (cursor position, device attributes) until `pump` sends them back.
+/// Collects the program's query replies (cursor position, device attributes) until `pump` sends them back, and the
+/// window title it last set.
 #[derive(Clone, Default)]
-struct Replies(Rc<RefCell<Vec<u8>>>);
+struct Replies(Rc<RefCell<Vec<u8>>>, Rc<RefCell<Option<String>>>);
+
+/// Longest window title kept, in characters.
+const TITLE_MAX: usize = 256;
 
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
@@ -442,6 +456,10 @@ impl EventListener for Replies {
             // Never acted on, should the engine's OSC 52 setting ever be relaxed: letting a remote program read or set
             // the local clipboard is a known attack vector.
             Event::ClipboardStore(..) | Event::ClipboardLoad(..) => {}
+            // The title comes from the program (possibly a remote one) and is only displayed: control characters are
+            // dropped and the length is capped.
+            Event::Title(title) => *self.1.borrow_mut() = Some(title.chars().filter(|c| !c.is_control()).take(TITLE_MAX).collect()),
+            Event::ResetTitle => *self.1.borrow_mut() = None,
             // Everything else is not used yet.
             _ => {}
         }
@@ -691,6 +709,40 @@ mod tests {
         assert_eq!(grid.cell(0, 3).ch, 't', "an accent took a column of its own");
         t.select(CursorPos { row: 0, col: 0 }, CursorPos { row: 0, col: 3 });
         assert_eq!(t.selected_text().as_deref(), Some("Vie\u{302}\u{323}t"));
+    }
+
+    #[test]
+    fn a_program_sets_and_resets_the_title_but_cannot_smuggle_control_characters_into_it() {
+        let (mut t, _wire, tx) = wired(40, 3);
+        assert_eq!(t.title(), None);
+        // Saves the (unset) title on the title stack, then sets one.
+        tx.send(PtyEvent::Data(b"\x1b[22t\x1b]0;vim main.rs\x07".to_vec())).unwrap();
+        t.pump();
+        assert_eq!(t.title().as_deref(), Some("vim main.rs"));
+        tx.send(PtyEvent::Data(format!("\x1b]2;a\u{85}b{}\x07", "x".repeat(1000)).into_bytes())).unwrap();
+        t.pump();
+        let title = t.title().unwrap();
+        assert!(title.starts_with("abx") && title.chars().count() == TITLE_MAX, "title: {title:?}");
+        // Restoring the saved title puts back "no title".
+        tx.send(PtyEvent::Data(b"\x1b[23t".to_vec())).unwrap();
+        t.pump();
+        assert_eq!(t.title(), None);
+    }
+
+    #[test]
+    fn closing_a_local_terminal_ends_its_shell() {
+        #[cfg(windows)]
+        let shell = CommandBuilder::new("cmd.exe");
+        #[cfg(not(windows))]
+        let shell = CommandBuilder::new("/bin/sh");
+        let mut t = local(shell);
+        t.close();
+        let started = Instant::now();
+        while t.exit_status().is_none() {
+            assert!(started.elapsed() < WAIT, "the shell kept running after close");
+            t.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

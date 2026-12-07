@@ -328,6 +328,21 @@ impl TermView {
         self.term.is_some()
     }
 
+    /// The shell's terminal once it started. Output pumped through it directly is not painted until `refresh`.
+    pub fn terminal_mut(&mut self) -> Option<&mut Terminal> {
+        self.term.as_mut()
+    }
+
+    /// Repaints the whole picture from the terminal's current screen.
+    pub fn refresh(&mut self) {
+        self.force = true;
+        match self.term.as_mut() {
+            Some(term) => self.grid = Some(term.snapshot()),
+            None => self.grid = None,
+        }
+        self.paint();
+    }
+
     /// Pumps shell output; true when the picture changed and `image` was replaced.
     pub fn tick(&mut self) -> bool {
         let Some(term) = self.term.as_mut() else {
