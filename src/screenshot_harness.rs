@@ -2,7 +2,9 @@
 //! with the design boards. `ALTOR_DATA_DIR` names a throwaway data directory (core settings resolves its paths
 //! there); while it is set the OS keychain is never read or written, and a vault filled with made-up items is created
 //! in it on first launch. `ALTOR_START_PAGE` picks the screen: hosts, keychain, forwards, known-hosts, settings,
-//! terminal, terminal-side, unlock, hostkey-new or hostkey-mismatch.
+//! terminal, terminal-side, unlock, hostkey-new or hostkey-mismatch; menu-host (a host's context menu with its child
+//! menu open and a child row highlighted from the keyboard), menu-tab (a terminal tab's context menu), confirm (a
+//! dangerous text confirm) or select (the Settings font list).
 
 use std::path::Path;
 use std::rc::Rc;
@@ -13,18 +15,20 @@ use altor_shell_core::store::Store;
 use altor_shell_core::vault::{
     AuthMethod, Forward, ForwardKind, Group, Host, Item, ItemData, KdfParams, Key, KnownHost, KnownHostSource, Vault,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
 use crate::vault_ui::KeyStore;
-use crate::{App, ForwardsBridge, HostsBridge, KeysBridge, KnownHostsBridge, Nav, Ov, Page, SshUi, TabsPosition, overlay};
+use crate::{App, ForwardsBridge, HostsBridge, KeysBridge, KnownHostsBridge, Nav, Ov, Page, Prefs, SshUi, TabsPosition, overlay};
 
 /// Master password of the demo vault.
 pub const PASSWORD: &str = "correct horse battery";
 
 const HOST_OVH: &str = "demo-host-ovh-relay";
 const FORWARD_POSTGRES: &str = "demo-forward-postgres";
+/// Top-left corner of the Settings font trigger, for the select start page.
+const SELECT_AT: (f32, f32) = (797.0, 453.0);
 
 /// The harness is on: a throwaway data directory was named.
 pub fn active() -> bool {
@@ -60,7 +64,7 @@ pub fn size_window(ui: &App) {
     if !active() {
         return;
     }
-    let height = if page() == "settings" { 1300.0 } else { 900.0 };
+    let height = if page() == "settings" || page() == "select" { 1300.0 } else { 900.0 };
     ui.window().set_size(slint::LogicalSize::new(1440.0, height));
 }
 
@@ -259,6 +263,50 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
             s.set_countdown("1:54".into());
             overlay::show_modal(ui, "ssh-hostkey");
             ui.global::<Ov>().set_modal_danger(mismatch);
+        }
+        "menu-host" => {
+            vault_page(ui, Page::Hosts);
+            let ov = ui.global::<Ov>();
+            ov.invoke_context_menu("host".into(), HOST_OVH.into(), 560.0, 230.0);
+            // "Move to group" is the sixth row of a host's menu; its child menu opens as the Right key would open it,
+            // once the rows exist so the child menu can line up with its row.
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(150), move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let ov = ui.global::<Ov>();
+                ov.set_pop_kb(true);
+                ov.set_pop_cur(5);
+                ov.set_sub_parent(5);
+                ov.invoke_submenu_open(5);
+                ov.set_sub_cur(0);
+            });
+        }
+        "menu-tab" => {
+            more_tabs(ctx);
+            let first = ctx.tabs.try_borrow().ok().and_then(|t| t.model().row_data(0)).map(|t| t.id);
+            if let Some(id) = first {
+                ui.global::<Ov>().invoke_context_menu("tab".into(), id.to_string().into(), 300.0, 52.0);
+            }
+        }
+        "confirm" => {
+            vault_page(ui, Page::Hosts);
+            let body = "ovh-relay and its saved settings are removed from this vault. Open sessions stay connected.";
+            overlay::show_confirm(ui, "Delete ovh-relay?", body, "Delete host", "Cancel", true, || {});
+        }
+        "select" => {
+            ui.invoke_show_vault();
+            ui.set_settings_shown(true);
+            ui.global::<Prefs>().invoke_font_open();
+            let ov = ui.global::<Ov>();
+            // Where the Font trigger sits on the 1440 x 1300 Settings page, read off a capture of it.
+            ov.set_sel_x(SELECT_AT.0);
+            ov.set_sel_y(SELECT_AT.1);
+            ov.set_sel_w(240.0);
+            ov.set_sel_h(28.0);
+            ov.set_sel_id("font".into());
+            ov.set_sel_query("".into());
+            ov.set_sel_open(true);
+            ov.set_sel_kc(1);
         }
         _ => {}
     }

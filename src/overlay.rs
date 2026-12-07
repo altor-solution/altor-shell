@@ -99,13 +99,13 @@ impl Item {
         self
     }
 
-    /// The row's shortcut, drawn as a key cap on the right.
+    /// The row's shortcut, in plain text at the right edge.
     pub fn kbd(mut self, keys: &str) -> Item {
         self.row.kbd = keys.into();
         self
     }
 
-    /// Dim text on the right, where a shortcut would go.
+    /// Dim text on the right, before the shortcut if there is one.
     pub fn note(mut self, text: &str) -> Item {
         self.row.note = text.into();
         self
@@ -180,6 +180,15 @@ pub fn install(ui: &App) {
             let Some(ui) = weak.upgrade() else { return };
             let rows = SUBMENUS.with(|s| usize::try_from(index).ok().and_then(|i| s.borrow().get(i).cloned()).unwrap_or_default());
             ui.global::<Ov>().set_sub_menu(ModelRc::new(VecModel::from(rows)));
+        }
+    });
+    ov.on_menu_step({
+        let weak = ui.as_weak();
+        move |sub, cur, dir| {
+            let Some(ui) = weak.upgrade() else { return cur };
+            let ov = ui.global::<Ov>();
+            let rows: Vec<MenuRow> = if sub { ov.get_sub_menu() } else { ov.get_menu() }.iter().collect();
+            menu_step(&rows, cur, dir)
         }
     });
     ov.on_place_at_pointer(|x, y, w, h, win_w, win_h| {
@@ -264,7 +273,27 @@ fn open_menu(ui: &App, rows: Vec<MenuRow>, children: Vec<Vec<MenuRow>>, on_pick:
     SUBMENUS.with(|s| *s.borrow_mut() = children);
     let ov = ui.global::<Ov>();
     ov.set_sub_parent(-1);
+    ov.set_pop_cur(-1);
+    ov.set_sub_cur(-1);
+    ov.set_pop_kb(false);
     ov.set_menu(ModelRc::new(VecModel::from(rows)));
+}
+
+/// A row the keyboard can land on: not a separator or a heading, and not disabled.
+fn pickable(row: &MenuRow) -> bool {
+    !row.sep && !row.head && !row.disabled
+}
+
+/// Keyboard step over a menu's rows: the next (`dir` 1) or previous (-1) pickable row after `cur`, wrapping past
+/// either end; from -1 (nothing highlighted) the first or the last one. `cur` stays when no row is pickable.
+fn menu_step(rows: &[MenuRow], cur: i32, dir: i32) -> i32 {
+    let n = rows.len() as i32;
+    let step = if dir < 0 { -1 } else { 1 };
+    let start = if cur < 0 || cur >= n { if step > 0 { -1 } else { n } } else { cur };
+    (1..=n)
+        .map(|k| (start + step * k).rem_euclid(n.max(1)))
+        .find(|&i| pickable(&rows[i as usize]))
+        .unwrap_or(cur)
 }
 
 /// Where one side of a menu goes along an axis: from `at` towards the far edge when it fits there, else ending at
@@ -413,6 +442,42 @@ mod tests {
         run_select(&SEL_PICK, "host-key", "id_ed25519");
         run_select(&SEL_PICK, "unknown", "ignored");
         assert_eq!(*picked.borrow(), ["host-key=id_ed25519"]);
+    }
+
+    /// A host-like menu: heading, two rows, a separator, a disabled row, a child-menu row, a danger row.
+    fn menu() -> Vec<MenuRow> {
+        vec![
+            Item::heading("ovh-relay").row,
+            Item::new("connect", "Connect").row,
+            Item::new("tab", "Connect in new tab").row,
+            Item::separator().row,
+            Item::new("reconnect", "Reconnect").disabled("connected").row,
+            Item::new("move", "Move to group").submenu(vec![Item::new("g1", "Production")]).row,
+            Item::new("delete", "Delete host").danger().row,
+        ]
+    }
+
+    #[test]
+    fn arrow_keys_land_only_on_rows_that_can_be_picked() {
+        let rows = menu();
+        assert_eq!(menu_step(&rows, -1, 1), 1, "Down from nothing skips the heading");
+        assert_eq!(menu_step(&rows, 2, 1), 5, "the separator and the disabled row are skipped");
+        assert_eq!(menu_step(&rows, 5, -1), 2, "and skipped going up as well");
+        assert_eq!(menu_step(&rows, -1, -1), 6, "Up from nothing lands on the last row");
+    }
+
+    #[test]
+    fn arrow_keys_wrap_around_the_ends_of_a_menu() {
+        let rows = menu();
+        assert_eq!(menu_step(&rows, 6, 1), 1, "past the bottom, back to the first pickable row");
+        assert_eq!(menu_step(&rows, 1, -1), 6, "past the top (a heading), round to the last row");
+    }
+
+    #[test]
+    fn a_menu_with_nothing_pickable_keeps_the_highlight_where_it_is() {
+        let rows = vec![Item::heading("Groups").row, Item::new("x", "Only").disabled("locked").row, Item::separator().row];
+        assert_eq!(menu_step(&rows, -1, 1), -1);
+        assert_eq!(menu_step(&[], -1, -1), -1);
     }
 
     const WINDOW: (f32, f32) = (1000.0, 600.0);
