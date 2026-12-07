@@ -138,7 +138,21 @@ export global Theme {
     out property <duration> d-bar: reduced-motion ? 0ms : 300ms;
     out property <duration> d-pop: reduced-motion ? 0ms : 150ms;
     out property <duration> d-overlay: reduced-motion ? 0ms : 200ms;
-    out property <duration> d-drawer: reduced-motion ? 0ms : 260ms;
     // Time that looping animations (shimmer, pulse, spinner) read.
     out property <duration> clock: animation-tick();
+
+    // Chrome: the Windows close button and the title-bar search pill.
+    out property <color> close-hover: #c42b1c;
+    out property <color> close-hover-glyph: #ffffff;
+    out property <color> search-bg: dark ? rgba(255, 255, 255, 0.06) : rgba(255, 255, 255, 0.56);
+    out property <color> search-bd: dark ? rgba(255, 255, 255, 0.10) : rgba(20, 40, 90, 0.20);
+    // A drawer floating over a page too narrow to sit beside it.
+    out property <color> drawer-float-shadow: rgba(0, 0, 0, 0.35);
+}
+
+// Easing curves. A global of its own because `easing` properties cannot be part of the Rust-facing Theme.
+export global Ease {
+    // Sidebar slide and folds: a fast start and a long settle.
+    out property <easing> slide: cubic-bezier(0.16, 1, 0.3, 1);
+    out property <easing> drawer: cubic-bezier(0.2, 0.8, 0.2, 1);
 }

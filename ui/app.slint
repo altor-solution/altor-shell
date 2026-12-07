@@ -1,5 +1,5 @@
 import { Palette } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, Ease } from "theme.slint";
 import { Icons } from "primitives.slint";
 import { TerminalSurface, TermStatusBar, ImeArea, TermLink } from "terminal.slint";
 import { Ov, MenuRow, ToastRow } from "state.slint";
@@ -75,6 +75,24 @@ export component App inherits Window {
     // the rule lives in Rust (tabs::sidebar_shown).
     pure callback sidebar-shown(TabsPosition, bool, bool) -> bool;
     property <bool> vault-selected: root.vault-shown || root.settings-shown;
+    // The user folded or unfolded the sidebar (title-bar button or shortcut); Rust saves the new state.
+    callback sidebar-toggled(bool);
+    // Whether a key press (text, modifier bits as for is-tabs-shortcut) is the sidebar shortcut; mapped in Rust.
+    pure callback is-sidebar-shortcut(string, int) -> bool;
+    // The sidebar's width: the page rule switches it at once, folding slides it.
+    property <bool> sidebar-ruled-in: root.sidebar-shown(root.tabs-position, root.vault-selected, true);
+    property <length> sidebar-slide: root.sidebar-visible ? Theme.sidebar-width : 0px;
+    animate sidebar-slide { duration: Theme.d-slide; easing: Ease.slide; }
+    property <length> sidebar-w: root.sidebar-ruled-in ? root.sidebar-slide : 0px;
+    // Where the slide ends; the terminal takes that size at once, so its shell is resized once per slide, not on
+    // every frame of it.
+    property <length> sidebar-w-final: root.sidebar-ruled-in && root.sidebar-visible ? Theme.sidebar-width : 0px;
+
+    function toggle-sidebar() {
+        if root.locked { return; }
+        root.sidebar-visible = !root.sidebar-visible;
+        root.sidebar-toggled(root.sidebar-visible);
+    }
     // The Settings page fills the content area (the footer gear opens it, any tab or the Vault pill leaves it).
     in-out property <bool> settings-shown;
     callback tab-press(int, length);
@@ -134,6 +152,11 @@ export component App inherits Window {
                 root.toggle-tabs-placement();
                 return accept;
             }
+            if !root.locked && !e.modifiers.alt && root.is-sidebar-shortcut(e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? (root.apple ? 8 : 2) : 0)) {
+                // Nothing to fold while a terminal fills the window (tabs on top); the key is still the app's.
+                if root.sidebar-ruled-in { root.toggle-sidebar(); }
+                return accept;
+            }
             if !root.locked && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
                 if e.text.character-count == 1 && e.text.is-float() && e.text != "0" {
                     root.settings-shown = false;
@@ -155,15 +178,14 @@ export component App inherits Window {
                 renaming <=> root.tab-renaming;
                 tabs-visible: !root.locked && root.tabs-position == TabsPosition.top;
                 tools-visible: !root.locked;
-                sidebar-toggle-visible: root.sidebar-shown(root.tabs-position, root.vault-selected, true);
+                sidebar-toggle-visible: root.sidebar-ruled-in;
+                any-popup: Ov.pop-open || Ov.sel-open || Ov.modal != "";
                 vault-shown: root.vault-shown || root.settings-shown;
                 show-theme-toggle: true;
                 tabs-in-sidebar: root.tabs-position == TabsPosition.sidebar;
                 apple: root.apple;
                 caption-buttons: root.frameless;
-                toggle-sidebar => {
-                    if !root.locked { root.sidebar-visible = !root.sidebar-visible; }
-                }
+                toggle-sidebar => { root.toggle-sidebar(); }
                 show-vault => {
                     root.settings-shown = false;
                     root.show-vault();
@@ -193,7 +215,9 @@ export component App inherits Window {
             }
             HorizontalLayout {
                 // Hidden, not removed, while locked: the terminal keeps its size, so nothing reflows behind the card.
-                if root.sidebar-shown(root.tabs-position, root.vault-selected, root.sidebar-visible): Sidebar {
+                // Removed once it has slid all the way out.
+                if root.sidebar-w > 0px: Sidebar {
+                    width: root.sidebar-w;
                     visible: !root.locked;
                     tabs: root.tabs;
                     renaming <=> root.tab-renaming;
@@ -243,8 +267,12 @@ export component App inherits Window {
                     horizontal-stretch: 1;
                     Rectangle {
                         vertical-stretch: 1;
+                        // While the sidebar slides the terminal already has its final size: cut on the right, or
+                        // with terminal ground beside it.
+                        clip: true;
+                        background: term.visible ? Theme.code-bg : transparent;
                         term := TerminalSurface {
-                            width: parent.width;
+                            width: parent.width + root.sidebar-w - root.sidebar-w-final;
                             height: parent.height;
                             visible: !root.locked && !root.vault-shown && !root.settings-shown;
                             frame: root.term-frame;

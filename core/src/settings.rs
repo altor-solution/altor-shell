@@ -77,6 +77,8 @@ pub struct Settings {
     pub option_as_alt: bool,
     /// Reconnect a dropped SSH connection by itself (up to 10 tries).
     pub autoreconnect: bool,
+    /// The sidebar is shown; false once it was folded away (title-bar button or shortcut).
+    pub sidebar_visible: bool,
     /// Sync server; `None` keeps the vault local-only.
     #[serde(default)]
     pub sync: Option<SyncConfig>,
@@ -95,6 +97,7 @@ impl Default for Settings {
             app_theme: AppTheme::default(),
             option_as_alt: true,
             autoreconnect: false,
+            sidebar_visible: true,
             sync: None,
         }
     }
@@ -249,6 +252,7 @@ mod tests {
             app_theme: AppTheme::Light,
             option_as_alt: false,
             autoreconnect: true,
+            sidebar_visible: false,
             sync: None,
         };
         save(&path, &s).unwrap();
@@ -264,6 +268,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file(&dir, r#"{"terminal_tabs_position": "top"}"#);
         assert_eq!(load(&path).terminal_tabs_position, TabsPosition::Top);
+    }
+
+    #[test]
+    fn the_sidebar_shows_unless_it_was_folded_away() {
+        assert!(Settings::default().sidebar_visible);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(&file(&dir, r#"{"font_size": 14}"#)).sidebar_visible, "a file from before the setting existed");
+        assert!(!load(&file(&dir, r#"{"sidebar_visible": false}"#)).sidebar_visible);
     }
 
     #[test]

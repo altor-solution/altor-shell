@@ -290,6 +290,11 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
         }
     });
     ui.on_is_tabs_shortcut(|text, mods| shortcut(Os::CURRENT, &text, mods, false) == Action::ToggleTabsPlacement);
+    // The sidebar folded or unfolded: shown again that way on the next start.
+    ui.on_sidebar_toggled({
+        let store = store.clone();
+        move |visible| store.update(|s| s.sidebar_visible = visible)
+    });
     p.on_app_theme_picked({
         let (store, weak) = (store.clone(), ui.as_weak());
         move |index| {
@@ -503,6 +508,7 @@ pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
         settings::TabsPosition::Top => TabsPosition::Top,
         settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
     });
+    ui.set_sidebar_visible(s.sidebar_visible);
     apply_look(shared, &s);
     if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
         ssh.set_autoreconnect(s.autoreconnect);

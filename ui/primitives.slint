@@ -1,4 +1,4 @@
-import { Theme } from "theme.slint";
+import { Theme, Ease } from "theme.slint";
 
 export component Icon inherits Image {
     in property <brush> tint: Theme.text-secondary;
@@ -99,5 +99,45 @@ export component IconButton inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+// A body that folds away under its header: its height follows `open` (the children's full height, or nothing) with
+// its opacity, clipped, so what lies below slides up instead of jumping.
+export component Collapse inherits Rectangle {
+    in property <bool> open;
+    // Gap between the children; it folds with them.
+    in property <length> spacing: 0px;
+    clip: true;
+    height: open ? body.preferred-height : 0px;
+    opacity: open ? 1.0 : 0.0;
+    animate height, opacity { duration: Theme.d-slide; easing: Ease.slide; }
+    body := VerticalLayout {
+        y: 0px;
+        height: self.preferred-height;
+        alignment: start;
+        spacing: root.spacing;
+        @children
+    }
+}
+
+// The chevron of a collapsible header: turns from `closed` to `opened` (-90 -> 0: a down chevron that points right
+// while folded) with a quick start and a long settle.
+export component CollapseChevron inherits Rectangle {
+    in property <bool> open;
+    in property <angle> closed: -90deg;
+    in property <angle> opened: 0deg;
+    in property <length> size: 12px;
+    in property <image> icon: Icons.chevron-down;
+    in property <brush> tint: Theme.text-secondary;
+    width: size;
+    height: size;
+    Icon {
+        width: root.size;
+        height: root.size;
+        source: root.icon;
+        tint: root.tint;
+        transform-rotation: root.open ? root.opened : root.closed;
+        animate transform-rotation { duration: Theme.reduced-motion ? 0ms : 170ms; easing: cubic-bezier(0, 0, 0, 1); }
     }
 }
