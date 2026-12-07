@@ -1,1 +1,1050 @@
 //! Vault sync client for altor-server.
+//!
+//! The server only ever holds ciphertext, and it is trusted for availability, not integrity:
+//! every row it returns is authenticated with the vault key ([`verify_row`]) before it touches
+//! the local store, rows older than the synced local version are refused as replays, and a
+//! newer vault document is only queued after its key check opens under the key this device
+//! already holds. A cycle first confirms the server holds this vault, then pulls, then pushes,
+//! resolving conflicts last-write-wins by `updated_at` (a tie goes to the server).
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use altor_proto::{ErrorBody, ItemRecord, ItemsPage, PushItem, PushResult, VAULT_ID_HEADER, VaultDoc};
+use reqwest::{RequestBuilder, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc as tokio_mpsc;
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+use crate::store::{ApplyOutcome, RawRow, Store, StoreError, VaultRow};
+use crate::vault::{KEY_LEN, VaultError, open_vault_row, verify_row, verify_vault_row};
+
+/// Interval between background cycles.
+pub const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// Quiet time after a local change before it is pushed.
+pub const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Cap of the retry delay after failed cycles.
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Longest a stopping engine spends on its last cycle (lock, exit).
+pub const FINAL_PUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+const PUSH_BATCH_ITEMS: usize = 500;
+const PUSH_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Push rounds per cycle; conflicts left after the last round wait for the next cycle.
+const PUSH_ROUNDS: usize = 3;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+// ---------------------------------------------------------------------------------------------
+// Config
+
+/// Where and how to reach the sync server. Lives in the vault's settings item, so it is itself
+/// end-to-end encrypted and synced.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConfig {
+    pub url: String,
+    pub token: String,
+}
+
+impl fmt::Debug for SyncConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncConfig")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Accepts `https://` URLs, and plain `http://` only to this machine (`localhost`,
+/// `127.0.0.1`, `[::1]`), so the token and ciphertext never cross a network unencrypted.
+pub fn validate_url(url: &str) -> Result<reqwest::Url, SyncError> {
+    let invalid = || SyncError::InvalidUrl(url.to_owned());
+    let parsed = reqwest::Url::parse(url).map_err(|_| invalid())?;
+    let host = parsed.host_str().unwrap_or_default();
+    let ok = match parsed.scheme() {
+        "https" => !host.is_empty(),
+        "http" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+        _ => false,
+    };
+    if ok { Ok(parsed) } else { Err(invalid()) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors and status
+
+#[derive(Debug)]
+pub enum SyncError {
+    /// Not `https://` (or plain `http://` to a non-loopback host), or not a URL at all.
+    InvalidUrl(String),
+    /// The server could not be reached or the connection dropped.
+    Offline(String),
+    /// The server refused the access token.
+    Unauthorized,
+    /// The server holds a vault with a different id; nothing was transferred.
+    VaultMismatch,
+    /// Second-device setup against a server that holds no vault yet.
+    NoVaultOnServer,
+    /// A row received during second-device setup failed its integrity check.
+    Integrity(String),
+    /// The second-device target database already exists; the caller moves it aside first.
+    TargetExists(PathBuf),
+    /// Any other HTTP failure.
+    Http { status: u16, message: String },
+    /// The server answered with a body that is not the expected shape.
+    Protocol(String),
+    Vault(VaultError),
+    Store(StoreError),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyncError::InvalidUrl(url) => write!(
+                f,
+                "sync URL must use https:// (http:// only for localhost): {url}"
+            ),
+            SyncError::Offline(e) => write!(f, "sync server unreachable: {e}"),
+            SyncError::Unauthorized => f.write_str("sync token rejected by the server"),
+            SyncError::VaultMismatch => f.write_str("server holds a different vault"),
+            SyncError::NoVaultOnServer => f.write_str("no vault on server"),
+            SyncError::Integrity(id) => write!(f, "server item {id} failed verification"),
+            SyncError::TargetExists(p) => write!(f, "{} already exists", p.display()),
+            SyncError::Http { status, message } => write!(f, "sync server error {status}: {message}"),
+            SyncError::Protocol(e) => write!(f, "unexpected sync server response: {e}"),
+            SyncError::Vault(e) => write!(f, "{e}"),
+            SyncError::Store(e) => write!(f, "{e}"),
+            SyncError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<StoreError> for SyncError {
+    fn from(e: StoreError) -> Self {
+        SyncError::Store(e)
+    }
+}
+
+impl From<VaultError> for SyncError {
+    fn from(e: VaultError) -> Self {
+        SyncError::Vault(e)
+    }
+}
+
+impl From<std::io::Error> for SyncError {
+    fn from(e: std::io::Error) -> Self {
+        SyncError::Io(e)
+    }
+}
+
+impl SyncError {
+    /// How a failed cycle shows in the status stream.
+    pub fn status(&self) -> SyncStatus {
+        match self {
+            SyncError::Offline(_) => SyncStatus::Offline,
+            other => SyncStatus::Error(other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncStatus {
+    Idle,
+    Syncing,
+    /// Last successful cycle, Unix milliseconds.
+    Synced(i64),
+    Offline,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEvent {
+    Status(SyncStatus),
+    /// Items the cycle changed locally; the UI re-reads only these (`UnlockedVault::reload`).
+    ItemsChanged(Vec<String>),
+    /// A newer vault document (password changed on another device) is queued; the next
+    /// password unlock adopts it.
+    VaultPending,
+}
+
+/// Outcome of one completed cycle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Items changed locally by remote versions.
+    pub changed: Vec<String>,
+    /// Remote rows refused: failed verification, or replays of older versions.
+    pub rejected: usize,
+    /// The server's newer vault document failed verification and was not queued.
+    pub vault_doc_rejected: bool,
+    /// A newer vault document was queued this cycle.
+    pub vault_pending: bool,
+}
+
+impl SyncReport {
+    pub fn status(&self) -> SyncStatus {
+        if self.vault_doc_rejected {
+            SyncStatus::Error("server vault doc failed verification".to_owned())
+        } else if self.rejected > 0 {
+            SyncStatus::Error(format!("{} items failed verification", self.rejected))
+        } else {
+            SyncStatus::Synced(now_unix_ms())
+        }
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wire encoding
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding, as the server expects.
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(B64_ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Standard base64, padding optional. `None` on any other character.
+fn b64_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn doc_from_row(row: &VaultRow) -> VaultDoc {
+    VaultDoc {
+        vault_id: row.vault_id.clone(),
+        salt: b64_encode(&row.salt),
+        kdf_params: serde_json::from_str(&row.kdf_params).unwrap_or(serde_json::Value::Null),
+        wrapped_key: b64_encode(&row.wrapped_key),
+        key_check: b64_encode(&row.key_check),
+        updated_at: row.updated_at,
+    }
+}
+
+/// A server vault document as a clean local row; `None` when a binary field is not base64.
+fn row_from_doc(doc: &VaultDoc) -> Option<VaultRow> {
+    Some(VaultRow {
+        vault_id: doc.vault_id.clone(),
+        salt: b64_decode(&doc.salt)?,
+        kdf_params: doc.kdf_params.to_string(),
+        wrapped_key: b64_decode(&doc.wrapped_key)?,
+        key_check: b64_decode(&doc.key_check)?,
+        updated_at: doc.updated_at,
+        dirty: false,
+    })
+}
+
+fn row_from_record(rec: &ItemRecord) -> Option<RawRow> {
+    Some(RawRow {
+        id: rec.id.clone(),
+        kind: rec.kind.clone(),
+        rev: rec.rev,
+        ciphertext: b64_decode(&rec.ciphertext)?,
+        deleted: rec.deleted,
+        updated_at: rec.updated_at,
+        dirty: false,
+    })
+}
+
+fn push_item(row: &RawRow) -> PushItem {
+    PushItem {
+        id: row.id.clone(),
+        kind: row.kind.clone(),
+        base_rev: row.rev,
+        ciphertext: b64_encode(&row.ciphertext),
+        deleted: row.deleted,
+        updated_at: row.updated_at,
+    }
+}
+
+/// Splits pushes into requests of at most [`PUSH_BATCH_ITEMS`] items and roughly
+/// [`PUSH_BATCH_BYTES`] of body; a single larger item still goes alone.
+fn batches(items: Vec<PushItem>) -> Vec<Vec<PushItem>> {
+    let mut out = Vec::new();
+    let mut current: Vec<PushItem> = Vec::new();
+    let mut size = 0usize;
+    for item in items {
+        let item_size = item.ciphertext.len() + item.id.len() + item.kind.len() + 128;
+        if !current.is_empty()
+            && (current.len() == PUSH_BATCH_ITEMS || size + item_size > PUSH_BATCH_BYTES)
+        {
+            out.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        size += item_size;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Runs store work (SQLite, AEAD checks) off the async executor.
+async fn blocking<T, F>(f: F) -> Result<T, SyncError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SyncError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| SyncError::Io(std::io::Error::other(e.to_string())))?
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP client
+
+enum PutVault {
+    Stored,
+    /// The server holds a newer document; carries it.
+    Stale(VaultDoc),
+}
+
+/// HTTP client for one sync server.
+pub struct SyncClient {
+    http: reqwest::Client,
+    base: String,
+    token: Zeroizing<String>,
+}
+
+impl fmt::Debug for SyncClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncClient")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SyncClient {
+    /// Fails on a URL [`validate_url`] rejects.
+    pub fn new(cfg: &SyncConfig) -> Result<SyncClient, SyncError> {
+        validate_url(&cfg.url)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| SyncError::Offline(e.to_string()))?;
+        Ok(SyncClient {
+            http,
+            base: cfg.url.trim_end_matches('/').to_owned(),
+            token: Zeroizing::new(cfg.token.clone()),
+        })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn send(&self, req: RequestBuilder) -> Result<Response, SyncError> {
+        req.bearer_auth(self.token.as_str())
+            .send()
+            .await
+            .map_err(|e| SyncError::Offline(e.to_string()))
+    }
+
+    async fn error_for(resp: Response) -> SyncError {
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return SyncError::Unauthorized;
+        }
+        let message = resp
+            .json::<ErrorBody>()
+            .await
+            .map(|b| b.error)
+            .unwrap_or_default();
+        if status == StatusCode::CONFLICT && message == "vault_mismatch" {
+            return SyncError::VaultMismatch;
+        }
+        SyncError::Http {
+            status: status.as_u16(),
+            message,
+        }
+    }
+
+    async fn body<T: serde::de::DeserializeOwned>(resp: Response) -> Result<T, SyncError> {
+        resp.json::<T>().await.map_err(|e| {
+            if e.is_decode() {
+                SyncError::Protocol(e.to_string())
+            } else {
+                SyncError::Offline(e.to_string())
+            }
+        })
+    }
+
+    async fn get_vault(&self) -> Result<Option<VaultDoc>, SyncError> {
+        let resp = self.send(self.http.get(self.url("/v1/vault"))).await?;
+        match resp.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(Self::body(resp).await?)),
+            _ => Err(Self::error_for(resp).await),
+        }
+    }
+
+    /// `GET /v1/health`: the server answers at all. Sent without the token.
+    pub async fn health(&self) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .get(self.url("/v1/health"))
+            .send()
+            .await
+            .map_err(|e| SyncError::Offline(e.to_string()))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(Self::error_for(resp).await)
+        }
+    }
+
+    /// Id of the vault the server holds, `None` while it holds none. Needs a valid token; reads
+    /// and writes nothing else, so it is safe to call before deciding to sync.
+    pub async fn server_vault_id(&self) -> Result<Option<String>, SyncError> {
+        Ok(self.get_vault().await?.map(|doc| doc.vault_id))
+    }
+
+    async fn put_vault(&self, doc: &VaultDoc) -> Result<PutVault, SyncError> {
+        let resp = self.send(self.http.put(self.url("/v1/vault")).json(doc)).await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(PutVault::Stored);
+        }
+        if status == StatusCode::CONFLICT {
+            let text = resp.text().await.map_err(|e| SyncError::Offline(e.to_string()))?;
+            if let Ok(current) = serde_json::from_str::<VaultDoc>(&text) {
+                return Ok(PutVault::Stale(current));
+            }
+            return Err(SyncError::VaultMismatch);
+        }
+        Err(Self::error_for(resp).await)
+    }
+
+    async fn get_items(&self, vault_id: &str, since: i64) -> Result<ItemsPage, SyncError> {
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/items?since={since}")))
+            .header(VAULT_ID_HEADER, vault_id);
+        let resp = self.send(req).await?;
+        if !resp.status().is_success() {
+            return Err(Self::error_for(resp).await);
+        }
+        Self::body(resp).await
+    }
+
+    async fn post_items(&self, vault_id: &str, items: &[PushItem]) -> Result<PushResult, SyncError> {
+        let req = self
+            .http
+            .post(self.url("/v1/items"))
+            .header(VAULT_ID_HEADER, vault_id)
+            .json(items);
+        let resp = self.send(req).await?;
+        if !resp.status().is_success() {
+            return Err(Self::error_for(resp).await);
+        }
+        Self::body(resp).await
+    }
+
+    /// One full cycle: vault identity and document, pull, push. `key` authenticates every
+    /// remote row before it is applied. On error, unpushed rows simply stay dirty.
+    pub async fn sync(
+        &self,
+        store: &Store,
+        key: &Arc<Zeroizing<[u8; KEY_LEN]>>,
+    ) -> Result<SyncReport, SyncError> {
+        let s = store.clone();
+        let local = blocking(move || Ok(s.vault_row()?))
+            .await?
+            .ok_or(SyncError::Vault(VaultError::NoVault))?;
+        let mut report = SyncReport::default();
+        self.sync_vault_doc(store, key, &local, &mut report).await?;
+        self.pull(store, key, &local.vault_id, &mut report).await?;
+        self.push(store, key, &local.vault_id, &mut report).await?;
+        Ok(report)
+    }
+
+    /// Confirms the server holds this vault (aborting the cycle otherwise, before any item is
+    /// read or written), uploads the local document when the server has none or an older one,
+    /// and queues a newer one only after it verifies against `key`.
+    async fn sync_vault_doc(
+        &self,
+        store: &Store,
+        key: &Arc<Zeroizing<[u8; KEY_LEN]>>,
+        local: &VaultRow,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
+        let remote = match self.get_vault().await? {
+            None => {
+                match self.put_vault(&doc_from_row(local)).await? {
+                    PutVault::Stored => {
+                        let (s, at) = (store.clone(), local.updated_at);
+                        blocking(move || Ok(s.clear_vault_dirty(at)?)).await?;
+                        return Ok(());
+                    }
+                    PutVault::Stale(remote) => remote,
+                }
+            }
+            Some(remote) => remote,
+        };
+        if remote.vault_id != local.vault_id {
+            return Err(SyncError::VaultMismatch);
+        }
+        let remote = if local.dirty && local.updated_at >= remote.updated_at {
+            match self.put_vault(&doc_from_row(local)).await? {
+                PutVault::Stored => {
+                    let (s, at) = (store.clone(), local.updated_at);
+                    blocking(move || Ok(s.clear_vault_dirty(at)?)).await?;
+                    return Ok(());
+                }
+                PutVault::Stale(newer) if newer.vault_id == local.vault_id => newer,
+                PutVault::Stale(_) => return Err(SyncError::VaultMismatch),
+            }
+        } else {
+            remote
+        };
+        if remote.updated_at <= local.updated_at {
+            return Ok(());
+        }
+        let Some(row) = row_from_doc(&remote) else {
+            report.vault_doc_rejected = true;
+            return Ok(());
+        };
+        let (s, key, snapshot) = (store.clone(), key.clone(), local.updated_at);
+        let (rejected, queued) = blocking(move || {
+            if verify_vault_row(&key, &row).is_err() {
+                return Ok((true, false));
+            }
+            if s.pending_vault()?.as_ref() == Some(&row) {
+                return Ok((false, false));
+            }
+            Ok((false, s.set_pending_vault(&row, snapshot)?))
+        })
+        .await?;
+        report.vault_doc_rejected |= rejected;
+        report.vault_pending |= queued;
+        Ok(())
+    }
+
+    async fn pull(
+        &self,
+        store: &Store,
+        key: &Arc<Zeroizing<[u8; KEY_LEN]>>,
+        vault_id: &str,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
+        let s = store.clone();
+        let since = blocking(move || Ok(s.last_pulled_rev()?)).await?;
+        let page = self.get_items(vault_id, since).await?;
+        let (s, key) = (store.clone(), key.clone());
+        let (changed, rejected) = blocking(move || {
+            let mut changed = Vec::new();
+            let mut rejected = 0usize;
+            // Advanced past refused rows too, so a hostile row cannot wedge later pulls.
+            let mut latest = since;
+            for rec in &page.items {
+                latest = latest.max(rec.rev);
+                match row_from_record(rec) {
+                    Some(row) if verify_row(&key, &row).is_ok() => match s.apply_remote(&row)? {
+                        ApplyOutcome::Applied => changed.push(row.id),
+                        ApplyOutcome::Replay => rejected += 1,
+                        ApplyOutcome::Unchanged | ApplyOutcome::KeptLocal => {}
+                    },
+                    _ => rejected += 1,
+                }
+            }
+            if latest > since {
+                s.set_last_pulled_rev(latest)?;
+            }
+            Ok((changed, rejected))
+        })
+        .await?;
+        report.changed.extend(changed);
+        report.rejected += rejected;
+        Ok(())
+    }
+
+    async fn push(
+        &self,
+        store: &Store,
+        key: &Arc<Zeroizing<[u8; KEY_LEN]>>,
+        vault_id: &str,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
+        for _ in 0..PUSH_ROUNDS {
+            let s = store.clone();
+            let dirty: Vec<RawRow> = blocking(move || Ok(s.dirty_rows()?)).await?;
+            if dirty.is_empty() {
+                return Ok(());
+            }
+            let pushed_at: HashMap<String, i64> =
+                dirty.iter().map(|r| (r.id.clone(), r.updated_at)).collect();
+            let items: Vec<PushItem> = dirty.iter().map(push_item).collect();
+            let mut conflicted = false;
+            for batch in batches(items) {
+                let result = self.post_items(vault_id, &batch).await?;
+                conflicted |= !result.conflicts.is_empty();
+                let (s, key, pushed_at) = (store.clone(), key.clone(), pushed_at.clone());
+                let outcome = blocking(move || {
+                    for applied in &result.applied {
+                        if let Some(at) = pushed_at.get(&applied.id) {
+                            s.mark_synced(&applied.id, applied.rev, *at)?;
+                        }
+                    }
+                    resolve_conflicts(&s, &key, &result.conflicts)
+                })
+                .await?;
+                report.changed.extend(outcome.changed);
+                report.rejected += outcome.rejected;
+            }
+            if !conflicted {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ConflictOutcome {
+    changed: Vec<String>,
+    rejected: usize,
+}
+
+/// Settles push conflicts: the server's current row wins unless the local edit is strictly
+/// newer, in which case the local row is rebased onto the server revision and pushed again.
+/// A server row that fails verification was not written by any key holder: it is counted as
+/// rejected and the local authentic edit is rebased to overwrite it.
+fn resolve_conflicts(
+    store: &Store,
+    key: &[u8; KEY_LEN],
+    conflicts: &[ItemRecord],
+) -> Result<ConflictOutcome, SyncError> {
+    let mut out = ConflictOutcome::default();
+    for rec in conflicts {
+        // rev 0: the server has no such row; recreate it.
+        if rec.rev == 0 {
+            store.set_base_rev(&rec.id, 0)?;
+            continue;
+        }
+        match row_from_record(rec) {
+            Some(row) if verify_row(key, &row).is_ok() => {
+                if store.apply_remote(&row)? == ApplyOutcome::Applied {
+                    out.changed.push(row.id);
+                }
+            }
+            _ => {
+                store.set_base_rev(&rec.id, rec.rev)?;
+                out.rejected += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Engine
+
+enum Cmd {
+    Changed,
+    SyncNow,
+    Stop,
+}
+
+/// Background sync: a cycle on start, [`CHANGE_DEBOUNCE`] after the last local change, every
+/// [`SYNC_INTERVAL`], and on [`SyncEngine::sync_now`]. Failed cycles retry with exponential
+/// backoff capped at [`MAX_RETRY_DELAY`]. Holds a copy of the vault key until dropped.
+pub struct SyncEngine {
+    cmds: tokio_mpsc::UnboundedSender<Cmd>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    stopped: Option<Receiver<()>>,
+}
+
+impl fmt::Debug for SyncEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncEngine").finish_non_exhaustive()
+    }
+}
+
+impl SyncEngine {
+    /// Starts the engine on `runtime`. `vault_key` comes from `UnlockedVault::export_key`; it is
+    /// dropped (and zeroized) when the engine is dropped. Events are drained by the caller.
+    pub fn start(
+        runtime: &tokio::runtime::Handle,
+        cfg: &SyncConfig,
+        store: Store,
+        vault_key: Arc<Zeroizing<[u8; KEY_LEN]>>,
+    ) -> Result<(SyncEngine, Receiver<SyncEvent>), SyncError> {
+        let client = SyncClient::new(cfg)?;
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, event_rx) = channel();
+        let (stopped_tx, stopped_rx) = channel();
+        let release = Release { store, _stopped: stopped_tx };
+        let task = runtime.spawn(run_engine(client, release, vault_key, cmd_rx, event_tx));
+        Ok((SyncEngine { cmds: cmd_tx, task: Some(task), stopped: Some(stopped_rx) }, event_rx))
+    }
+
+    /// Stops the engine without cutting off local changes: when some are still waiting it first
+    /// runs one last cycle, for at most [`FINAL_PUSH_TIMEOUT`]. Returns at once; the receiver
+    /// disconnects once the engine has let go of its store handle and its copy of the key.
+    pub fn stop(mut self) -> Receiver<()> {
+        let _ = self.cmds.send(Cmd::Stop);
+        // Detached rather than aborted: the task ends on its own after the last cycle.
+        drop(self.task.take());
+        self.stopped.take().unwrap_or_else(|| channel().1)
+    }
+
+    /// Runs a cycle now.
+    pub fn sync_now(&self) {
+        let _ = self.cmds.send(Cmd::SyncNow);
+    }
+
+    /// Schedules a cycle [`CHANGE_DEBOUNCE`] after the last call.
+    pub fn notify_change(&self) {
+        let _ = self.cmds.send(Cmd::Changed);
+    }
+
+    /// A callback for `UnlockedVault::set_change_listener`.
+    pub fn change_notifier(&self) -> crate::vault::ChangeListener {
+        let cmds = self.cmds.clone();
+        Box::new(move || {
+            let _ = cmds.send(Cmd::Changed);
+        })
+    }
+}
+
+impl Drop for SyncEngine {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The engine task's store handle. Fields drop in order, so the store is closed before the
+/// sender goes and [`SyncEngine::stop`]'s receiver disconnects, whether the task returned or
+/// was aborted.
+struct Release {
+    store: Store,
+    _stopped: Sender<()>,
+}
+
+/// True when this device holds edits (or a vault document) the server has not received.
+async fn has_local_changes(store: &Store) -> bool {
+    let s = store.clone();
+    blocking(move || Ok(!s.dirty_rows()?.is_empty() || s.vault_row()?.is_some_and(|v| v.dirty)))
+        .await
+        .unwrap_or(false)
+}
+
+/// Delay before retrying after `failures` consecutive failed cycles: 2 s, 4 s, ... up to
+/// [`MAX_RETRY_DELAY`].
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(1u64 << failures.clamp(1, 6)).min(MAX_RETRY_DELAY)
+}
+
+async fn run_engine(
+    client: SyncClient,
+    release: Release,
+    key: Arc<Zeroizing<[u8; KEY_LEN]>>,
+    mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>,
+    events: Sender<SyncEvent>,
+) {
+    let mut next_cycle = Instant::now();
+    let mut change_due: Option<Instant> = None;
+    let mut failures = 0u32;
+    let store = &release.store;
+    loop {
+        let due = change_due.map_or(next_cycle, |c| c.min(next_cycle));
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                None => return,
+                Some(Cmd::SyncNow) => next_cycle = Instant::now(),
+                Some(Cmd::Changed) => change_due = Some(Instant::now() + CHANGE_DEBOUNCE),
+                Some(Cmd::Stop) => {
+                    if has_local_changes(store).await {
+                        // Best effort: whatever does not make it stays dirty for the next start.
+                        let _ = tokio::time::timeout(FINAL_PUSH_TIMEOUT, client.sync(store, &key)).await;
+                    }
+                    return;
+                }
+            },
+            _ = tokio::time::sleep_until(due) => {
+                change_due = None;
+                if events.send(SyncEvent::Status(SyncStatus::Syncing)).is_err() {
+                    return;
+                }
+                let mut out = Vec::new();
+                match client.sync(store, &key).await {
+                    Ok(report) => {
+                        failures = 0;
+                        next_cycle = Instant::now() + SYNC_INTERVAL;
+                        if report.vault_pending {
+                            out.push(SyncEvent::VaultPending);
+                        }
+                        let status = report.status();
+                        if !report.changed.is_empty() {
+                            out.push(SyncEvent::ItemsChanged(report.changed));
+                        }
+                        out.push(SyncEvent::Status(status));
+                    }
+                    Err(e) => {
+                        failures = failures.saturating_add(1);
+                        next_cycle = Instant::now() + retry_delay(failures);
+                        out.push(SyncEvent::Status(e.status()));
+                    }
+                }
+                for event in out {
+                    if events.send(event).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Second-device bootstrap
+
+/// Temporary path a second-device setup builds the database at: `<target>.bootstrap`.
+pub fn bootstrap_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_owned();
+    name.push(".bootstrap");
+    target.with_file_name(name)
+}
+
+fn remove_db_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        // Best effort: absent files are the normal case.
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
+}
+
+/// Deletes a temporary database left by a setup that was killed midway. Call at launch.
+pub fn remove_stale_bootstrap(target: &Path) {
+    remove_db_files(&bootstrap_path(target));
+}
+
+/// Sets up this device from the vault on the server. The password is checked before anything
+/// is written; the database is then built at [`bootstrap_path`] (vault row, every item
+/// verified, pull position) and renamed onto `target` only after all of it succeeded. Any
+/// failure deletes the temporary file, so no partial database ever exists at `target`. An
+/// existing `target` is refused: the caller moves it aside first.
+pub async fn bootstrap(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
+    let temp = build_from_server(cfg, password, target, false).await?;
+    let renamed = if target.exists() {
+        Err(SyncError::TargetExists(target.to_owned()))
+    } else {
+        std::fs::rename(&temp, target).map_err(SyncError::Io)
+    };
+    remove_db_files(&temp);
+    renamed
+}
+
+/// Where [`bootstrap_replacing`] keeps the database it replaced: `<target>.bak`.
+pub fn backup_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_owned();
+    name.push(".bak");
+    target.with_file_name(name)
+}
+
+/// Replaces this device's vault with the one on the server. Same checks as [`bootstrap`]; the
+/// current database is not touched until the new one is complete, then it is kept at
+/// [`backup_path`] (replacing an older backup) and the new one takes its place. Any failure
+/// leaves the current database where it was. Every handle on `target` must be closed first:
+/// Windows cannot rename an open file. Without a database at `target` this is [`bootstrap`].
+pub async fn bootstrap_replacing(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
+    let temp = build_from_server(cfg, password, target, true).await?;
+    let swapped = swap_in(&temp, target);
+    remove_db_files(&temp);
+    swapped
+}
+
+/// Checks `password` against the server's vault, then builds the database at
+/// [`bootstrap_path`]. Returns that path; on failure nothing is left there. An existing
+/// `target` is refused unless `replacing`.
+async fn build_from_server(cfg: &SyncConfig, password: &str, target: &Path, replacing: bool) -> Result<PathBuf, SyncError> {
+    let client = SyncClient::new(cfg)?;
+    let doc = client.get_vault().await?.ok_or(SyncError::NoVaultOnServer)?;
+    let row = row_from_doc(&doc)
+        .ok_or_else(|| SyncError::Protocol("vault document is not base64".to_owned()))?;
+    let password = Zeroizing::new(password.to_owned());
+    let unlock_row = row.clone();
+    let key = blocking(move || Ok(open_vault_row(&unlock_row, &password)?)).await?;
+    if !replacing && target.exists() {
+        return Err(SyncError::TargetExists(target.to_owned()));
+    }
+    let temp = bootstrap_path(target);
+    remove_db_files(&temp);
+    if let Err(e) = build_bootstrap_db(&client, &temp, row, key).await {
+        remove_db_files(&temp);
+        return Err(e);
+    }
+    Ok(temp)
+}
+
+/// Puts the complete database at `temp` onto `target`, moving a database already there to
+/// [`backup_path`]. When the new one cannot be renamed in, the old one is moved back.
+fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
+    if !target.exists() {
+        return std::fs::rename(temp, target).map_err(SyncError::Io);
+    }
+    let backup = backup_path(target);
+    remove_db_files(&backup);
+    move_db(target, &backup)?;
+    if let Err(e) = std::fs::rename(temp, target) {
+        let _ = move_db(&backup, target);
+        return Err(SyncError::Io(e));
+    }
+    Ok(())
+}
+
+/// Moves a closed database together with any WAL / shared-memory file it left. Either all of
+/// it moves or nothing does: a WAL left behind would be replayed into whatever database is
+/// renamed onto `from` next.
+fn move_db(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let (mut src, mut dst) = (from.as_os_str().to_owned(), to.as_os_str().to_owned());
+        src.push(suffix);
+        dst.push(suffix);
+        let (src, dst) = (PathBuf::from(src), PathBuf::from(dst));
+        if !suffix.is_empty() && !src.exists() {
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&src, &dst) {
+            for (s, d) in moved.iter().rev() {
+                let _ = std::fs::rename(d, s);
+            }
+            return Err(e);
+        }
+        moved.push((src, dst));
+    }
+    Ok(())
+}
+
+async fn build_bootstrap_db(
+    client: &SyncClient,
+    temp: &Path,
+    row: VaultRow,
+    key: Zeroizing<[u8; KEY_LEN]>,
+) -> Result<(), SyncError> {
+    let vault_id = row.vault_id.clone();
+    let path = temp.to_owned();
+    let store = blocking(move || {
+        let store = Store::open(&path)?;
+        store.put_vault_row(&row)?;
+        Ok(store)
+    })
+    .await?;
+    let page = client.get_items(&vault_id, 0).await?;
+    blocking(move || {
+        let mut latest = 0;
+        for rec in &page.items {
+            let row = row_from_record(rec)
+                .filter(|r| verify_row(&key, r).is_ok())
+                .ok_or_else(|| SyncError::Integrity(rec.id.clone()))?;
+            store.put_row(&row)?;
+            latest = latest.max(rec.rev);
+        }
+        store.set_last_pulled_rev(latest)?;
+        // The connection closes here, before the caller renames the file.
+        drop(store);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The server decodes with the `base64` crate's standard alphabet; RFC 4648 vectors keep the
+    /// two sides byte-compatible.
+    #[test]
+    fn base64_matches_rfc4648_and_round_trips() {
+        let vectors: [(&[u8], &str); 7] = [
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for (raw, text) in vectors {
+            assert_eq!(b64_encode(raw), text);
+            assert_eq!(b64_decode(text).as_deref(), Some(raw));
+            assert_eq!(b64_decode(text.trim_end_matches('=')).as_deref(), Some(raw));
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(b64_decode(&b64_encode(&all)), Some(all));
+        assert_eq!(b64_decode("Zm9v!"), None);
+        assert_eq!(b64_decode("Z"), None);
+    }
+
+    #[test]
+    fn push_batches_respect_item_and_size_limits() {
+        let item = |n: usize, size: usize| PushItem {
+            id: format!("i{n}"),
+            kind: "host".into(),
+            base_rev: 0,
+            ciphertext: "A".repeat(size),
+            deleted: false,
+            updated_at: 1,
+        };
+        let many: Vec<PushItem> = (0..1201).map(|n| item(n, 10)).collect();
+        let sizes: Vec<usize> = batches(many).iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![500, 500, 201]);
+
+        let big: Vec<PushItem> = (0..3).map(|n| item(n, 3 * 1024 * 1024)).collect();
+        let sizes: Vec<usize> = batches(big).iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![1, 1, 1]);
+    }
+}

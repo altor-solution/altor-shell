@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { Icon, IconButton, Icons } from "primitives.slint";
-import { PillTab, Tone } from "controls.slint";
+import { PillTab, Spinner, StatusDot, Tone } from "controls.slint";
+import { Prefs } from "settings.slint";
 
 // One open terminal as both tab views show it (pills here, rows in the sidebar).
 export struct TabItem {
@@ -280,10 +281,35 @@ export component TitleBar inherits Rectangle {
                 }
             }
         }
-        // Sync status: filled in by the sync feature.
-        HorizontalLayout {
-            visible: root.tools-visible;
-            @children
+        // Sync status, while sync runs; opens Settings → Sync.
+        if root.tools-visible && Prefs.sync-on: Rectangle {
+            width: sync-row.preferred-width;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 28px;
+                border-radius: Theme.radius-control;
+                background: sync-ta.has-hover ? Theme.hover : transparent;
+                sync-row := HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 6px;
+                    if Prefs.sync-spinning: Rectangle {
+                        width: 11px;
+                        Spinner { y: (parent.height - self.height) / 2; size: 11px; }
+                    }
+                    if !Prefs.sync-spinning: Rectangle {
+                        width: 7px;
+                        StatusDot { y: (parent.height - self.height) / 2; tone: Prefs.sync-tone; }
+                    }
+                    Text { text: Prefs.sync-label; color: Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
+                }
+                sync-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Sync: " + Prefs.sync-label;
+                    clicked => { Prefs.sync-open(); }
+                }
+            }
         }
         if root.tools-visible && root.show-theme-toggle: Rectangle {
             width: 30px;

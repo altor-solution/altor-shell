@@ -10,9 +10,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 /// File name of the local database inside the app data directory.
 pub const DB_FILE_NAME: &str = "altor.db";
+
+const META_LAST_PULLED_REV: &str = "last_pulled_rev";
+const META_PENDING_VAULT: &str = "pending_vault";
 
 /// Schema version written to `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 1;
@@ -96,7 +100,7 @@ pub struct RawRow {
 }
 
 /// The single `vault` row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRow {
     pub vault_id: String,
     pub salt: Vec<u8>,
@@ -106,6 +110,19 @@ pub struct VaultRow {
     pub key_check: Vec<u8>,
     pub updated_at: i64,
     pub dirty: bool,
+}
+
+/// What [`Store::apply_remote`] did with a row from the sync server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// The remote version replaced (or created) the local row.
+    Applied,
+    /// The remote row is the version already held; only its revision was recorded.
+    Unchanged,
+    /// The local unpushed edit is newer and was kept; it now builds on the remote revision.
+    KeptLocal,
+    /// Older than the synced local version: a replayed or rolled-back row. Nothing written.
+    Replay,
 }
 
 /// Handle to the local database. Cheap to clone; all clones share one connection.
@@ -323,6 +340,172 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Applies a verified row from the sync server, last-write-wins by `updated_at`, in one
+    /// transaction so a local write cannot land between the comparison and the write. A clean
+    /// local row older than `r` is replaced; a clean local row newer than `r` means the server
+    /// sent an old version, which is refused. An unpushed local edit survives only when strictly
+    /// newer; on a tie the server's version wins.
+    pub fn apply_remote(&self, r: &RawRow) -> StoreResult<ApplyOutcome> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let local = tx
+            .query_row(
+                &format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = ?1"),
+                params![r.id],
+                read_item,
+            )
+            .optional()?;
+        let outcome = match &local {
+            Some(l) if l.updated_at > r.updated_at && l.dirty => {
+                tx.execute("UPDATE items SET rev = ?2 WHERE id = ?1", params![r.id, r.rev])?;
+                ApplyOutcome::KeptLocal
+            }
+            Some(l) if l.updated_at > r.updated_at => ApplyOutcome::Replay,
+            Some(l)
+                if !l.dirty
+                    && l.updated_at == r.updated_at
+                    && l.kind == r.kind
+                    && l.deleted == r.deleted
+                    && l.ciphertext == r.ciphertext =>
+            {
+                tx.execute("UPDATE items SET rev = ?2 WHERE id = ?1", params![r.id, r.rev])?;
+                ApplyOutcome::Unchanged
+            }
+            _ => {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO items ({ITEM_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) \
+                         ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, rev = excluded.rev, \
+                         ciphertext = excluded.ciphertext, deleted = excluded.deleted, \
+                         updated_at = excluded.updated_at, dirty = 0"
+                    ),
+                    params![
+                        r.id,
+                        r.kind,
+                        r.rev,
+                        r.ciphertext,
+                        r.deleted as i64,
+                        r.updated_at
+                    ],
+                )?;
+                ApplyOutcome::Applied
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Records that the version of `id` stamped `pushed_updated_at` is stored on the server at
+    /// `rev`. The revision is always kept, so the next push builds on it; the dirty flag clears
+    /// only if the row was not edited again while the push was in flight.
+    pub fn mark_synced(&self, id: &str, rev: i64, pushed_updated_at: i64) -> StoreResult<()> {
+        self.conn().execute(
+            "UPDATE items SET rev = ?2, \
+             dirty = CASE WHEN updated_at = ?3 THEN 0 ELSE 1 END WHERE id = ?1",
+            params![id, rev, pushed_updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// Points a row at the server revision its next push must replace.
+    pub fn set_base_rev(&self, id: &str, rev: i64) -> StoreResult<()> {
+        self.conn().execute(
+            "UPDATE items SET rev = ?2 WHERE id = ?1",
+            params![id, rev],
+        )?;
+        Ok(())
+    }
+
+    /// Highest server revision pulled so far; 0 before the first pull.
+    pub fn last_pulled_rev(&self) -> StoreResult<i64> {
+        Ok(self
+            .meta(META_LAST_PULLED_REV)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn set_last_pulled_rev(&self, rev: i64) -> StoreResult<()> {
+        self.set_meta(META_LAST_PULLED_REV, &rev.to_string())
+    }
+
+    /// A newer vault row received from the server and not yet adopted.
+    pub fn pending_vault(&self) -> StoreResult<Option<VaultRow>> {
+        Ok(self
+            .meta(META_PENDING_VAULT)?
+            .and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
+    /// Queues `pending`, but only while the local vault row is still the clean one stamped
+    /// `snapshot_updated_at`. Otherwise a local password change won the race and any queued row
+    /// is dropped. Returns whether it was queued.
+    pub fn set_pending_vault(&self, pending: &VaultRow, snapshot_updated_at: i64) -> StoreResult<bool> {
+        let json = serde_json::to_string(pending).expect("VaultRow serializes");
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let queued = vault_unchanged_since(&tx, snapshot_updated_at)?;
+        if queued {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![META_PENDING_VAULT, json],
+            )?;
+        } else {
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
+        }
+        tx.commit()?;
+        Ok(queued)
+    }
+
+    /// Replaces the vault row with the queued `pending` row (stored clean), under the same
+    /// condition as [`Store::set_pending_vault`] and only if `pending` is still what is queued.
+    /// Returns whether it was promoted.
+    pub fn promote_pending_vault(&self, pending: &VaultRow, snapshot_updated_at: i64) -> StoreResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let queued: Option<VaultRow> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_PENDING_VAULT],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|json| serde_json::from_str(&json).ok());
+        if queued.as_ref() != Some(pending) || !vault_unchanged_since(&tx, snapshot_updated_at)? {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM vault", [])?;
+        tx.execute(
+            "INSERT INTO vault (vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            params![
+                pending.vault_id,
+                pending.salt,
+                pending.kdf_params,
+                pending.wrapped_key,
+                pending.key_check,
+                pending.updated_at
+            ],
+        )?;
+        tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn discard_pending_vault(&self) -> StoreResult<()> {
+        self.conn()
+            .execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
+        Ok(())
+    }
+}
+
+/// Whether the vault row is still the clean one stamped `updated_at`.
+fn vault_unchanged_since(conn: &Connection, updated_at: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM vault WHERE updated_at = ?1 AND dirty = 0)",
+        params![updated_at],
+        |r| r.get(0),
+    )
 }
 
 #[cfg(test)]

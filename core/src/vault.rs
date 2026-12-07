@@ -533,15 +533,14 @@ impl Vault {
     }
 
     /// Unlocks with the master password. KDF params are read from the vault row and bounds
-    /// checked before Argon2 runs.
+    /// checked before Argon2 runs. A password the vault row rejects is tried on the vault row
+    /// queued by sync (password changed on another device); see [`unlock_pending`].
     pub fn unlock(store: Store, password: &str) -> Result<UnlockedVault, VaultError> {
         let row = store.vault_row()?.ok_or(VaultError::NoVault)?;
-        let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
-        let kek = derive_kek(password, &row.salt, &params)?;
-        let key = unwrap_key(&kek, &row)?;
-        if !key_check_matches(&key, &row) {
-            return Err(VaultError::CorruptVaultRow);
-        }
+        let key = match open_vault_row(&row, password) {
+            Err(VaultError::WrongPassword) => unlock_pending(&store, &row, password)?,
+            other => other?,
+        };
         UnlockedVault::load(store, row.vault_id, key)
     }
 
@@ -572,6 +571,63 @@ fn key_check_matches(key: &[u8; KEY_LEN], row: &VaultRow) -> bool {
         .is_some_and(|p| p.as_slice() == KEY_CHECK_PLAINTEXT)
 }
 
+/// The vault key `row` wraps under `password`. KDF params are bounds checked before Argon2 runs;
+/// nothing is written.
+pub fn open_vault_row(row: &VaultRow, password: &str) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
+    let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
+    let kek = derive_kek(password, &row.salt, &params)?;
+    let key = unwrap_key(&kek, row)?;
+    if !key_check_matches(&key, row) {
+        return Err(VaultError::CorruptVaultRow);
+    }
+    Ok(key)
+}
+
+/// Checks a vault row received from the sync server against the vault key this device holds:
+/// KDF params within bounds, a wrapped key of the right size, and a key check that opens under
+/// `key`. Runs no KDF, so a hostile document costs nothing to reject.
+pub fn verify_vault_row(key: &[u8; KEY_LEN], row: &VaultRow) -> Result<(), VaultError> {
+    KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
+    if row.wrapped_key.len() != NONCE_LEN + KEY_LEN + TAG_LEN {
+        return Err(VaultError::CorruptVaultRow);
+    }
+    if !key_check_matches(key, row) {
+        return Err(VaultError::WrongKey);
+    }
+    Ok(())
+}
+
+/// Adopts the vault row queued by sync when `password` opens it and the key inside is this
+/// vault's key: it must open the current row's key check, which only the current vault key
+/// does. A queued row that opens to another key, or is malformed, is discarded; one the password
+/// simply does not open stays queued. Promotion is skipped if the local row changed meanwhile.
+fn unlock_pending(
+    store: &Store,
+    current: &VaultRow,
+    password: &str,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
+    let Some(pending) = store.pending_vault()? else {
+        return Err(VaultError::WrongPassword);
+    };
+    let key = match open_vault_row(&pending, password) {
+        Ok(key) => key,
+        Err(VaultError::WrongPassword) => return Err(VaultError::WrongPassword),
+        Err(VaultError::Store(e)) => return Err(VaultError::Store(e)),
+        Err(_) => {
+            store.discard_pending_vault()?;
+            return Err(VaultError::WrongPassword);
+        }
+    };
+    if pending.vault_id != current.vault_id || !key_check_matches(&key, current) {
+        store.discard_pending_vault()?;
+        return Err(VaultError::WrongPassword);
+    }
+    if !store.promote_pending_vault(&pending, current.updated_at)? {
+        return Err(VaultError::WrongPassword);
+    }
+    Ok(key)
+}
+
 /// What `delete_group` re-parented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeleteGroupOutcome {
@@ -587,6 +643,30 @@ pub struct UnlockedVault {
     key: Zeroizing<[u8; KEY_LEN]>,
     slots: BTreeMap<String, Slot>,
     now_ms: fn() -> i64,
+    on_change: Option<ChangeListener>,
+}
+
+/// Called after every local write, e.g. to wake the sync engine.
+pub type ChangeListener = Box<dyn Fn() + Send + Sync>;
+
+/// Decrypts one stored row into its in-memory slot.
+fn slot_from_row(key: &[u8; KEY_LEN], row: &RawRow) -> Slot {
+    let state = match open_row(key, row) {
+        Err(_) => SlotState::Corrupt,
+        Ok(_) if row.deleted => SlotState::Tombstone,
+        Ok(plain) => match ItemData::decode(&row.kind, &plain) {
+            Some(data) => SlotState::Live(Item {
+                id: row.id.clone(),
+                data,
+            }),
+            None => SlotState::Opaque,
+        },
+    };
+    Slot {
+        rev: row.rev,
+        updated_at: row.updated_at,
+        state,
+    }
 }
 
 impl fmt::Debug for UnlockedVault {
@@ -605,25 +685,8 @@ impl UnlockedVault {
     ) -> Result<UnlockedVault, VaultError> {
         let mut slots = BTreeMap::new();
         for row in store.rows()? {
-            let state = match open_row(&key, &row) {
-                Err(_) => SlotState::Corrupt,
-                Ok(_) if row.deleted => SlotState::Tombstone,
-                Ok(plain) => match ItemData::decode(&row.kind, &plain) {
-                    Some(data) => SlotState::Live(Item {
-                        id: row.id.clone(),
-                        data,
-                    }),
-                    None => SlotState::Opaque,
-                },
-            };
-            slots.insert(
-                row.id,
-                Slot {
-                    rev: row.rev,
-                    updated_at: row.updated_at,
-                    state,
-                },
-            );
+            let slot = slot_from_row(&key, &row);
+            slots.insert(row.id, slot);
         }
         Ok(UnlockedVault {
             store,
@@ -631,7 +694,43 @@ impl UnlockedVault {
             key,
             slots,
             now_ms: now_unix_ms,
+            on_change: None,
         })
+    }
+
+    /// Re-reads the given items from the store after sync changed them; only those rows are
+    /// decrypted again.
+    pub fn reload(&mut self, ids: &[String]) -> Result<(), VaultError> {
+        for id in ids {
+            match self.store.row(id)? {
+                Some(row) => {
+                    let slot = slot_from_row(&self.key, &row);
+                    self.slots.insert(row.id, slot);
+                }
+                None => {
+                    self.slots.remove(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers the callback run after every local write (`None` removes it).
+    pub fn set_change_listener(&mut self, listener: Option<ChangeListener>) {
+        self.on_change = listener;
+    }
+
+    fn changed(&self) {
+        if let Some(listener) = &self.on_change {
+            listener();
+        }
+    }
+
+    /// Replaces the clock that stamps `updated_at` on new writes (Unix milliseconds). Only for
+    /// deterministic tests; the app always uses the system clock.
+    #[doc(hidden)]
+    pub fn set_clock(&mut self, now: fn() -> i64) {
+        self.now_ms = now;
     }
 
     pub fn vault_id(&self) -> &str {
@@ -699,6 +798,7 @@ impl UnlockedVault {
             dirty: true,
         };
         self.store.put_row(&row)?;
+        self.changed();
         Ok((rev, updated_at))
     }
 
@@ -879,6 +979,7 @@ impl UnlockedVault {
             ..row
         };
         self.store.put_vault_row(&updated)?;
+        self.changed();
         Ok(())
     }
 }
@@ -900,12 +1001,6 @@ mod tests {
                 p: 1,
                 ..KdfParams::default()
             }
-        }
-    }
-
-    impl UnlockedVault {
-        fn set_clock(&mut self, now: fn() -> i64) {
-            self.now_ms = now;
         }
     }
 

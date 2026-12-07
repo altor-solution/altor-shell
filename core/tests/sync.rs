@@ -1,0 +1,879 @@
+//! Sync rules end to end: real altor-server processes on 127.0.0.1, real client stores.
+
+use std::future::Future;
+use std::net::TcpListener as StdListener;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use altor_shell_core::store::{RawRow, Store, db_path};
+use altor_shell_core::sync::{
+    SyncClient, SyncConfig, SyncEngine, SyncError, SyncEvent, SyncReport, SyncStatus, backup_path,
+    bootstrap, bootstrap_path, bootstrap_replacing, validate_url,
+};
+use altor_shell_core::vault::{
+    AuthMethod, Host, Item, ItemData, KdfParams, UnlockedVault, Vault, VaultError,
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use zeroize::Zeroizing;
+
+const PW: &str = "correct horse battery staple";
+
+/// Cheap Argon2id params so tests stay fast.
+fn cheap() -> KdfParams {
+    KdfParams { m: 64, t: 1, p: 1, ..KdfParams::default() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server process
+
+/// Builds the real `altor-server` binary once per test run (a no-op when it is up to date) and
+/// returns its path as cargo reports it.
+fn server_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let out = Command::new(env!("CARGO"))
+            .args(["build", "--locked", "--message-format=json", "-p", "altor-server", "--bin", "altor-server"])
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("run cargo build for altor-server");
+        assert!(out.status.success(), "building altor-server failed");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|msg| msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "altor-server")
+            .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+            .expect("cargo reported no altor-server executable")
+    })
+}
+
+fn free_port() -> u16 {
+    StdListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+struct Server {
+    child: Option<Child>,
+    port: u16,
+    token: String,
+    dir: TempDir,
+}
+
+impl Server {
+    async fn start() -> Server {
+        let dir = TempDir::new().unwrap();
+        let out = Command::new(server_bin())
+            .args(["init", "--data"])
+            .arg(dir.path().join("server.db"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let token = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let mut server = Server { child: None, port: 0, token, dir };
+        server.run().await;
+        server
+    }
+
+    /// Starts the process on a fresh port over the same database.
+    async fn run(&mut self) {
+        self.port = free_port();
+        let child = Command::new(server_bin())
+            .args(["serve", "--bind", "127.0.0.1", "--port", &self.port.to_string(), "--data"])
+            .arg(self.db_path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.child = Some(child);
+        let health = format!("http://127.0.0.1:{}/v1/health", self.port);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if reqwest::get(&health).await.is_ok_and(|r| r.status().is_success()) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "altor-server did not come up");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.dir.path().join("server.db")
+    }
+
+    fn cfg(&self) -> SyncConfig {
+        self.cfg_via(self.port)
+    }
+
+    fn cfg_via(&self, port: u16) -> SyncConfig {
+        SyncConfig { url: format!("http://127.0.0.1:{port}"), token: self.token.clone() }
+    }
+
+    /// Direct access to the server's database, as a compromised server would have.
+    fn sql(&self) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(self.db_path()).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn
+    }
+
+    fn item_count(&self) -> i64 {
+        self.sql().query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap()
+    }
+
+    fn max_rev(&self) -> i64 {
+        self.sql().query_row("SELECT COALESCE(MAX(rev), 0) FROM items", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Rewrites a stored item and gives it the next revision, so clients pull it.
+    fn tamper_item(&self, id: &str, set: &str) {
+        let conn = self.sql();
+        let current: String = conn.query_row("SELECT value FROM meta WHERE key = 'rev'", [], |r| r.get(0)).unwrap();
+        let rev = current.parse::<i64>().unwrap() + 1;
+        conn.execute(&format!("UPDATE items SET {set}, rev = ?1 WHERE id = ?2"), rusqlite::params![rev, id]).unwrap();
+        conn.execute("UPDATE meta SET value = ?1 WHERE key = 'rev'", [rev.to_string()]).unwrap();
+    }
+
+    /// Every byte the server keeps on disk.
+    fn raw_bytes(&self) -> Vec<u8> {
+        let mut all = Vec::new();
+        for suffix in ["", "-wal"] {
+            let mut name = self.db_path().into_os_string();
+            name.push(suffix);
+            if let Ok(bytes) = std::fs::read(PathBuf::from(name)) {
+                all.extend(bytes);
+            }
+        }
+        all
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Interposing proxy: lets a test act while a request is in flight, or cut the connection.
+
+type Hook = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+struct Proxy {
+    port: u16,
+    upstream: Arc<Mutex<Option<u16>>>,
+    hook: Arc<Mutex<Option<Hook>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Proxy {
+    async fn start(upstream: u16) -> Proxy {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = Arc::new(Mutex::new(Some(upstream)));
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
+        let (up, hk) = (upstream.clone(), hook.clone());
+        let task = tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                tokio::spawn(relay(conn, up.clone(), hk.clone()));
+            }
+        });
+        Proxy { port, upstream, hook, task }
+    }
+
+    fn set_upstream(&self, port: Option<u16>) {
+        *self.upstream.lock().unwrap() = port;
+    }
+
+    /// Runs `hook` on each request line before it is forwarded; `false` cuts the connection.
+    fn set_hook(&self, hook: Option<Hook>) {
+        *self.hook.lock().unwrap() = hook;
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn relay(client: TcpStream, upstream: Arc<Mutex<Option<u16>>>, hook: Arc<Mutex<Option<Hook>>>) {
+    let Some(port) = *upstream.lock().unwrap() else { return };
+    let Ok(server) = TcpStream::connect(("127.0.0.1", port)).await else { return };
+    let (mut cr, mut cw) = client.into_split();
+    let (mut sr, mut sw) = server.into_split();
+    let back = tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut sr, &mut cw).await;
+    });
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match cr.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let chunk = &buf[..n];
+        if [&b"GET "[..], b"POST ", b"PUT "].iter().any(|m| chunk.starts_with(m)) {
+            let line = String::from_utf8_lossy(chunk).lines().next().unwrap_or_default().to_owned();
+            let current = hook.lock().unwrap().clone();
+            if let Some(h) = current
+                && !h(line).await
+            {
+                back.abort();
+                return;
+            }
+        }
+        if sw.write_all(chunk).await.is_err() {
+            break;
+        }
+    }
+    let _ = sw.shutdown().await;
+    let _ = back.await;
+}
+
+/// A hook that runs `action` the first time a request line contains `needle`.
+fn once_on(needle: &'static str, action: impl FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + 'static) -> Hook {
+    let action = Arc::new(Mutex::new(Some(action)));
+    Arc::new(move |line: String| {
+        let action = action.clone();
+        Box::pin(async move {
+            if line.contains(needle) {
+                let taken = action.lock().unwrap().take();
+                if let Some(f) = taken {
+                    f().await;
+                }
+            }
+            true
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Devices
+
+struct Device {
+    dir: TempDir,
+    vault: Arc<Mutex<UnlockedVault>>,
+    key: Arc<Zeroizing<[u8; 32]>>,
+    store: Store,
+    client: SyncClient,
+}
+
+impl Device {
+    fn open(dir: TempDir, vault: UnlockedVault, cfg: &SyncConfig) -> Device {
+        let key = Arc::new(vault.export_key());
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        Device { dir, vault: Arc::new(Mutex::new(vault)), key, store, client: SyncClient::new(cfg).unwrap() }
+    }
+
+    /// A device with a brand-new vault.
+    fn create(cfg: &SyncConfig) -> Device {
+        let dir = TempDir::new().unwrap();
+        let vault = Vault::create(Store::open(&db_path(dir.path())).unwrap(), PW, cheap()).unwrap();
+        Device::open(dir, vault, cfg)
+    }
+
+    /// A second device set up from the vault on the server.
+    async fn join(cfg: &SyncConfig) -> Device {
+        let dir = TempDir::new().unwrap();
+        bootstrap(cfg, PW, &db_path(dir.path())).await.unwrap();
+        let vault = Vault::unlock(Store::open(&db_path(dir.path())).unwrap(), PW).unwrap();
+        Device::open(dir, vault, cfg)
+    }
+
+    fn path(&self) -> PathBuf {
+        db_path(self.dir.path())
+    }
+
+    async fn sync(&self) -> Result<SyncReport, SyncError> {
+        let report = self.client.sync(&self.store, &self.key).await?;
+        self.vault.lock().unwrap().reload(&report.changed).unwrap();
+        Ok(report)
+    }
+
+    async fn sync_ok(&self) -> SyncReport {
+        let report = self.sync().await.unwrap();
+        assert!(matches!(report.status(), SyncStatus::Synced(_)), "{report:?}");
+        report
+    }
+
+    fn put(&self, item: &Item) {
+        self.vault.lock().unwrap().put(item.clone()).unwrap();
+    }
+
+    fn get(&self, id: &str) -> Option<Item> {
+        self.vault.lock().unwrap().get(id).unwrap().cloned()
+    }
+
+    fn set_clock(&self, now: fn() -> i64) {
+        self.vault.lock().unwrap().set_clock(now);
+    }
+
+    fn row(&self, id: &str) -> RawRow {
+        self.store.row(id).unwrap().unwrap()
+    }
+
+    fn dirty_count(&self) -> usize {
+        self.store.dirty_rows().unwrap().len()
+    }
+}
+
+fn host(label: &str) -> Item {
+    Item::new(ItemData::Host(Host {
+        label: label.into(),
+        address: format!("{label}.example.com"),
+        port: 22,
+        user: "root".into(),
+        auth: AuthMethod::Password,
+        password: Zeroizing::new("s3cret".into()),
+        ..Host::default()
+    }))
+}
+
+fn relabel(item: &Item, label: &str) -> Item {
+    let mut item = item.clone();
+    if let ItemData::Host(h) = &mut item.data {
+        h.label = label.into();
+    }
+    item
+}
+
+fn label(item: Option<Item>) -> Option<String> {
+    item.map(|i| match i.data {
+        ItemData::Host(h) => h.label,
+        _ => panic!("not a host"),
+    })
+}
+
+/// A device with one item, synced, and a second device joined after it.
+async fn pair_with_item(server: &Server) -> (Device, Device, Item) {
+    let a = Device::create(&server.cfg());
+    let x = host("x");
+    a.put(&x);
+    a.sync_ok().await;
+    let b = Device::join(&server.cfg()).await;
+    assert_eq!(b.get(&x.id), Some(x.clone()));
+    (a, b, x)
+}
+
+async fn wait_status(events: &Receiver<SyncEvent>, want: impl Fn(&SyncStatus) -> bool) -> SyncStatus {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        while let Ok(event) = events.try_recv() {
+            if let SyncEvent::Status(s) = event
+                && want(&s)
+            {
+                return s;
+            }
+        }
+        assert!(Instant::now() < deadline, "status not reached");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rules
+
+#[tokio::test(flavor = "multi_thread")]
+async fn item_created_on_one_device_appears_identical_on_the_other() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    a.sync_ok().await;
+    let b = Device::join(&server.cfg()).await;
+
+    let x = host("web");
+    a.put(&x);
+    a.sync_ok().await;
+    let report = b.sync_ok().await;
+    assert_eq!(report.changed, vec![x.id.clone()]);
+    assert_eq!(b.get(&x.id), Some(x));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_offline_edits_converge_on_the_later_one_in_any_sync_order() {
+    for a_first in [true, false] {
+        let server = Server::start().await;
+        let (a, b, x) = pair_with_item(&server).await;
+        a.set_clock(|| 4_000_000_000_000);
+        b.set_clock(|| 4_000_000_000_500);
+        a.put(&relabel(&x, "from-a"));
+        b.put(&relabel(&x, "from-b"));
+
+        let (first, second) = if a_first { (&a, &b) } else { (&b, &a) };
+        first.sync_ok().await;
+        second.sync_ok().await;
+        first.sync_ok().await;
+
+        assert_eq!(label(a.get(&x.id)).as_deref(), Some("from-b"), "a_first={a_first}");
+        assert_eq!(label(b.get(&x.id)).as_deref(), Some("from-b"), "a_first={a_first}");
+        assert_eq!((a.dirty_count(), b.dirty_count()), (0, 0));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_timestamps_converge_on_the_server_version_without_ping_pong() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    a.set_clock(|| 4_000_000_000_000);
+    b.set_clock(|| 4_000_000_000_000);
+    a.put(&relabel(&x, "from-a"));
+    b.put(&relabel(&x, "from-b"));
+    assert_eq!(a.row(&x.id).updated_at, b.row(&x.id).updated_at);
+
+    a.sync_ok().await;
+    b.sync_ok().await;
+    let settled_rev = server.max_rev();
+    for _ in 0..3 {
+        a.sync_ok().await;
+        b.sync_ok().await;
+    }
+    assert_eq!(server.max_rev(), settled_rev, "rows kept bouncing");
+    assert_eq!(label(a.get(&x.id)).as_deref(), Some("from-a"));
+    assert_eq!(label(b.get(&x.id)).as_deref(), Some("from-a"));
+    assert_eq!((a.dirty_count(), b.dirty_count()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_conflict_with_newer_local_edit_is_resolved_and_stored_in_the_same_cycle() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    let proxy = Proxy::start(server.port).await;
+    let b = Device { client: SyncClient::new(&server.cfg_via(proxy.port)).unwrap(), ..b };
+    a.set_clock(|| 4_000_000_000_000);
+    b.set_clock(|| 4_000_000_000_500);
+    a.put(&relabel(&x, "older-a"));
+    b.put(&relabel(&x, "newer-b"));
+
+    // A's older edit reaches the server between B's pull and B's push.
+    let a = Arc::new(a);
+    let a2 = a.clone();
+    proxy.set_hook(Some(once_on("POST /v1/items", move || {
+        Box::pin(async move {
+            a2.sync_ok().await;
+        })
+    })));
+    let rev_before = server.max_rev();
+    b.sync_ok().await;
+    assert_eq!(b.dirty_count(), 0);
+    assert_eq!(server.max_rev(), rev_before + 2, "A's push, then B's re-push");
+
+    a.sync_ok().await;
+    assert_eq!(label(a.get(&x.id)).as_deref(), Some("newer-b"));
+    assert_eq!(label(b.get(&x.id)).as_deref(), Some("newer-b"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_versus_edit_is_decided_by_which_happened_later() {
+    // Delete is later: the tombstone wins on both.
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    b.set_clock(|| 4_000_000_000_000);
+    a.set_clock(|| 4_000_000_000_500);
+    b.put(&relabel(&x, "edited"));
+    a.vault.lock().unwrap().delete(&x.id).unwrap();
+    a.sync_ok().await;
+    b.sync_ok().await;
+    a.sync_ok().await;
+    assert_eq!(a.get(&x.id), None);
+    assert_eq!(b.get(&x.id), None);
+
+    // Edit is later: the item comes back on both.
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    a.set_clock(|| 4_000_000_000_000);
+    b.set_clock(|| 4_000_000_000_500);
+    a.vault.lock().unwrap().delete(&x.id).unwrap();
+    b.put(&relabel(&x, "restored"));
+    a.sync_ok().await;
+    b.sync_ok().await;
+    a.sync_ok().await;
+    assert_eq!(label(a.get(&x.id)).as_deref(), Some("restored"));
+    assert_eq!(label(b.get(&x.id)).as_deref(), Some("restored"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_edits_stay_dirty_and_upload_once_the_server_is_back() {
+    let mut server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    a.sync_ok().await;
+    let proxy = Proxy::start(server.port).await;
+    let (engine, events) = SyncEngine::start(
+        &tokio::runtime::Handle::current(),
+        &server.cfg_via(proxy.port),
+        a.store.clone(),
+        a.key.clone(),
+    )
+    .unwrap();
+    wait_status(&events, |s| matches!(s, SyncStatus::Synced(_))).await;
+
+    server.stop();
+    proxy.set_upstream(None);
+    let x = host("made-offline");
+    a.put(&x);
+    engine.sync_now();
+    wait_status(&events, |s| *s == SyncStatus::Offline).await;
+    assert_eq!(a.dirty_count(), 1);
+    assert_eq!(a.row(&x.id).rev, 0);
+
+    // The server comes back; the engine retries by itself.
+    server.run().await;
+    proxy.set_upstream(Some(server.port));
+    wait_status(&events, |s| matches!(s, SyncStatus::Synced(_))).await;
+    assert_eq!(a.dirty_count(), 0);
+    drop(engine);
+
+    let b = Device::join(&server.cfg()).await;
+    assert_eq!(b.get(&x.id), Some(x));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_database_never_holds_plaintext() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    let mut secret = host("prod");
+    if let ItemData::Host(h) = &mut secret.data {
+        h.address = "secret-host.example".into();
+        h.password = Zeroizing::new("hunter2-xyz".into());
+    }
+    a.put(&secret);
+    a.sync_ok().await;
+    assert_eq!(server.item_count(), 1);
+
+    let raw = server.raw_bytes();
+    for needle in [&b"secret-host.example"[..], b"hunter2-xyz"] {
+        assert!(!raw.windows(needle.len()).any(|w| w == needle), "{}", String::from_utf8_lossy(needle));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn second_device_bootstrap_needs_the_right_password_and_copies_the_vault() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    for label in ["one", "two", "three"] {
+        a.put(&host(label));
+    }
+    a.sync_ok().await;
+
+    let dir = TempDir::new().unwrap();
+    let target = db_path(dir.path());
+    let err = bootstrap(&server.cfg(), "wrong password", &target).await.unwrap_err();
+    assert!(matches!(err, SyncError::Vault(VaultError::WrongPassword)), "{err:?}");
+    assert!(!target.exists());
+    assert!(!bootstrap_path(&target).exists());
+
+    bootstrap(&server.cfg(), PW, &target).await.unwrap();
+    let b = Vault::unlock(Store::open(&target).unwrap(), PW).unwrap();
+    let a_items: Vec<Item> = a.vault.lock().unwrap().items().cloned().collect();
+    let b_items: Vec<Item> = b.items().cloned().collect();
+    assert_eq!(a_items.len(), 3);
+    assert_eq!(b_items, a_items);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn password_change_on_one_device_is_adopted_by_the_other_at_unlock() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    a.vault.lock().unwrap().change_password(PW, "new password").unwrap();
+    a.sync_ok().await;
+    let report = b.sync_ok().await;
+    assert!(report.vault_pending);
+
+    let b_path = b.path();
+    drop(b);
+    // Not promoted yet: the old password still opens this device.
+    drop(Vault::unlock(Store::open(&b_path).unwrap(), PW).unwrap());
+    let v = Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap();
+    assert_eq!(v.get(&x.id).unwrap(), Some(&x));
+    drop(v);
+    let err = Vault::unlock(Store::open(&b_path).unwrap(), PW).unwrap_err();
+    assert!(matches!(err, VaultError::WrongPassword), "{err:?}");
+
+    // Promoted row equals the server's; the next cycle has nothing to do.
+    let v = Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap();
+    let key = Arc::new(v.export_key());
+    let store = Store::open(&b_path).unwrap();
+    let report = SyncClient::new(&server.cfg()).unwrap().sync(&store, &key).await.unwrap();
+    assert!(!report.vault_pending && !report.vault_doc_rejected, "{report:?}");
+    assert!(store.pending_vault().unwrap().is_none());
+}
+
+#[test]
+fn sync_url_must_be_https_except_on_loopback() {
+    assert!(validate_url("http://example.com").is_err());
+    assert!(validate_url("http://10.0.0.5:1234").is_err());
+    assert!(validate_url("ftp://example.com").is_err());
+    assert!(validate_url("not a url").is_err());
+    assert!(validate_url("https://example.com").is_ok());
+    assert!(validate_url("http://127.0.0.1:1234").is_ok());
+    assert!(validate_url("http://localhost:1234").is_ok());
+    assert!(validate_url("http://[::1]:1234").is_ok());
+    assert!(SyncClient::new(&SyncConfig { url: "http://example.com".into(), token: "t".into() }).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn device_with_another_vault_aborts_before_moving_any_item() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    a.put(&host("a-item"));
+    a.sync_ok().await;
+
+    let b = Device::create(&server.cfg());
+    b.put(&host("b-item"));
+    let b_rows = b.store.rows().unwrap();
+    let server_items = server.item_count();
+
+    let (engine, events) =
+        SyncEngine::start(&tokio::runtime::Handle::current(), &server.cfg(), b.store.clone(), b.key.clone()).unwrap();
+    let status = wait_status(&events, |s| matches!(s, SyncStatus::Error(_) | SyncStatus::Synced(_))).await;
+    drop(engine);
+    assert_eq!(status, SyncStatus::Error("server holds a different vault".into()));
+    assert_eq!(server.item_count(), server_items);
+    assert_eq!(b.store.rows().unwrap(), b_rows);
+    assert_eq!(b.store.last_pulled_rev().unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_saved_while_its_previous_version_is_pushed_stays_dirty_and_syncs_next() {
+    let server = Server::start().await;
+    let (other, b, x) = pair_with_item(&server).await;
+    let proxy = Proxy::start(server.port).await;
+    let b = Device { client: SyncClient::new(&server.cfg_via(proxy.port)).unwrap(), ..b };
+    b.put(&relabel(&x, "v2"));
+
+    let vault = b.vault.clone();
+    let v3 = relabel(&x, "v3");
+    proxy.set_hook(Some(once_on("POST /v1/items", move || {
+        Box::pin(async move {
+            vault.lock().unwrap().put(v3).unwrap();
+        })
+    })));
+    b.sync_ok().await;
+    let row = b.row(&x.id);
+    assert!(row.dirty, "the edit made during the push must stay dirty");
+    assert_eq!(label(b.get(&x.id)).as_deref(), Some("v3"));
+    assert_eq!(row.rev, server.max_rev(), "the pushed version's revision is kept");
+
+    b.sync_ok().await;
+    assert_eq!(b.dirty_count(), 0);
+    other.sync_ok().await;
+    assert_eq!(label(other.get(&x.id)).as_deref(), Some("v3"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_tombstones_from_the_server_are_rejected() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    let y = host("y");
+    a.put(&y);
+    a.sync_ok().await;
+    b.sync_ok().await;
+
+    server.tamper_item(&x.id, "deleted = 1");
+    server.tamper_item(&y.id, "deleted = 1, ciphertext = ''");
+    let report = b.sync().await.unwrap();
+    assert_eq!(report.rejected, 2);
+    assert_eq!(report.status(), SyncStatus::Error("2 items failed verification".into()));
+    assert_eq!(b.get(&x.id), Some(x.clone()));
+    assert_eq!(b.get(&y.id), Some(y.clone()));
+    assert!(!b.row(&x.id).deleted && !b.row(&y.id).deleted);
+
+    // Rejected rows are not retried: the next cycle is clean.
+    b.sync_ok().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_shifted_timestamp_is_rejected_and_later_local_edits_still_win() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    server.tamper_item(&x.id, "updated_at = 9000000000000000");
+    let report = b.sync().await.unwrap();
+    assert_eq!(report.rejected, 1);
+    assert_eq!(b.get(&x.id), Some(x.clone()));
+
+    b.put(&relabel(&x, "after-tamper"));
+    b.sync().await.unwrap();
+    assert_eq!(b.dirty_count(), 0);
+    a.sync().await.unwrap();
+    assert_eq!(label(a.get(&x.id)).as_deref(), Some("after-tamper"));
+    assert_eq!(label(b.get(&x.id)).as_deref(), Some("after-tamper"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_older_ciphertext_is_rejected() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    let (old_ct, old_at): (String, i64) = server
+        .sql()
+        .query_row("SELECT ciphertext, updated_at FROM items WHERE id = ?1", [&x.id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    a.put(&relabel(&x, "v2"));
+    a.sync_ok().await;
+    b.sync_ok().await;
+    assert_eq!(label(b.get(&x.id)).as_deref(), Some("v2"));
+
+    server.tamper_item(&x.id, &format!("ciphertext = '{old_ct}', updated_at = {old_at}"));
+    let report = b.sync().await.unwrap();
+    assert_eq!(report.rejected, 1);
+    assert_eq!(label(b.get(&x.id)).as_deref(), Some("v2"));
+    assert!(!b.row(&x.id).dirty);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_vault_doc_that_fails_verification_is_not_adopted() {
+    let server = Server::start().await;
+    let (_a, b, _x) = pair_with_item(&server).await;
+    let other = Server::start().await;
+    let stranger = Device::create(&other.cfg());
+    stranger.sync_ok().await;
+    let foreign_check: String = other.sql().query_row("SELECT key_check FROM vault", [], |r| r.get(0)).unwrap();
+    let original: (String, String, String, i64) = server
+        .sql()
+        .query_row("SELECT wrapped_key, key_check, kdf_params, updated_at FROM vault", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap();
+    let local_before = b.store.vault_row().unwrap();
+
+    let cases = [
+        "wrapped_key = 'Z2FyYmFnZQ=='".to_owned(),
+        format!("key_check = '{foreign_check}'"),
+        r#"kdf_params = '{"alg":"argon2id","m":4294967295,"t":10,"p":16,"v":19}'"#.to_owned(),
+    ];
+    for (n, set) in cases.iter().enumerate() {
+        let conn = server.sql();
+        conn.execute(
+            "UPDATE vault SET wrapped_key = ?1, key_check = ?2, kdf_params = ?3",
+            rusqlite::params![original.0, original.1, original.2],
+        )
+        .unwrap();
+        conn.execute(&format!("UPDATE vault SET {set}, updated_at = ?1"), [original.3 + 1000 * (n as i64 + 1)]).unwrap();
+
+        let started = Instant::now();
+        let report = b.sync().await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{set}");
+        assert_eq!(report.status(), SyncStatus::Error("server vault doc failed verification".into()), "{set}");
+        assert!(!report.vault_pending);
+        assert!(b.store.pending_vault().unwrap().is_none(), "{set}");
+        assert_eq!(b.store.vault_row().unwrap(), local_before, "{set}");
+    }
+    let b_path = b.path();
+    drop(b);
+    Vault::unlock(Store::open(&b_path).unwrap(), PW).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bootstrap_interrupted_by_the_server_leaves_no_database_and_can_be_retried() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    a.put(&host("one"));
+    a.sync_ok().await;
+    let proxy = Proxy::start(server.port).await;
+    let cfg = server.cfg_via(proxy.port);
+    let dir = TempDir::new().unwrap();
+    let target = db_path(dir.path());
+
+    // The server goes away once the vault document has been fetched.
+    proxy.set_hook(Some(Arc::new(|line: String| Box::pin(async move { !line.contains("/v1/items") }))));
+    let err = bootstrap(&cfg, PW, &target).await.unwrap_err();
+    assert!(matches!(err, SyncError::Offline(_)), "{err:?}");
+    assert!(!target.exists());
+    assert!(!bootstrap_path(&target).exists());
+
+    // A leftover from a killed run does not get in the way.
+    std::fs::write(bootstrap_path(&target), b"partial").unwrap();
+    proxy.set_hook(None);
+    bootstrap(&cfg, PW, &target).await.unwrap();
+    assert!(!bootstrap_path(&target).exists());
+    let b = Vault::unlock(Store::open(&target).unwrap(), PW).unwrap();
+    assert_eq!(b.items().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_this_device_vault_keeps_it_as_a_backup_and_leaves_the_server_untouched() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    a.put(&host("on-server"));
+    a.sync_ok().await;
+    let server_items = server.item_count();
+
+    // This device holds a vault of its own, with its own password.
+    let dir = TempDir::new().unwrap();
+    let target = db_path(dir.path());
+    let mine = host("only-here");
+    {
+        let mut local = Vault::create(Store::open(&target).unwrap(), "local password", cheap()).unwrap();
+        local.put(mine.clone()).unwrap();
+    }
+
+    // The server vault's password is checked before anything moves.
+    let err = bootstrap_replacing(&server.cfg(), "local password", &target).await.unwrap_err();
+    assert!(matches!(err, SyncError::Vault(VaultError::WrongPassword)), "{err:?}");
+    assert!(!backup_path(&target).exists());
+    assert!(!bootstrap_path(&target).exists());
+    let local = Vault::unlock(Store::open(&target).unwrap(), "local password").unwrap();
+    assert_eq!(local.get(&mine.id).unwrap(), Some(&mine));
+    drop(local);
+
+    bootstrap_replacing(&server.cfg(), PW, &target).await.unwrap();
+    assert!(!bootstrap_path(&target).exists());
+    let replaced = Vault::unlock(Store::open(&target).unwrap(), PW).unwrap();
+    let server_vault: Vec<Item> = a.vault.lock().unwrap().items().cloned().collect();
+    assert_eq!(replaced.items().cloned().collect::<Vec<_>>(), server_vault);
+    let backup = Vault::unlock(Store::open(&backup_path(&target)).unwrap(), "local password").unwrap();
+    assert_eq!(backup.get(&mine.id).unwrap(), Some(&mine));
+    assert_eq!(server.item_count(), server_items);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probing_a_server_reports_whose_vault_it_holds_and_moves_nothing() {
+    let server = Server::start().await;
+    let client = SyncClient::new(&server.cfg()).unwrap();
+    client.health().await.unwrap();
+    assert_eq!(client.server_vault_id().await.unwrap(), None);
+
+    let a = Device::create(&server.cfg());
+    a.put(&host("x"));
+    a.sync_ok().await;
+    let b = Device::create(&server.cfg());
+    b.put(&host("y"));
+    let server_items = server.item_count();
+
+    let held = client.server_vault_id().await.unwrap();
+    assert_eq!(held.as_deref(), Some(a.vault.lock().unwrap().vault_id()));
+    assert_ne!(held.as_deref(), Some(b.vault.lock().unwrap().vault_id()));
+    assert_eq!(server.item_count(), server_items);
+    assert_eq!(b.dirty_count(), 1);
+
+    let wrong = SyncConfig { url: server.cfg().url, token: "not the token".into() };
+    let err = SyncClient::new(&wrong).unwrap().server_vault_id().await.unwrap_err();
+    assert!(matches!(err, SyncError::Unauthorized), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_engine_still_pushes_an_edit_made_just_before() {
+    let server = Server::start().await;
+    let (a, b, _x) = pair_with_item(&server).await;
+    let (engine, events) =
+        SyncEngine::start(&tokio::runtime::Handle::current(), &server.cfg(), a.store.clone(), a.key.clone()).unwrap();
+    wait_status(&events, |s| matches!(s, SyncStatus::Synced(_))).await;
+
+    // Saved and stopped at once, long before the change debounce would have pushed it.
+    let late = host("late");
+    a.put(&late);
+    let stopped = engine.stop();
+    let ended = tokio::task::spawn_blocking(move || stopped.recv_timeout(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    drop(events);
+
+    assert_eq!(a.dirty_count(), 0);
+    b.sync_ok().await;
+    assert_eq!(b.get(&late.id), Some(late));
+}

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::sync::SyncConfig;
 use crate::vault::{Item, ItemData, UnlockedVault, VaultError};
 
 pub const FONT_SIZE_MIN: f32 = 8.0;
@@ -66,6 +67,9 @@ pub struct Settings {
     pub option_as_alt: bool,
     /// Reconnect a dropped SSH connection by itself (up to 10 tries).
     pub autoreconnect: bool,
+    /// Sync server; `None` keeps the vault local-only.
+    #[serde(default)]
+    pub sync: Option<SyncConfig>,
 }
 
 impl Default for Settings {
@@ -81,6 +85,7 @@ impl Default for Settings {
             app_theme: AppTheme::default(),
             option_as_alt: true,
             autoreconnect: false,
+            sync: None,
         }
     }
 }
@@ -223,6 +228,7 @@ mod tests {
             app_theme: AppTheme::Light,
             option_as_alt: false,
             autoreconnect: true,
+            sync: None,
         };
         save(&path, &s).unwrap();
         assert_eq!(load(&path), s);
