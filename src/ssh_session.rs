@@ -1,0 +1,603 @@
+//! SSH on the UI thread: starts the SSH runtime on first use, sends it commands, drains its events every frame,
+//! answers host-key checks from the known-host store, and shows the quick-connect, authentication and host-key
+//! dialogs. Nothing here blocks on the runtime: every answer goes back through the event's own reply channel.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, JsonHostKeyStore, KnownHostEntry, match_known_host};
+use altor_shell_core::settings as core_settings;
+use altor_shell_core::ssh::{
+    self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostKeyVerdict, Lease, PromptKind, QuickConnect,
+    RuntimeOptions, Target,
+};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
+use zeroize::Zeroizing;
+
+use crate::tabs::{TabId, Tabs};
+use crate::{App, AuthField, Ov, Shared, SshUi, overlay, show_active};
+
+/// Modal ids of the dialogs in `ui/ssh-dialogs.slint`.
+const QUICK: &str = "ssh-quick";
+const AUTH: &str = "ssh-auth";
+const HOST_KEY: &str = "ssh-hostkey";
+/// Largest file accepted as a private key; real keys are a few kilobytes.
+const KEY_FILE_MAX: u64 = 64 * 1024;
+/// Longest server-supplied prompt text shown.
+const SERVER_TEXT_MAX: usize = 500;
+
+type AuthReply = oneshot::Sender<Option<Vec<Zeroizing<String>>>>;
+
+/// A question for the user, shown one at a time.
+enum Prompt {
+    /// First connection to a host: trust its key or not.
+    Trust { label: String, entry: KnownHostEntry, reply: oneshot::Sender<HostKeyVerdict>, deadline: Instant },
+    /// The host presented a key other than the stored ones. The connection was refused when the key arrived; this
+    /// only tells the user, and offers replacing the stored key as a separate, confirmed step.
+    Changed { label: String, entry: KnownHostEntry, stored: Vec<(String, String)> },
+    /// Password, passphrase or keyboard-interactive questions; `answers` follow what is typed.
+    Auth {
+        title: String,
+        body: String,
+        warning: String,
+        fields: Vec<AuthPromptField>,
+        answers: Vec<Zeroizing<String>>,
+        reply: AuthReply,
+        deadline: Instant,
+    },
+}
+
+impl Prompt {
+    fn modal(&self) -> &'static str {
+        match self {
+            Prompt::Auth { .. } => AUTH,
+            Prompt::Trust { .. } | Prompt::Changed { .. } => HOST_KEY,
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Prompt::Trust { deadline, .. } | Prompt::Auth { deadline, .. } => Some(*deadline),
+            Prompt::Changed { .. } => None,
+        }
+    }
+
+    /// The runtime stopped waiting for the answer: timed out, or the connection is gone.
+    fn expired(&self, now: Instant) -> bool {
+        match self {
+            Prompt::Trust { reply, deadline, .. } => now >= *deadline || reply.is_closed(),
+            Prompt::Auth { reply, deadline, .. } => now >= *deadline || reply.is_closed(),
+            Prompt::Changed { .. } => false,
+        }
+    }
+
+    /// Answers "no": the key is not trusted, the authentication is cancelled. Nothing is stored.
+    fn cancel(self) {
+        match self {
+            Prompt::Trust { reply, .. } => {
+                let _ = reply.send(HostKeyVerdict::Reject);
+            }
+            Prompt::Auth { reply, .. } => {
+                let _ = reply.send(None);
+            }
+            Prompt::Changed { .. } => {}
+        }
+    }
+}
+
+struct Runtime {
+    cmds: UnboundedSender<Cmd>,
+    events: Receiver<Event>,
+}
+
+pub struct SshSession {
+    options: RuntimeOptions,
+    /// Started by the first connect.
+    runtime: Option<Runtime>,
+    /// Trusted host keys; an error when the store could not be opened, in which case every host key is refused.
+    store: Result<Box<dyn HostKeyStore>, String>,
+    queue: VecDeque<Prompt>,
+    shown: Option<Prompt>,
+    /// The private key file picked in the quick-connect dialog.
+    key_file: Option<PathBuf>,
+}
+
+impl SshSession {
+    pub fn new() -> SshSession {
+        let store = core_settings::default_path()
+            .map(|p| p.with_file_name("known_hosts.json"))
+            .ok_or_else(|| "no home directory".to_string())
+            .and_then(|path| JsonHostKeyStore::open(path).map_err(|e| e.to_string()))
+            .map(|store| Box::new(store) as Box<dyn HostKeyStore>);
+        SshSession {
+            options: RuntimeOptions::default(),
+            runtime: None,
+            store,
+            queue: VecDeque::new(),
+            shown: None,
+            key_file: None,
+        }
+    }
+
+    fn send(&mut self, cmd: Cmd) -> Result<(), String> {
+        if self.runtime.is_none() {
+            let (cmds, events) = ssh::spawn_runtime(self.options).map_err(|e| format!("SSH could not start: {e}"))?;
+            self.runtime = Some(Runtime { cmds, events });
+        }
+        match &self.runtime {
+            Some(runtime) => runtime.cmds.send(cmd).map_err(|_| "SSH stopped".to_string()),
+            None => Err("SSH stopped".to_string()),
+        }
+    }
+
+    /// Opens a tab for `qc` and starts connecting it; the tab shows as connecting until its shell opens.
+    pub fn connect(&mut self, tabs: &mut Tabs, qc: QuickConnect, auth: Auth) -> TabId {
+        let QuickConnect { user, host, port } = qc;
+        let key = ConnKey::Adhoc { user: user.clone(), host: host.clone(), port };
+        let target = Target { host: host.clone(), port, user };
+        let id = tabs.new_ssh(key.clone(), target.clone(), &host);
+        // The stored keys' algorithms are negotiated first, so a known host presents a key that can be compared.
+        let stored = self.store.as_ref().map(|s| s.entries_for(&host, port)).unwrap_or_default();
+        let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
+        let cmd = Cmd::Connect { key, holder: holder(id), target, auth, known_key_algs };
+        if let Err(e) = self.send(cmd) {
+            tabs.ssh_failed(id);
+            overlay::toast_error(&format!("{host}: {e}"));
+        }
+        id
+    }
+
+    /// Releases the leases of closed tabs, handles every event the runtime queued, and moves the prompts along.
+    pub fn drain(&mut self, ui: &App, tabs: &mut Tabs) {
+        for (key, id, generation) in tabs.take_released() {
+            if self.runtime.is_some() {
+                let _ = self.send(Cmd::Release { key, holder: holder(id), generation });
+            }
+        }
+        let events: Vec<Event> = match &self.runtime {
+            Some(runtime) => runtime.events.try_iter().collect(),
+            None => Vec::new(),
+        };
+        for event in events {
+            self.handle(tabs, event);
+        }
+        self.tick_prompts(ui);
+    }
+
+    fn handle(&mut self, tabs: &mut Tabs, event: Event) {
+        match event {
+            Event::HostKeyCheck { host, port, key, reply } => {
+                let entry = KnownHostEntry::new(&host, port, &key);
+                tabs.set_key_type(&host, port, &key_type(&entry.algorithm));
+                let label = tabs.ssh_label(&host, port).unwrap_or_else(|| host.clone());
+                let store = match &self.store {
+                    Ok(store) => store,
+                    Err(e) => {
+                        // Without the store a changed key cannot be told from a new one: refuse instead of asking.
+                        let _ = reply.send(HostKeyVerdict::Reject);
+                        overlay::toast_error(&format!("{label}: known hosts unreadable ({e}), connection refused"));
+                        return;
+                    }
+                };
+                match match_known_host(&store.entries_for(&host, port), &host, port, &key) {
+                    HostKeyMatch::Trusted => {
+                        let _ = reply.send(HostKeyVerdict::Accept);
+                    }
+                    HostKeyMatch::Unknown => {
+                        let deadline = Instant::now() + self.options.prompt_timeout;
+                        self.queue.push_back(Prompt::Trust { label, entry, reply, deadline });
+                    }
+                    HostKeyMatch::Mismatch(mismatch) => {
+                        let stored = mismatch.stored.clone();
+                        let _ = reply.send(HostKeyVerdict::Mismatch(mismatch));
+                        self.queue.push_back(Prompt::Changed { label, entry, stored });
+                    }
+                }
+            }
+            Event::AuthPrompt { key, kind, name, instructions, prompts, failed_attempts, reply } => {
+                let who = match &key {
+                    ConnKey::Adhoc { user, host, .. } => format!("{user}@{host}"),
+                    ConnKey::Host(id) => id.clone(),
+                };
+                let name = server_text(&name);
+                let title = match kind {
+                    PromptKind::Password => format!("Password for {who}"),
+                    PromptKind::Passphrase => format!("Passphrase for the key of {who}"),
+                    PromptKind::KeyboardInteractive if !name.is_empty() => name,
+                    PromptKind::KeyboardInteractive => format!("Sign in to {who}"),
+                };
+                let warning = match (failed_attempts, kind) {
+                    (0, _) => "",
+                    (_, PromptKind::Password) => "Wrong password, try again.",
+                    (_, PromptKind::Passphrase) => "Wrong passphrase, try again.",
+                    (_, PromptKind::KeyboardInteractive) => "The server did not accept the answers, try again.",
+                };
+                let fields: Vec<AuthPromptField> =
+                    prompts.into_iter().map(|p| AuthPromptField { text: server_text(&p.text), echo: p.echo }).collect();
+                let answers = fields.iter().map(|_| Zeroizing::new(String::new())).collect();
+                let deadline = Instant::now() + self.options.prompt_timeout;
+                let body = server_text(&instructions);
+                self.queue.push_back(Prompt::Auth { title, body, warning: warning.into(), fields, answers, reply, deadline });
+            }
+            Event::Connected { key, holder: h, generation } => {
+                let Some(id) = tab_of(&h) else { return };
+                let cmd = match tabs.ssh_connected(id, generation) {
+                    Some((cols, rows)) => {
+                        Cmd::OpenShell { lease: Lease { key, generation }, holder: h, cols, rows, px_width: 0, px_height: 0 }
+                    }
+                    // The tab closed before its connection came up: give the lease back.
+                    None => Cmd::Release { key, holder: h, generation: Some(generation) },
+                };
+                if let Err(e) = self.send(cmd) {
+                    failed(tabs, id, &e);
+                }
+            }
+            Event::Failed { holder: h, error, .. } | Event::ShellFailed { holder: h, error, .. } => {
+                if let Some(id) = tab_of(&h) {
+                    // A changed host key has its own dialog.
+                    if matches!(error, ConnError::HostKeyMismatch(_)) {
+                        tabs.ssh_failed(id);
+                    } else {
+                        failed(tabs, id, &error.to_string());
+                    }
+                }
+            }
+            Event::ShellOpened { holder: h, transport, events, .. } => {
+                if let Some(id) = tab_of(&h) {
+                    tabs.attach_shell(id, transport, events);
+                }
+            }
+            // Detected systems are recorded for saved hosts; quick-connect tabs have nowhere to keep them.
+            Event::OsDetected { .. } => {}
+            // A tab learns of its lost connection from its own shell channel.
+            Event::Lost { .. } => {}
+        }
+    }
+
+    /// Closes a prompt the user dismissed or the runtime stopped waiting for, updates the countdown, and shows the
+    /// next prompt once no other dialog is open.
+    fn tick_prompts(&mut self, ui: &App) {
+        let now = Instant::now();
+        if let Some(prompt) = &self.shown {
+            let dismissed = ui.global::<Ov>().get_modal().as_str() != prompt.modal();
+            if dismissed || prompt.expired(now) {
+                if !dismissed {
+                    overlay::close_modal(ui);
+                }
+                if let Some(prompt) = self.shown.take() {
+                    prompt.cancel();
+                }
+                ui.invoke_focus_terminal();
+            } else {
+                self.show_countdown(ui, now);
+            }
+        }
+        self.queue.retain(|p| !p.expired(now));
+        if self.shown.is_none()
+            && ui.global::<Ov>().get_modal().is_empty()
+            && let Some(prompt) = self.queue.pop_front()
+        {
+            self.show(ui, prompt, now);
+        }
+    }
+
+    fn show(&mut self, ui: &App, prompt: Prompt, now: Instant) {
+        let s = ui.global::<SshUi>();
+        match &prompt {
+            Prompt::Trust { label, entry, .. } => {
+                s.set_hk_mismatch(false);
+                s.set_hk_label(label.into());
+                s.set_hk_host(host_port(&entry.host, entry.port).into());
+                s.set_hk_key_type(key_type(&entry.algorithm).into());
+                s.set_hk_fingerprint(entry.fingerprint.as_str().into());
+                overlay::show_modal(ui, HOST_KEY);
+            }
+            Prompt::Changed { label, entry, stored } => {
+                s.set_hk_mismatch(true);
+                s.set_hk_label(label.into());
+                s.set_hk_host(host_port(&entry.host, entry.port).into());
+                let trusted: Vec<SharedString> =
+                    stored.iter().map(|(alg, fp)| format!("{} · {fp}", key_type(alg)).into()).collect();
+                s.set_hk_trusted(ModelRc::new(VecModel::from(trusted)));
+                s.set_hk_presented(format!("{} · {}", key_type(&entry.algorithm), entry.fingerprint).into());
+                overlay::show_modal(ui, HOST_KEY);
+                ui.global::<Ov>().set_modal_danger(true);
+            }
+            Prompt::Auth { title, body, warning, fields, .. } => {
+                s.set_auth_title(title.into());
+                s.set_auth_body(body.into());
+                s.set_auth_warning(warning.into());
+                let fields: Vec<AuthField> =
+                    fields.iter().map(|f| AuthField { label: f.text.as_str().into(), echo: f.echo }).collect();
+                s.set_auth_fields(ModelRc::new(VecModel::from(fields)));
+                overlay::show_modal(ui, AUTH);
+            }
+        }
+        self.shown = Some(prompt);
+        self.show_countdown(ui, now);
+    }
+
+    /// Time left on the shown prompt, rounded up: it reads 0:00 exactly when the runtime gives up waiting.
+    fn show_countdown(&self, ui: &App, now: Instant) {
+        let Some(deadline) = self.shown.as_ref().and_then(Prompt::deadline) else { return };
+        let secs = deadline.saturating_duration_since(now).as_millis().div_ceil(1000);
+        let text = format!("{}:{:02}", secs / 60, secs % 60);
+        let s = ui.global::<SshUi>();
+        if s.get_countdown().as_str() != text {
+            s.set_countdown(text.into());
+        }
+    }
+
+    /// Takes the shown prompt off screen.
+    fn take_shown(&mut self, ui: &App) -> Option<Prompt> {
+        let prompt = self.shown.take()?;
+        overlay::close_modal(ui);
+        ui.invoke_focus_terminal();
+        Some(prompt)
+    }
+
+    /// "Trust and connect": stores the key, then lets the connection go on. A prompt the runtime already gave up on
+    /// stores nothing.
+    fn trust(&mut self, ui: &App) {
+        let Some(prompt) = self.take_shown(ui) else { return };
+        let Prompt::Trust { label, entry, reply, .. } = prompt else {
+            prompt.cancel();
+            return;
+        };
+        if reply.is_closed() {
+            overlay::toast_error(&format!("{label}: the host key check timed out"));
+            return;
+        }
+        let saved = match &mut self.store {
+            Ok(store) => store.trust(entry).map_err(|e| e.to_string()),
+            Err(e) => Err(e.clone()),
+        };
+        match saved {
+            Ok(()) => {
+                let _ = reply.send(HostKeyVerdict::Accept);
+            }
+            Err(e) => {
+                let _ = reply.send(HostKeyVerdict::Reject);
+                overlay::toast_error(&format!("{label}: the host key could not be saved ({e})"));
+            }
+        }
+    }
+
+    fn cancel_shown(&mut self, ui: &App) {
+        if let Some(prompt) = self.take_shown(ui) {
+            prompt.cancel();
+        }
+    }
+
+    fn auth_edited(&mut self, index: usize, text: &str) {
+        if let Some(Prompt::Auth { answers, .. }) = &mut self.shown
+            && let Some(answer) = answers.get_mut(index)
+        {
+            *answer = Zeroizing::new(text.to_owned());
+        }
+    }
+
+    fn auth_submit(&mut self, ui: &App) {
+        let Some(prompt) = self.take_shown(ui) else { return };
+        match prompt {
+            Prompt::Auth { answers, reply, .. } => {
+                let _ = reply.send(Some(answers));
+            }
+            other => other.cancel(),
+        }
+    }
+
+    /// The changed-key notice's "Replace stored key…": returns the presented key for the confirmation step.
+    fn take_changed(&mut self, ui: &App) -> Option<KnownHostEntry> {
+        match self.take_shown(ui)? {
+            Prompt::Changed { entry, .. } => Some(entry),
+            other => {
+                other.cancel();
+                None
+            }
+        }
+    }
+
+    /// Makes `entry` the only trusted key of its host and port.
+    fn replace_key(&mut self, entry: KnownHostEntry) {
+        let where_ = host_port(&entry.host, entry.port);
+        let result = match &mut self.store {
+            Ok(store) => store.replace(&entry.host.clone(), entry.port, entry).map_err(|e| e.to_string()),
+            Err(e) => Err(e.clone()),
+        };
+        match result {
+            Ok(()) => overlay::toast(&format!("Stored key replaced for {where_}. Connect again."), None),
+            Err(e) => overlay::toast_error(&format!("{where_}: the stored key could not be replaced ({e})")),
+        }
+    }
+
+    /// The private key picked in the quick-connect dialog, read for one connection.
+    fn read_key_file(&self) -> Result<Zeroizing<String>, String> {
+        let path = self.key_file.as_ref().ok_or("Choose a key file.")?;
+        let size = fs::metadata(path).map_err(|e| format!("Key file unreadable: {e}"))?.len();
+        if size > KEY_FILE_MAX {
+            return Err("That file is too large to be a private key.".into());
+        }
+        let text = fs::read_to_string(path).map_err(|e| format!("Key file unreadable: {e}"))?;
+        Ok(Zeroizing::new(text))
+    }
+}
+
+fn holder(id: TabId) -> HolderId {
+    HolderId::Tab(u64::from(id.unsigned_abs()))
+}
+
+fn tab_of(holder: &HolderId) -> Option<TabId> {
+    match holder {
+        HolderId::Tab(n) => TabId::try_from(*n).ok(),
+        HolderId::Forward(_) => None,
+    }
+}
+
+fn failed(tabs: &mut Tabs, id: TabId, why: &str) {
+    if let Some(label) = tabs.ssh_failed(id) {
+        overlay::toast_error(&format!("{label}: {why}"));
+    }
+}
+
+/// `host:port`, with an IPv6 address in brackets.
+fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// The key type as users read it: `ssh-ed25519` is "ED25519", `ecdsa-sha2-nistp256` is "ECDSA".
+fn key_type(algorithm: &str) -> String {
+    let name = match algorithm {
+        "ssh-ed25519" => "ED25519",
+        "ssh-rsa" | "rsa-sha2-256" | "rsa-sha2-512" => "RSA",
+        "ssh-dss" => "DSA",
+        "sk-ssh-ed25519@openssh.com" => "ED25519-SK",
+        "sk-ecdsa-sha2-nistp256@openssh.com" => "ECDSA-SK",
+        a if a.starts_with("ecdsa-sha2-") => "ECDSA",
+        other => return other.to_ascii_uppercase(),
+    };
+    name.to_string()
+}
+
+/// Text the server chose, made safe to display: control characters other than line breaks dropped, trimmed and
+/// shortened.
+fn server_text(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control() || *c == '\n').take(SERVER_TEXT_MAX).collect();
+    clean.trim().to_string()
+}
+
+/// Shows the quick-connect dialog, empty.
+pub fn open_quick_connect(ui: &App, shared: &Shared) {
+    if let Ok(mut session) = shared.ssh.try_borrow_mut() {
+        session.key_file = None;
+    }
+    let s = ui.global::<SshUi>();
+    s.set_qc_address("".into());
+    s.set_qc_auth(0);
+    s.set_qc_key_name("".into());
+    s.set_qc_error("".into());
+    overlay::show_modal(ui, QUICK);
+}
+
+/// Opens an SSH tab on `address` (`user@host[:port]`) and shows it; the parse error otherwise.
+pub fn connect_address(ui: &App, shared: &Shared, address: &str, auth: Auth) -> Result<(), String> {
+    let qc = ssh::parse_quick_connect(address).map_err(|e| e.to_string())?;
+    {
+        let mut session = shared.ssh.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
+        let mut tabs = shared.tabs.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
+        session.connect(&mut tabs, qc, auth);
+    }
+    show_active(ui, shared);
+    ui.invoke_focus_terminal();
+    Ok(())
+}
+
+/// Connects the dialogs' callbacks. Call once after the window exists.
+pub fn install(ui: &App, shared: &Shared) {
+    let s = ui.global::<SshUi>();
+    // Runs `f` on the session with the window; skipped when either is gone or the session is busy.
+    let with = {
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |f: &dyn Fn(&mut SshSession, &App)| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Ok(mut session) = shared.ssh.try_borrow_mut() {
+                f(&mut session, &ui);
+            }
+        }
+    };
+
+    s.on_hk_trust({
+        let with = with.clone();
+        move || with(&|session, ui| session.trust(ui))
+    });
+    s.on_hk_cancel({
+        let with = with.clone();
+        move || with(&|session, ui| session.cancel_shown(ui))
+    });
+    s.on_auth_cancel({
+        let with = with.clone();
+        move || with(&|session, ui| session.cancel_shown(ui))
+    });
+    s.on_auth_submit({
+        let with = with.clone();
+        move || with(&|session, ui| session.auth_submit(ui))
+    });
+    s.on_auth_edited({
+        let with = with.clone();
+        move |index, text| {
+            let Ok(index) = usize::try_from(index) else { return };
+            with(&|session, _| session.auth_edited(index, &text));
+        }
+    });
+    s.on_hk_replace({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let Some(entry) = shared.ssh.try_borrow_mut().ok().and_then(|mut session| session.take_changed(&ui)) else {
+                return;
+            };
+            let title = format!("Replace the stored key for {}?", host_port(&entry.host, entry.port));
+            let body = format!(
+                "Every key trusted for this host is removed and the key it presented now ({} · {}) is trusted instead. \
+                 Do this only if you know the key was rotated.",
+                key_type(&entry.algorithm),
+                entry.fingerprint
+            );
+            let session = shared.ssh.clone();
+            overlay::show_confirm(&ui, &title, &body, "Replace", "Cancel", true, move || {
+                if let Ok(mut session) = session.try_borrow_mut() {
+                    session.replace_key(entry.clone());
+                }
+            });
+        }
+    });
+    s.on_qc_pick_key({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move || {
+            // The native dialog runs its own loop: nothing is borrowed while it is open.
+            let Some(path) = rfd::FileDialog::new().set_title("Choose a private key").pick_file() else { return };
+            let Some(ui) = weak.upgrade() else { return };
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Ok(mut session) = shared.ssh.try_borrow_mut() {
+                session.key_file = Some(path);
+                let s = ui.global::<SshUi>();
+                s.set_qc_key_name(name.into());
+                s.set_qc_error("".into());
+            }
+        }
+    });
+    s.on_qc_connect({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |address, method| {
+            let Some(ui) = weak.upgrade() else { return };
+            let s = ui.global::<SshUi>();
+            if let Err(e) = ssh::parse_quick_connect(&address) {
+                s.set_qc_error(format!("Use user@host or user@host:port ({e}).").into());
+                return;
+            }
+            let auth = match method {
+                1 => Auth::KeyboardInteractive,
+                2 => {
+                    let key = shared.ssh.try_borrow().map_err(|_| "Busy, try again.".to_string()).and_then(|s| s.read_key_file());
+                    match key {
+                        Ok(key) => Auth::Key { key, passphrase: None },
+                        Err(e) => {
+                            s.set_qc_error(e.into());
+                            return;
+                        }
+                    }
+                }
+                _ => Auth::Password(None),
+            };
+            overlay::close_modal(&ui);
+            if let Err(e) = connect_address(&ui, &shared, &address, auth) {
+                overlay::toast_error(&e);
+            }
+        }
+    });
+}

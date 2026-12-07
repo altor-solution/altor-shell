@@ -11,6 +11,8 @@ export struct TabItem {
     monogram: string,
     local: bool,
     running: bool,
+    // Connecting warn, connected ok, failed danger, exited neutral.
+    status: Tone,
     active: bool,
     // "Ctrl+N" / "⌘N" for the first nine, else empty.
     shortcut: string,
@@ -90,6 +92,11 @@ export component TitleBar inherits Rectangle {
     // Windows caption buttons (frameless window only).
     in property <bool> caption-buttons;
     in property <bool> show-theme-toggle;
+    // Why the search text is not a quick-connect address; editing the field clears it.
+    in-out property <string> search-error;
+    // Where the search field sits in the window, for the error shown under it.
+    out property <length> search-x: search-box.absolute-position.x;
+    out property <length> search-width: search-box.width;
 
     callback toggle-sidebar;
     callback show-vault;
@@ -191,7 +198,7 @@ export component TitleBar inherits Rectangle {
                             icon: item.local ? Icons.terminal : @image-url("");
                             icon-tint: item.running ? Theme.muted : Theme.faint;
                             dot: !item.local;
-                            dot-tone: item.running ? Tone.ok : Tone.neutral;
+                            dot-tone: item.status;
                             closable: true;
                             idle-color: item.running ? Theme.text-secondary : Theme.faint;
                             drag-start(x) => { root.tab-press(item.id, parent.x + x); }
@@ -232,13 +239,13 @@ export component TitleBar inherits Rectangle {
         Rectangle {
             visible: root.tools-visible;
             width: root.tools-visible ? 240px : 0px;
-            Rectangle {
+            search-box := Rectangle {
                 y: (parent.height - self.height) / 2;
                 height: 28px;
                 border-radius: Theme.radius-field;
                 background: Theme.field;
                 border-width: 1px;
-                border-color: search.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+                border-color: root.search-error != "" ? Theme.danger-tint-border : search.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
                 Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
                 search := TextInput {
                     x: 31px;
@@ -249,7 +256,10 @@ export component TitleBar inherits Rectangle {
                     color: Theme.text;
                     font-size: 12.5px;
                     selection-background-color: Theme.selection;
-                    edited => { root.search-edited(self.text); }
+                    edited => {
+                        root.search-error = "";
+                        root.search-edited(self.text);
+                    }
                     accepted => { root.search-accepted(self.text); }
                 }
                 if search.text == "": Text {

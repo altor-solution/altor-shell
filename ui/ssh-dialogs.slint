@@ -1,0 +1,324 @@
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "primitives.slint";
+import { Btn, Seg } from "controls.slint";
+import { Ov } from "state.slint";
+
+// One question of an authentication prompt; the answer is hidden while typed unless `echo`.
+export struct AuthField { label: string, echo: bool }
+
+// State of the SSH dialogs: written by src/ssh_session.rs, read by the dialogs below (children of ModalHost).
+export global SshUi {
+    // Quick connect: the address, the authentication method (0 password, 1 keyboard-interactive, 2 key file), the
+    // chosen key file's name, and why the address was refused.
+    in-out property <string> qc-address;
+    in-out property <int> qc-auth;
+    in property <string> qc-key-name;
+    in-out property <string> qc-error;
+    callback qc-connect(string, int);
+    callback qc-pick-key();
+
+    // Time left to answer the prompt shown, "m:ss".
+    in property <string> countdown;
+
+    // Authentication prompt: title, server instructions, a warning after a wrong answer, and the questions.
+    in property <string> auth-title;
+    in property <string> auth-body;
+    in property <string> auth-warning;
+    in property <[AuthField]> auth-fields;
+    callback auth-edited(int, string);
+    callback auth-submit();
+    callback auth-cancel();
+
+    // Host key: first connection (trust prompt) or a changed key (mismatch, never trusted from here).
+    in property <bool> hk-mismatch;
+    in property <string> hk-label;
+    in property <string> hk-host;
+    in property <string> hk-key-type;
+    in property <string> hk-fingerprint;
+    // Mismatch: one "TYPE · SHA256:…" line per stored key, and the presented key in the same form.
+    in property <[string]> hk-trusted;
+    in property <string> hk-presented;
+    callback hk-trust();
+    callback hk-cancel();
+    callback hk-replace();
+}
+
+// Labelled single-line input that a dialog can focus.
+component DialogInput inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> secret;
+    in property <bool> mono;
+    in property <bool> invalid;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    callback accepted();
+    public function focus-input() {
+        input.focus();
+    }
+    spacing: 5px;
+    if root.label != "": Text { text: root.label; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+    Rectangle {
+        height: Theme.control-height;
+        border-radius: Theme.radius-field;
+        background: Theme.field;
+        border-width: 1px;
+        border-color: root.invalid ? Theme.danger-tint-border : input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+        input := TextInput {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            input-type: root.secret ? InputType.password : InputType.text;
+            color: Theme.text;
+            font-size: Theme.font-md;
+            font-family: root.mono ? Theme.mono : Theme.sans;
+            selection-background-color: Theme.selection;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(); }
+        }
+        if input.text == "": Text {
+            x: 10px;
+            width: parent.width - 20px;
+            text: root.placeholder;
+            color: Theme.faint;
+            font-size: Theme.font-md;
+            font-family: root.mono ? Theme.mono : Theme.sans;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// 36 px tinted tile holding the dialog's icon, at the top of its row.
+component IconTile inherits VerticalLayout {
+    in property <bool> danger;
+    in property <image> icon;
+    alignment: start;
+    Rectangle {
+        width: 36px;
+        height: 36px;
+        border-radius: Theme.radius-card;
+        background: root.danger ? Theme.danger-tint : Theme.accent-tint;
+        if !root.danger: Icon { source: root.icon; width: 18px; height: 18px; tint: Theme.accent; }
+        // Warning triangle.
+        if root.danger: Path {
+            width: 18px;
+            height: 18px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: "M12 3 2 21h20zM12 10v5M12 18v.5";
+            stroke: Theme.danger;
+            stroke-width: 2px;
+        }
+    }
+}
+
+// Icon, title and body text across the top of a dialog.
+component DialogHead inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> body;
+    in property <bool> danger;
+    in property <image> icon;
+    spacing: 14px;
+    IconTile { danger: root.danger; icon: root.icon; }
+    VerticalLayout {
+        spacing: 4px;
+        horizontal-stretch: 1;
+        Text { text: root.title; color: root.danger ? Theme.danger : Theme.text; font-size: Theme.font-lg; font-weight: 600; wrap: word-wrap; }
+        if root.body != "": Text { text: root.body; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
+    }
+}
+
+// One term / value row of a definition list; values in the monospace face, broken anywhere to fit.
+component DefRow inherits HorizontalLayout {
+    in property <string> term;
+    in property <string> value;
+    in property <bool> danger;
+    spacing: 12px;
+    Text {
+        width: 96px;
+        text: root.term;
+        color: root.danger ? Theme.danger : Theme.muted;
+        font-size: 12.5px;
+        font-weight: root.danger ? 600 : 400;
+    }
+    Text {
+        horizontal-stretch: 1;
+        text: root.value;
+        color: root.danger ? Theme.danger : Theme.text;
+        font-size: 12.5px;
+        font-family: Theme.mono;
+        wrap: char-wrap;
+    }
+}
+
+// Connect to `user@host[:port]` without saving a host.
+export component QuickConnectDialog inherits FocusScope {
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            Ov.modal = "";
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 4px;
+            Text { text: "Quick connect"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text { text: "Open a terminal on a host without saving it."; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            spacing: 5px;
+            DialogInput {
+                label: "Address";
+                placeholder: "user@host:port";
+                mono: true;
+                invalid: SshUi.qc-error != "";
+                text <=> SshUi.qc-address;
+                edited => { SshUi.qc-error = ""; }
+                accepted => { SshUi.qc-connect(SshUi.qc-address, SshUi.qc-auth); }
+                init => { self.focus-input(); }
+            }
+            if SshUi.qc-error != "": Text { text: SshUi.qc-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        }
+        VerticalLayout {
+            spacing: 5px;
+            Text { text: "Authentication"; color: Theme.muted; font-size: 12px; }
+            HorizontalLayout {
+                alignment: start;
+                Seg { items: ["Password", "Keyboard-interactive", "Key file"]; current <=> SshUi.qc-auth; }
+            }
+        }
+        if SshUi.qc-auth == 2: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: SshUi.qc-key-name != "" ? SshUi.qc-key-name : "No key file chosen";
+                color: SshUi.qc-key-name != "" ? Theme.text : Theme.faint;
+                font-size: 12.5px;
+                font-family: Theme.mono;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Btn { label: "Choose…"; clicked => { SshUi.qc-pick-key(); } }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn { label: "Cancel"; clicked => { Ov.modal = ""; } }
+            Btn { label: "Connect"; kind: 1; clicked => { SshUi.qc-connect(SshUi.qc-address, SshUi.qc-auth); } }
+        }
+    }
+}
+
+// Password, key passphrase or keyboard-interactive questions from the server.
+export component AuthPromptDialog inherits FocusScope {
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            SshUi.auth-cancel();
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        spacing: 14px;
+        DialogHead { title: SshUi.auth-title; body: SshUi.auth-body; icon: Icons.key; }
+        if SshUi.auth-warning != "": Text { text: SshUi.auth-warning; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        for field[i] in SshUi.auth-fields: DialogInput {
+            label: field.label;
+            secret: !field.echo;
+            edited(text) => { SshUi.auth-edited(i, text); }
+            accepted => {
+                if i == SshUi.auth-fields.length - 1 { SshUi.auth-submit(); }
+            }
+            init => {
+                if i == 0 { self.focus-input(); }
+            }
+        }
+        Text { text: "Waiting for your answer · cancels in " + SshUi.countdown; color: Theme.muted; font-size: 12px; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn { label: "Cancel"; clicked => { SshUi.auth-cancel(); } }
+            Btn { label: "Continue"; kind: 1; clicked => { SshUi.auth-submit(); } }
+        }
+    }
+}
+
+// Host key check: the trust prompt for a first connection, or the blocked-connection notice for a changed key. The
+// changed-key variant has no way to trust the key; replacing the stored key is a separate, confirmed action.
+export component HostKeyDialog inherits FocusScope {
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    init => { root.focus(); }
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            SshUi.hk-cancel();
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        spacing: 14px;
+        if !SshUi.hk-mismatch: DialogHead {
+            title: "First connection to " + SshUi.hk-label;
+            body: "This host is not in Known Hosts yet. Compare the fingerprint with the one the server owner gave you before trusting it.";
+            icon: Icons.shield;
+        }
+        if SshUi.hk-mismatch: DialogHead {
+            danger: true;
+            title: "Host key changed — connection blocked";
+            body: SshUi.hk-label + " presented a different key than the one you trusted. Someone may be intercepting the connection, or the server was reinstalled.";
+        }
+        Rectangle {
+            preferred-height: list.preferred-height;
+            min-height: list.min-height;
+            border-radius: Theme.radius-card;
+            border-width: 1px;
+            border-color: SshUi.hk-mismatch ? Theme.danger.with-alpha(0.25) : Theme.line;
+            background: SshUi.hk-mismatch ? Theme.danger.with-alpha(0.07) : Theme.card;
+            list := VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 8px;
+                DefRow { term: "Host"; value: SshUi.hk-host; }
+                if !SshUi.hk-mismatch: DefRow { term: "Key type"; value: SshUi.hk-key-type; }
+                if !SshUi.hk-mismatch: DefRow { term: "Fingerprint"; value: SshUi.hk-fingerprint; }
+                if SshUi.hk-mismatch: VerticalLayout {
+                    spacing: 8px;
+                    for line[i] in SshUi.hk-trusted: DefRow { term: i == 0 ? "Trusted" : ""; value: line; }
+                }
+                if SshUi.hk-mismatch: DefRow { term: "Presented"; value: SshUi.hk-presented; danger: true; }
+            }
+        }
+        Text {
+            text: SshUi.hk-mismatch
+                ? "A different key type counts as a change. Replace only if you know the key was rotated."
+                : "Waiting for your answer · cancels in " + SshUi.countdown;
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        if !SshUi.hk-mismatch: HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn { label: "Cancel"; clicked => { SshUi.hk-cancel(); } }
+            Btn { label: "Trust and connect"; kind: 1; clicked => { SshUi.hk-trust(); } }
+        }
+        if SshUi.hk-mismatch: HorizontalLayout {
+            spacing: 8px;
+            Btn { label: "Replace stored key…"; kind: 2; clicked => { SshUi.hk-replace(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn { label: "Close"; clicked => { SshUi.hk-cancel(); } }
+        }
+    }
+}

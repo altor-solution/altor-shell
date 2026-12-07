@@ -2,6 +2,7 @@
 
 mod overlay;
 mod settings;
+mod ssh_session;
 mod tabs;
 mod term_view;
 mod text_raster;
@@ -18,6 +19,8 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::window::Theme as OsTheme;
 use slint::{Timer, TimerMode};
 
+use altor_shell_core::ssh::Auth;
+use ssh_session::SshSession;
 use tabs::{Active, Tabs};
 use term_view::{InputPrefs, Look, TermView, ViewEvent};
 
@@ -41,11 +44,12 @@ fn app_mode(ui: &App, choice: AppTheme) -> ThemeMode {
     }
 }
 
-/// What the callbacks share: the tabs, whether the terminal has keyboard focus, and the last rectangle the input
-/// method's candidate window was anchored to.
+/// What the callbacks share: the tabs, the SSH session, whether the terminal has keyboard focus, and the last
+/// rectangle the input method's candidate window was anchored to.
 #[derive(Clone)]
 struct Shared {
     tabs: Rc<RefCell<Tabs>>,
+    ssh: Rc<RefCell<SshSession>>,
     focused: Rc<Cell<bool>>,
     anchor: Rc<Cell<[f32; 4]>>,
 }
@@ -74,6 +78,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let shared = Shared {
         tabs: Rc::new(RefCell::new(Tabs::new(text_raster::Fonts::load(settings.font_family.as_deref()), apple))),
+        ssh: Rc::new(RefCell::new(SshSession::new())),
         focused: Rc::new(Cell::new(false)),
         anchor: Rc::new(Cell::new([0.0f32; 4])),
     };
@@ -83,6 +88,7 @@ fn main() -> Result<(), slint::PlatformError> {
     show_active(&ui, &shared);
     wire(&ui, &shared);
     wire_tabs(&ui, &shared);
+    ssh_session::install(&ui, &shared);
 
     // ALTOR_IME=textinput composes through a hidden text field at the cursor instead of the window's event filter.
     ui.set_ime_textinput(std::env::var("ALTOR_IME").is_ok_and(|v| v == "textinput"));
@@ -102,6 +108,13 @@ fn main() -> Result<(), slint::PlatformError> {
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.pump_all();
             let Some(ui) = weak.upgrade() else { return };
+            if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
+                ssh.drain(&ui, &mut tabs);
+            }
+            let endpoint = tabs.endpoint();
+            if ui.get_term_endpoint() != endpoint.as_str() {
+                ui.set_term_endpoint(endpoint.into());
+            }
             #[cfg(target_os = "macos")]
             {
                 let on = ui.global::<Prefs>().get_option_as_alt();
@@ -389,16 +402,20 @@ fn wire_tabs(ui: &App, shared: &Shared) {
         move |n| act(&|t| n >= 1 && t.activate_nth(n as usize - 1))
     });
     ui.on_new_menu({
-        let (act, weak) = (act.clone(), ui.as_weak());
+        let (act, weak, shared) = (act.clone(), ui.as_weak(), shared.clone());
         move |x, y| {
             let Some(ui) = weak.upgrade() else { return };
             let rows = vec![
                 menu_row("local", "Local terminal", "Your shell on this computer"),
-                menu_row("quick", "Quick connect", "Not available yet"),
+                menu_row("quick", "Quick connect", "SSH to user@host"),
             ];
-            let (act, weak) = (act.clone(), weak.clone());
+            let (act, weak, shared) = (act.clone(), weak.clone(), shared.clone());
             overlay::show_menu(&ui, overlay::Anchor { x, y, right: false }, rows, move |id| {
-                if id == "local" {
+                if id == "quick" {
+                    if let Some(ui) = weak.upgrade() {
+                        ssh_session::open_quick_connect(&ui, &shared);
+                    }
+                } else if id == "local" {
                     act(&|t| {
                         t.new_local();
                         true
@@ -408,6 +425,20 @@ fn wire_tabs(ui: &App, shared: &Shared) {
                     }
                 }
             });
+        }
+    });
+    // Enter in the title-bar search field: an address connects straight away with a password prompt.
+    ui.on_search_accepted({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            if text.trim().is_empty() {
+                return;
+            }
+            match ssh_session::connect_address(&ui, &shared, &text, Auth::Password(None)) {
+                Ok(()) => ui.set_search_error("".into()),
+                Err(e) => ui.set_search_error(format!("Quick connect: {e}").into()),
+            }
         }
     });
 }

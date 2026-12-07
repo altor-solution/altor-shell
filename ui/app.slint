@@ -6,7 +6,9 @@ import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlay
 import { TitleBar, TabItem } from "titlebar.slint";
 import { Sidebar } from "sidebar.slint";
 import { SettingsPage, Prefs, ThemeChip } from "settings.slint";
-export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip }
+import { Tone } from "controls.slint";
+import { SshUi, AuthField, QuickConnectDialog, AuthPromptDialog, HostKeyDialog } from "ssh-dialogs.slint";
+export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField }
 
 // Where the open terminals are listed.
 export enum TabsPosition { top, sidebar }
@@ -87,6 +89,8 @@ export component App inherits Window {
     callback activate-nth(int);
     callback search-edited <=> titlebar.search-edited;
     callback search-accepted <=> titlebar.search-accepted;
+    // Why the search text could not be connected to, shown under the search field.
+    in-out property <string> search-error <=> titlebar.search-error;
     callback win-drag();
     callback win-minimize();
     callback win-maximize();
@@ -229,6 +233,26 @@ export component App inherits Window {
         ResizeEdge { x: parent.width - 6px; y: parent.height - 6px; width: 6px; height: 6px; dir: 7; mouse-cursor: nwse-resize; resize(d) => { root.win-resize(d); } }
     }
 
+    if root.search-error != "": Rectangle {
+        x: titlebar.search-x;
+        y: Theme.titlebar-height + 2px;
+        width: titlebar.search-width;
+        height: 28px;
+        border-radius: Theme.radius-control;
+        background: Theme.surface-overlay;
+        border-width: 1px;
+        border-color: Theme.danger-tint-border;
+        Text {
+            x: 10px;
+            width: parent.width - 20px;
+            text: root.search-error;
+            color: Theme.danger;
+            font-size: Theme.font-sm + 1px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
     // Overlays sit above everything else, in this order.
     PopHost { width: parent.width; height: parent.height; }
     SelectHost { width: parent.width; height: parent.height; }
@@ -236,6 +260,9 @@ export component App inherits Window {
         width: parent.width;
         height: parent.height;
         if Ov.modal == "confirm": ConfirmModal { }
+        if Ov.modal == "ssh-quick": QuickConnectDialog { }
+        if Ov.modal == "ssh-auth": AuthPromptDialog { }
+        if Ov.modal == "ssh-hostkey": HostKeyDialog { }
     }
     ToastHost { width: parent.width; height: parent.height; }
 }

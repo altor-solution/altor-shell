@@ -448,6 +448,14 @@ impl TermView {
         self.force = true;
     }
 
+    /// Shows `term` (a remote shell) instead of starting a local one, fitted to the cells the surface holds now.
+    pub fn attach(&mut self, mut term: Terminal) {
+        term.resize(self.cols as u16, self.rows as u16);
+        self.term = Some(term);
+        self.error = None;
+        self.refresh();
+    }
+
     pub fn running(&self) -> bool {
         self.term.is_some()
     }

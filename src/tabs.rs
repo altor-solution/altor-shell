@@ -4,11 +4,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
+use altor_shell_core::ssh::{ConnKey, SshTransport, Target};
+use altor_shell_core::term::{PtyEvent, Terminal};
 use slint::{Model, ModelRc, VecModel};
 
-use crate::TabItem;
 use crate::term_view::{Look, TermView};
+use crate::{TabItem, Tone};
 use crate::text_raster::Fonts;
 
 pub type TabId = i32;
@@ -19,15 +23,37 @@ const DRAG_START: f32 = 5.0;
 const TITLE_MAX: usize = 256;
 /// Written under a shell's last output when it ends; the tab stays open.
 const EXITED_NOTICE: &str = "[process exited]";
+/// How often the uptime on connected SSH rows is brought up to date.
+const UPTIME_REFRESH: Duration = Duration::from_secs(1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Local,
+    Ssh(SshTab),
+}
+
+/// A tab on a pooled SSH connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshTab {
+    pub conn_key: ConnKey,
+    /// Generation of the connection this tab holds a lease on; `None` until it connected.
+    pub lease_gen: Option<u64>,
+    pub target: Target,
+    /// The host's name as the user knows it (the host typed into quick connect).
+    pub label: String,
+    /// The host key's type as the status strip shows it ("ED25519"), once the host presented it.
+    pub key_type: Option<String>,
+    /// When the shell opened.
+    pub connected_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    /// An SSH tab waiting for its connection and shell.
+    Connecting,
     Running,
+    /// An SSH tab whose connection or shell failed, or whose connection was lost.
+    Failed,
     Exited,
 }
 
@@ -79,6 +105,9 @@ pub struct Tabs {
     shell: String,
     apple: bool,
     model: Rc<VecModel<TabItem>>,
+    /// Leases of closed SSH tabs, `(connection, tab, generation)`, until the SSH session releases them.
+    released: Vec<(ConnKey, TabId, Option<u64>)>,
+    last_uptime: Instant,
 }
 
 impl Tabs {
@@ -97,6 +126,8 @@ impl Tabs {
             shell: shell_name(),
             apple,
             model: Rc::new(VecModel::default()),
+            released: Vec::new(),
+            last_uptime: Instant::now(),
         }
     }
 
@@ -132,14 +163,31 @@ impl Tabs {
     }
 
     /// Adds a tab for `view` at the end and shows it.
-    pub fn open(&mut self, mut view: TermView) -> TabId {
+    pub fn open(&mut self, view: TermView) -> TabId {
+        let title = self.shell.clone();
+        self.insert(view, title, Kind::Local, Status::Running)
+    }
+
+    /// Opens a connecting SSH tab titled `label` and shows it. Its shell arrives later through `attach_shell`.
+    pub fn new_ssh(&mut self, conn_key: ConnKey, target: Target, label: &str) -> TabId {
+        let view = TermView::new(self.fonts.clone());
+        // A tab joining a connection that is already up sees no host-key check of its own.
+        let key_type = self.list.iter().find_map(|t| match &t.kind {
+            Kind::Ssh(s) if s.conn_key == conn_key => s.key_type.clone(),
+            _ => None,
+        });
+        let ssh = SshTab { conn_key, lease_gen: None, target, label: label.to_string(), key_type, connected_at: None };
+        self.insert(view, label.to_string(), Kind::Ssh(ssh), Status::Connecting)
+    }
+
+    fn insert(&mut self, mut view: TermView, title: String, kind: Kind, status: Status) -> TabId {
         let id = self.next_id;
         self.next_id += 1;
         view.set_look(self.look);
         if let Some((w, h, scale)) = self.size {
             view.resize(w, h, scale);
         }
-        self.list.push(Tab { id, title: self.shell.clone(), custom_title: None, kind: Kind::Local, status: Status::Running });
+        self.list.push(Tab { id, title, custom_title: None, kind, status });
         self.views.insert(id, view);
         self.activate(Active::Tab(id));
         self.sync();
@@ -184,7 +232,10 @@ impl Tabs {
     /// it, else the vault.
     pub fn close(&mut self, id: TabId) -> bool {
         let Some(at) = self.list.iter().position(|t| t.id == id) else { return false };
-        self.list.remove(at);
+        let tab = self.list.remove(at);
+        if let Kind::Ssh(ssh) = tab.kind {
+            self.released.push((ssh.conn_key, id, ssh.lease_gen));
+        }
         if let Some(mut view) = self.views.remove(&id)
             && let Some(term) = view.terminal_mut()
         {
@@ -228,7 +279,8 @@ impl Tabs {
         let mut changed = false;
         for tab in &mut self.list {
             let Some(view) = self.views.get_mut(&tab.id) else { continue };
-            if !view.running() {
+            // An SSH tab never falls back to a local shell: its terminal comes from `attach_shell`.
+            if !view.running() && tab.kind == Kind::Local {
                 view.ensure_started();
             }
             let shown = self.active == Active::Tab(tab.id);
@@ -239,7 +291,11 @@ impl Tabs {
             }
             let Some(term) = view.terminal_mut() else { continue };
             let title = term.title();
-            let title = title.as_deref().unwrap_or(&self.shell);
+            let fallback = match &tab.kind {
+                Kind::Ssh(ssh) => &ssh.label,
+                Kind::Local => &self.shell,
+            };
+            let title = title.as_deref().unwrap_or(fallback);
             if tab.title != title {
                 tab.title = title.to_string();
                 changed = true;
@@ -251,10 +307,98 @@ impl Tabs {
                     view.refresh();
                 }
                 changed = true;
+            } else if tab.status == Status::Running && term.lost().is_some() {
+                tab.status = Status::Failed;
+                changed = true;
             }
         }
+        if !changed && self.last_uptime.elapsed() >= UPTIME_REFRESH {
+            changed = self.list.iter().any(|t| matches!(&t.kind, Kind::Ssh(s) if s.connected_at.is_some()));
+        }
         if changed {
+            self.last_uptime = Instant::now();
             self.sync();
+        }
+    }
+
+    /// SSH tab `id` connected on connection `generation` and now holds that lease. Returns the cells its shell should
+    /// open with; `None` when the tab is gone or was not waiting for a connection.
+    pub fn ssh_connected(&mut self, id: TabId, generation: u64) -> Option<(u16, u16)> {
+        let tab = self.list.iter_mut().find(|t| t.id == id)?;
+        let Kind::Ssh(ssh) = &mut tab.kind else { return None };
+        if tab.status != Status::Connecting {
+            return None;
+        }
+        ssh.lease_gen = Some(generation);
+        let (cols, rows) = self.views.get(&id)?.cells();
+        Some((cols as u16, rows as u16))
+    }
+
+    /// Puts the remote shell into SSH tab `id`; false when the tab is gone (the dropped shell then ends).
+    pub fn attach_shell(&mut self, id: TabId, transport: SshTransport, events: Receiver<PtyEvent>) -> bool {
+        let Some(tab) = self.list.iter_mut().find(|t| t.id == id) else { return false };
+        let Kind::Ssh(ssh) = &mut tab.kind else { return false };
+        let Some(view) = self.views.get_mut(&id) else { return false };
+        let (cols, rows) = view.cells();
+        view.attach(Terminal::with_transport(Box::new(transport), events, cols as u16, rows as u16));
+        ssh.connected_at = Some(Instant::now());
+        tab.status = Status::Running;
+        self.sync();
+        true
+    }
+
+    /// Marks SSH tab `id` failed; returns its label, `None` when the tab is gone.
+    pub fn ssh_failed(&mut self, id: TabId) -> Option<String> {
+        let tab = self.list.iter_mut().find(|t| t.id == id)?;
+        let Kind::Ssh(ssh) = &tab.kind else { return None };
+        let label = ssh.label.clone();
+        tab.status = Status::Failed;
+        self.sync();
+        Some(label)
+    }
+
+    /// Records the key type `host:port` presented on the SSH tabs still connecting to it.
+    pub fn set_key_type(&mut self, host: &str, port: u16, key_type: &str) {
+        for tab in &mut self.list {
+            if let Kind::Ssh(ssh) = &mut tab.kind
+                && tab.status == Status::Connecting
+                && ssh.target.port == port
+                && ssh.target.host.eq_ignore_ascii_case(host)
+            {
+                ssh.key_type = Some(key_type.to_string());
+            }
+        }
+    }
+
+    /// The label of an SSH tab on `host:port`.
+    pub fn ssh_label(&self, host: &str, port: u16) -> Option<String> {
+        self.list.iter().find_map(|t| match &t.kind {
+            Kind::Ssh(ssh) if ssh.target.port == port && ssh.target.host.eq_ignore_ascii_case(host) => Some(ssh.label.clone()),
+            _ => None,
+        })
+    }
+
+    /// Leases of the SSH tabs closed since the last call: `(connection, tab, generation)`.
+    pub fn take_released(&mut self) -> Vec<(ConnKey, TabId, Option<u64>)> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// What the status strip names for the shown tab: the local shell, or `user@host:port` and the host key type.
+    pub fn endpoint(&self) -> String {
+        let tab = match self.active {
+            Active::Tab(id) => self.list.iter().find(|t| t.id == id),
+            Active::Vault => None,
+        };
+        match tab.map(|t| &t.kind) {
+            Some(Kind::Ssh(ssh)) => {
+                let t = &ssh.target;
+                let address = format!("{}@{}:{}", t.user, host_for_address(&t.host), t.port);
+                match &ssh.key_type {
+                    Some(key_type) => format!("{address} · {key_type}"),
+                    None => address,
+                }
+            }
+            _ => format!("Local · {}", self.shell),
         }
     }
 
@@ -327,16 +471,67 @@ impl Tabs {
             (0..9, false) => format!("Ctrl+{}", index + 1),
             _ => String::new(),
         };
+        let (sub, monogram) = match &tab.kind {
+            Kind::Local => (format!("Local · {}", self.shell), monogram(&self.shell).to_string()),
+            Kind::Ssh(ssh) => (ssh_sub(ssh), host_monogram(&ssh.label)),
+        };
+        let status = match tab.status {
+            Status::Connecting => Tone::Warn,
+            Status::Running => Tone::Ok,
+            Status::Failed => Tone::Danger,
+            Status::Exited => Tone::Neutral,
+        };
         TabItem {
             id: tab.id,
             title: tab.label().into(),
-            sub: format!("Local · {}", self.shell).into(),
-            monogram: monogram(&self.shell).into(),
+            sub: sub.into(),
+            monogram: monogram.into(),
             local: tab.kind == Kind::Local,
             running: tab.status == Status::Running,
+            status,
             active: self.active == Active::Tab(tab.id),
             shortcut: shortcut.into(),
         }
+    }
+}
+
+/// `user@host` (with `:port` when not 22), then how long the shell has been open.
+fn ssh_sub(ssh: &SshTab) -> String {
+    let t = &ssh.target;
+    let host = host_for_address(&t.host);
+    let address = if t.port == 22 { format!("{}@{host}", t.user) } else { format!("{}@{host}:{}", t.user, t.port) };
+    match ssh.connected_at {
+        Some(since) => format!("{address} · {}", uptime(since.elapsed())),
+        None => address,
+    }
+}
+
+/// An IPv6 address in brackets, so that a port can follow it.
+fn host_for_address(host: &str) -> String {
+    if host.contains(':') { format!("[{host}]") } else { host.to_string() }
+}
+
+/// Coarse uptime: "<1m", "12m", "3h 4m", "2d 5h".
+fn uptime(d: Duration) -> String {
+    let mins = d.as_secs() / 60;
+    match mins {
+        0 => "<1m".into(),
+        1..60 => format!("{mins}m"),
+        60..1440 => format!("{}h {}m", mins / 60, mins % 60),
+        _ => format!("{}d {}h", mins / 1440, mins % 1440 / 60),
+    }
+}
+
+/// Avatar letters for a host: the first letters of its label's first two words ("ovh-relay" gives "OR"), or the
+/// first character alone when the label is one word or starts with a digit.
+fn host_monogram(label: &str) -> String {
+    let mut words = label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let first = words.next().and_then(|w| w.chars().next());
+    let second = words.next().and_then(|w| w.chars().next());
+    match (first, second) {
+        (Some(a), Some(b)) if a.is_alphabetic() && b.is_alphabetic() => a.to_uppercase().chain(b.to_uppercase()).collect(),
+        (Some(a), _) => a.to_uppercase().collect(),
+        _ => "?".into(),
     }
 }
 
