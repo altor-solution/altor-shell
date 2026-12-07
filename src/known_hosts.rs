@@ -12,8 +12,9 @@ use altor_shell_core::vault::{KnownHost, KnownHostSource};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::app_ctx::AppCtx;
+use crate::overlay::Item as MenuItem;
 use crate::vault_ui::VaultCell;
-use crate::{KnownHostsBridge, KnownRow, Nav, overlay};
+use crate::{Icons, KnownHostsBridge, KnownRow, Nav, overlay};
 
 thread_local! {
     /// The title-bar search text while the Known Hosts page is the shown page.
@@ -41,6 +42,72 @@ pub fn install(ctx: &Rc<AppCtx>) {
     bridge.on_delete_clicked({
         let ctx = ctx.clone();
         move |id| confirm_delete(&ctx, id.as_str())
+    });
+    overlay::on_context_menu("known-host", {
+        let ctx = ctx.clone();
+        move |id, x, y| entry_menu(&ctx, id, x, y)
+    });
+}
+
+/// Row ids of an entry's context menu.
+const ENTRY_COPY_FINGERPRINT: &str = "copy-fingerprint";
+const ENTRY_DETAILS: &str = "details";
+const ENTRY_NEW_HOST: &str = "new-host";
+const ENTRY_FORGET: &str = "forget";
+
+/// Host and port of a stored name: `host` (port 22) or `[host]:port`, as the store writes them.
+fn address_of(host_port: &str) -> (String, u16) {
+    host_port
+        .strip_prefix('[')
+        .and_then(|rest| rest.rsplit_once("]:"))
+        .and_then(|(host, port)| Some((host.to_owned(), port.parse().ok()?)))
+        .unwrap_or_else(|| (host_port.to_owned(), 22))
+}
+
+/// An entry's context menu, on its table row.
+fn entry_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let record = {
+        let guard = ctx.vault.borrow();
+        let Some(vault) = guard.as_ref() else { return };
+        let Some((_, k)) = known_host_items(vault).find(|(i, _)| *i == id) else { return };
+        k.clone()
+    };
+    let icons = ui.global::<Icons>();
+    let new_host = MenuItem::new(ENTRY_NEW_HOST, "Create host from entry").icon(icons.get_plus());
+    let items = vec![
+        MenuItem::new(ENTRY_COPY_FINGERPRINT, "Copy fingerprint").icon(icons.get_fingerprint()),
+        MenuItem::new(ENTRY_DETAILS, "Show key details").icon(icons.get_info()),
+        // A hashed entry keeps no host name to connect to.
+        if record.hashed { new_host.disabled("name is hashed") } else { new_host },
+        MenuItem::separator(),
+        MenuItem::new(ENTRY_FORGET, "Forget key…").icon(icons.get_trash()).danger().note("asks again next time"),
+    ];
+    let (ctx, id) = (ctx.clone(), id.to_owned());
+    overlay::show_context_menu(&ui, x, y, items, move |pick| match pick.as_str() {
+        ENTRY_COPY_FINGERPRINT => overlay::copy_text(&record.fingerprint, "Fingerprint copied"),
+        ENTRY_DETAILS => show_details(&ctx, &record),
+        ENTRY_NEW_HOST => {
+            let (host, port) = address_of(&record.host_port);
+            crate::hosts::new_host_at(&ctx, &host, port);
+        }
+        ENTRY_FORGET => confirm_delete(&ctx, &id),
+        _ => {}
+    });
+}
+
+/// The entry's key in full, in a dialog that can copy the fingerprint.
+fn show_details(ctx: &Rc<AppCtx>, k: &KnownHost) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let algorithm = if k.algorithm.is_empty() { &k.key_type } else { &k.algorithm };
+    let source = match k.source {
+        KnownHostSource::Imported => "Imported from known_hosts".to_owned(),
+        KnownHostSource::Tofu => format!("Trusted on first connect, {}", format_date(k.added_at)),
+    };
+    let body = format!("{} ({algorithm})\n{}\n{source}", key_label(algorithm), k.fingerprint);
+    let fingerprint = k.fingerprint.clone();
+    overlay::show_confirm(&ui, &display_host(k), &body, "Copy fingerprint", "Close", false, move || {
+        overlay::copy_text(&fingerprint, "Fingerprint copied");
     });
 }
 
@@ -246,4 +313,17 @@ fn confirm_delete(ctx: &Rc<AppCtx>, id: &str) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_created_from_an_entry_gets_the_address_and_port_the_entry_was_trusted_for() {
+        assert_eq!(address_of("example.com"), ("example.com".to_owned(), 22));
+        assert_eq!(address_of("[10.0.0.5]:2222"), ("10.0.0.5".to_owned(), 2222));
+        assert_eq!(address_of("[2001:db8::1]:2200"), ("2001:db8::1".to_owned(), 2200));
+        assert_eq!(address_of("2001:db8::1"), ("2001:db8::1".to_owned(), 22), "a bare IPv6 address is on the default port");
+    }
 }

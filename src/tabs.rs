@@ -139,6 +139,19 @@ impl Tab {
     }
 }
 
+/// What a tab's context menu offers.
+pub struct TabMenu {
+    /// The name the tab goes by in both views.
+    pub label: String,
+    pub local: bool,
+    /// The saved host the tab is on; `None` for a local shell or a quick-connect address.
+    pub host: Option<HostId>,
+    /// Why Reconnect cannot be used now; `None` when it can.
+    pub reconnect_blocked: Option<&'static str>,
+    /// Other tabs are open.
+    pub others: bool,
+}
+
 /// What the content area shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Active {
@@ -582,8 +595,7 @@ impl Tabs {
     pub fn reconnect_now(&mut self, id: TabId) -> Option<Reconnect> {
         let tab = self.list.iter_mut().find(|t| t.id == id)?;
         let Kind::Ssh(ssh) = &mut tab.kind else { return None };
-        let waiting = tab.status == Status::Disconnected || (tab.status == Status::Reconnecting && ssh.retry_at.is_some());
-        if !waiting {
+        if reconnect_blocker(tab.status, ssh).is_some() {
             return None;
         }
         ssh.attempt = 0;
@@ -665,6 +677,52 @@ impl Tabs {
             Kind::Ssh(ssh) if ssh.target.port == port && ssh.target.host.eq_ignore_ascii_case(host) => Some(ssh.label.clone()),
             _ => None,
         })
+    }
+
+    /// What tab `id`'s context menu offers; `None` when the tab is gone.
+    pub fn menu_of(&self, id: TabId) -> Option<TabMenu> {
+        let tab = self.list.iter().find(|t| t.id == id)?;
+        let (host, reconnect_blocked) = match &tab.kind {
+            Kind::Local => (None, Some("local shell")),
+            Kind::Ssh(ssh) => {
+                let host = match &ssh.conn_key {
+                    ConnKey::Host(host) => Some(host.clone()),
+                    ConnKey::Adhoc { .. } => None,
+                };
+                (host, reconnect_blocker(tab.status, ssh))
+            }
+        };
+        Some(TabMenu { label: tab.label(&self.shell).to_string(), local: tab.kind == Kind::Local, host, reconnect_blocked, others: self.list.len() > 1 })
+    }
+
+    /// What opening another tab like SSH tab `id` takes: its connection, target, label, badge and how it signs in.
+    pub fn ssh_spec(&self, id: TabId) -> Option<(ConnKey, Target, String, Option<(String, i32)>, Signin)> {
+        self.list.iter().find(|t| t.id == id).and_then(|t| match &t.kind {
+            Kind::Ssh(ssh) => Some((ssh.conn_key.clone(), ssh.target.clone(), ssh.label.clone(), ssh.avatar.clone(), ssh.signin.clone())),
+            Kind::Local => None,
+        })
+    }
+
+    /// How many tabs other than `id` hold a session that is live or on its way, which closing them would end.
+    pub fn live_others(&self, id: TabId) -> usize {
+        self.list
+            .iter()
+            .filter(|t| t.id != id && matches!(t.status, Status::Running | Status::Connecting | Status::Reconnecting))
+            .count()
+    }
+
+    /// Closes every tab but `id` and shows `id`; true when what is shown changed.
+    pub fn close_others(&mut self, id: TabId) -> bool {
+        if !self.list.iter().any(|t| t.id == id) {
+            return false;
+        }
+        let before = self.active;
+        let others: Vec<TabId> = self.list.iter().map(|t| t.id).filter(|&t| t != id).collect();
+        for other in others {
+            self.close(other);
+        }
+        self.activate(Active::Tab(id));
+        self.active != before
     }
 
     /// Leases of the SSH tabs closed since the last call: `(connection, tab, generation)`.
@@ -828,6 +886,19 @@ fn plan_retry(ssh: &mut SshTab, autoreconnect: bool, now: Instant) -> Status {
     } else {
         ssh.retry_at = None;
         Status::Disconnected
+    }
+}
+
+/// Why the user's Reconnect cannot start on an SSH tab in `status`; `None` when the tab waits for one, for the user or
+/// for the pause before its next automatic try.
+fn reconnect_blocker(status: Status, ssh: &SshTab) -> Option<&'static str> {
+    match status {
+        Status::Disconnected => None,
+        Status::Reconnecting if ssh.retry_at.is_some() => None,
+        Status::Running => Some("connected"),
+        Status::Connecting | Status::Reconnecting => Some("connecting"),
+        Status::Failed => Some("failed"),
+        Status::Exited => Some("shell ended"),
     }
 }
 
@@ -1217,6 +1288,54 @@ mod tests {
             assert!(gave_up, "{kind:?}");
             assert_eq!(status(&tabs, id), Status::Disconnected);
         }
+    }
+
+    #[test]
+    fn a_tabs_menu_offers_reconnect_only_while_the_tab_waits_for_one() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let id = ssh_tab(&mut tabs, 1);
+        assert_eq!(tabs.menu_of(id).unwrap().reconnect_blocked, Some("connected"));
+        tabs.ssh_lost(&key(), 1, "gone", LostKind::Network, false, Instant::now());
+        assert_eq!(tabs.menu_of(id).unwrap().reconnect_blocked, None, "dropped and waiting for the user");
+        let job = tabs.reconnect_now(id).unwrap();
+        assert_eq!(job.id, id);
+        assert_eq!(tabs.menu_of(id).unwrap().reconnect_blocked, Some("connecting"), "a try is running");
+        let local = tabs.new_local();
+        assert!(tabs.menu_of(local).unwrap().reconnect_blocked.is_some(), "a local shell has nothing to reconnect");
+    }
+
+    #[test]
+    fn show_host_is_offered_for_a_saved_hosts_tab_only() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let target = Target { host: "h".into(), port: 22, user: "u".into() };
+        let saved = tabs.open_ssh(ConnKey::Host("web".into()), target, "web", None, Signin::Password);
+        let address = ssh_tab(&mut tabs, 1);
+        let local = tabs.new_local();
+        assert_eq!(tabs.menu_of(saved).unwrap().host.as_deref(), Some("web"));
+        assert_eq!(tabs.menu_of(address).unwrap().host, None, "a quick-connect address is not a saved host");
+        let menu = tabs.menu_of(local).unwrap();
+        assert!(menu.local && menu.host.is_none());
+    }
+
+    #[test]
+    fn close_other_tabs_keeps_only_the_chosen_tab_and_shows_it() {
+        let (mut tabs, [a, b, c]) = three();
+        assert!(tabs.menu_of(b).unwrap().others);
+        tabs.activate(Active::Tab(c));
+        assert!(tabs.close_others(b));
+        assert_eq!(titles(&tabs), ["b"]);
+        assert_eq!(tabs.active(), Active::Tab(b));
+        assert!(!tabs.menu_of(b).unwrap().others, "nothing else left to close");
+        assert!(!tabs.close_others(a), "a closed tab closes nothing");
+    }
+
+    #[test]
+    fn closing_other_tabs_counts_only_sessions_that_would_be_lost() {
+        let (mut tabs, [a, b, c]) = three();
+        assert_eq!(tabs.live_others(a), 2, "both other shells are running");
+        tabs.list.iter_mut().find(|t| t.id == c).unwrap().status = Status::Exited;
+        assert_eq!(tabs.live_others(a), 1, "a shell that already exited loses nothing");
+        assert_eq!(tabs.live_others(b), 1, "the chosen tab itself is never counted");
     }
 
     #[test]

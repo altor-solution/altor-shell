@@ -251,7 +251,7 @@ fn fill_fonts(ui: &App, families: &[String], current: &str, query: &str) {
         .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
         .map(|name| {
             let label = font_label(Some(name));
-            MenuRow { id: name.as_str().into(), check: label == current, label: label.into(), hint: "".into(), sep: false, danger: false, head: false }
+            MenuRow { id: name.as_str().into(), check: label == current, label: label.into(), ..Default::default() }
         })
         .collect();
     ui.global::<Ov>().set_sel_options(ModelRc::new(VecModel::from(rows)));

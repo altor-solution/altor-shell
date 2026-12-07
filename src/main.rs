@@ -30,7 +30,8 @@ use slint::{Timer, TimerMode};
 use altor_shell_core::ssh::Auth;
 use app_ctx::AppCtx;
 use ssh_session::SshSession;
-use tabs::{Active, Tabs};
+use overlay::Item;
+use tabs::{Active, TabId, Tabs};
 use term_view::{InputPrefs, Look, TermView, ViewEvent};
 
 slint::include_modules!();
@@ -512,7 +513,7 @@ fn wire_tabs(ui: &App, shared: &Shared, ctx: &Rc<AppCtx>) {
                 menu_row("quick", "Quick connect", "SSH to user@host"),
             ];
             let (act, weak, shared) = (act.clone(), weak.clone(), shared.clone());
-            overlay::show_menu(&ui, overlay::Anchor { x, y, right: false }, rows, move |id| {
+            overlay::show_menu(&ui, overlay::Anchor { x, y, right: false }, None, rows, move |id| {
                 if id == "quick" {
                     if let Some(ui) = weak.upgrade() {
                         ssh_session::open_quick_connect(&ui, &shared);
@@ -527,6 +528,13 @@ fn wire_tabs(ui: &App, shared: &Shared, ctx: &Rc<AppCtx>) {
                     }
                 }
             });
+        }
+    });
+    overlay::on_context_menu("tab", {
+        let (weak, ctx) = (ui.as_weak(), ctx.clone());
+        move |id, x, y| {
+            let (Some(ui), Ok(id)) = (weak.upgrade(), id.parse::<TabId>()) else { return };
+            tab_menu(&ui, &ctx, act.clone(), id, x, y);
         }
     });
     // Typing in the title-bar search field filters the page that is shown.
@@ -554,8 +562,95 @@ fn wire_tabs(ui: &App, shared: &Shared, ctx: &Rc<AppCtx>) {
     });
 }
 
+/// Row ids of a terminal tab's context menu.
+const TAB_DUPLICATE: &str = "duplicate";
+const TAB_RECONNECT: &str = "reconnect";
+const TAB_RENAME: &str = "rename";
+const TAB_SHOW_HOST: &str = "show-host";
+const TAB_COPY_TITLE: &str = "copy-title";
+const TAB_CLOSE_OTHERS: &str = "close-others";
+const TAB_CLOSE: &str = "close";
+
+/// A terminal tab's context menu, on its title-bar pill or its sidebar row. `act` runs a change on the tabs and puts
+/// what is shown on screen.
+fn tab_menu(ui: &App, ctx: &Rc<AppCtx>, act: impl Fn(&dyn Fn(&mut Tabs) -> bool) + 'static, id: TabId, x: f32, y: f32) {
+    let Some(menu) = ctx.tabs.try_borrow().ok().and_then(|t| t.menu_of(id)) else { return };
+    let icons = ui.global::<Icons>();
+    let reconnect = Item::new(TAB_RECONNECT, "Reconnect").icon(icons.get_retry());
+    let show_host = Item::new(TAB_SHOW_HOST, "Show host").icon(icons.get_server());
+    let close_others = Item::new(TAB_CLOSE_OTHERS, "Close other tabs").icon(icons.get_close());
+    let items = vec![
+        Item::new(TAB_DUPLICATE, "Duplicate session").icon(icons.get_tab_plus()),
+        match menu.reconnect_blocked {
+            Some(why) => reconnect.disabled(why),
+            None => reconnect,
+        },
+        Item::new(TAB_RENAME, "Rename tab").icon(icons.get_rename()),
+        Item::separator(),
+        match (&menu.host, menu.local) {
+            (Some(_), _) => show_host,
+            (None, true) => show_host.disabled("local shell"),
+            (None, false) => show_host.disabled("not a saved host"),
+        },
+        Item::new(TAB_COPY_TITLE, "Copy title").icon(icons.get_clipboard()),
+        Item::separator(),
+        if menu.others { close_others } else { close_others.disabled("only tab") },
+        Item::new(TAB_CLOSE, "Close tab").icon(icons.get_close()),
+    ];
+    let (weak, ctx, act) = (ui.as_weak(), ctx.clone(), Rc::new(act));
+    overlay::show_context_menu(ui, x, y, items, move |pick| {
+        let Some(ui) = weak.upgrade() else { return };
+        match pick.as_str() {
+            TAB_DUPLICATE => match (&menu.host, menu.local) {
+                (_, true) => {
+                    act(&|t| {
+                        t.new_local();
+                        true
+                    });
+                    ui.invoke_focus_terminal();
+                }
+                (Some(host), _) => hosts::connect(&ctx, host),
+                (None, false) => {
+                    if let Err(e) = ssh_session::duplicate_tab(&ctx, id) {
+                        overlay::toast_error(&format!("Could not duplicate the session: {e}"));
+                    }
+                }
+            },
+            TAB_RECONNECT => {
+                if let (Ok(mut session), Ok(mut tabs)) = (ctx.ssh.try_borrow_mut(), ctx.tabs.try_borrow_mut())
+                    && let Some(job) = tabs.reconnect_now(id)
+                {
+                    session.start_reconnect(&mut tabs, job);
+                }
+            }
+            TAB_RENAME => ui.set_tab_renaming(id),
+            TAB_SHOW_HOST => {
+                if let Some(host) = &menu.host {
+                    ui.set_settings_shown(false);
+                    hosts::select_host(&ctx, host.clone());
+                }
+            }
+            TAB_COPY_TITLE => overlay::copy_text(&menu.label, "Title copied"),
+            // Several live sessions end in one click, so ask first; closing a single tab stays one click.
+            TAB_CLOSE_OTHERS => match ctx.tabs.try_borrow().map(|t| t.live_others(id)).unwrap_or(0) {
+                0 => act(&|t| t.close_others(id)),
+                n => {
+                    let act = act.clone();
+                    let title = if n == 1 { "Close 1 other tab?".to_string() } else { format!("Close {n} other tabs?") };
+                    let body = "Their sessions end and anything unsaved in them is lost.";
+                    overlay::show_confirm(&ui, &title, body, "Close tabs", "Cancel", true, move || {
+                        act(&|t| t.close_others(id))
+                    });
+                }
+            },
+            TAB_CLOSE => act(&|t| t.close(id)),
+            _ => {}
+        }
+    });
+}
+
 fn menu_row(id: &str, label: &str, hint: &str) -> MenuRow {
-    MenuRow { id: id.into(), label: label.into(), hint: hint.into(), check: false, sep: false, danger: false, head: false }
+    MenuRow { id: id.into(), label: label.into(), hint: hint.into(), ..Default::default() }
 }
 
 /// Title-bar buttons and edges of the frameless window.

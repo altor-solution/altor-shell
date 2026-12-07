@@ -17,8 +17,8 @@ use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app_ctx::{AppCtx, ForwardBadge};
-use crate::overlay::{self, Anchor};
-use crate::{ForwardRow, ForwardsBridge, MenuRow, Nav, Ov, Tone};
+use crate::overlay::{self, Anchor, Item as MenuItem};
+use crate::{ForwardRow, ForwardsBridge, Icons, MenuRow, Nav, Tone};
 
 /// How often status changes from the runtime are picked up.
 const TICK: Duration = Duration::from_millis(100);
@@ -216,6 +216,10 @@ pub fn install(ctx: &Rc<AppCtx>) {
     bridge.on_pick_host({
         let ctx = ctx.clone();
         move |x, y, w, h| pick_host(&ctx, x, y, w, h)
+    });
+    overlay::on_context_menu("forward", {
+        let ctx = ctx.clone();
+        move |id, x, y| rule_menu(&ctx, id, x, y)
     });
     bridge.set_ready(true);
 }
@@ -663,14 +667,11 @@ fn pick_host(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32, h: f32) {
             label: h.label.as_str().into(),
             hint: format!("{}@{}", h.user, h.address).into(),
             check: current.as_deref() == Some(id.as_str()),
-            sep: false,
-            danger: false,
-            head: false,
+            ..Default::default()
         })
         .collect();
-    ui.global::<Ov>().set_pop_w(w);
     let ctx = ctx.clone();
-    overlay::show_menu(&ui, Anchor { x, y: y + h, right: false }, rows, move |host_id| {
+    overlay::show_menu(&ui, Anchor { x, y: y + h, right: false }, Some(w), rows, move |host_id| {
         let label = Saved::read(&ctx).map(|saved| saved.host_label(Some(&host_id))).unwrap_or_default();
         with_page(|page| {
             if let Some(editor) = page.editor.as_mut() {
@@ -681,4 +682,121 @@ fn pick_host(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32, h: f32) {
             ui.global::<ForwardsBridge>().set_ed_host(label.into());
         }
     });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Context menu
+
+/// Row ids of a rule's context menu.
+const RULE_START_STOP: &str = "start-stop";
+const RULE_EDIT: &str = "edit";
+const RULE_DUPLICATE: &str = "duplicate";
+const RULE_COPY_ADDRESS: &str = "copy-address";
+const RULE_DELETE: &str = "delete";
+
+/// Where the rule is used from this machine: the address a local or SOCKS rule listens on, or the destination a
+/// remote rule hands its connections to.
+fn local_address(f: &Forward) -> String {
+    let (host, port) = match f.kind {
+        ForwardKind::Local | ForwardKind::Dynamic => (bind_of(&f.bind_addr), f.bind_port),
+        ForwardKind::Remote => (f.dest_host.trim(), f.dest_port),
+    };
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// A rule's context menu, on its table row.
+fn rule_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Some(rule) = Saved::read(ctx).and_then(|saved| saved.rule(id).cloned()) else { return };
+    let active = with_page(|page| page.runs.get(id).is_some_and(Run::active)).unwrap_or(false);
+    let icons = ui.global::<Icons>();
+    let address = local_address(&rule);
+    let items = vec![
+        if active {
+            MenuItem::new(RULE_START_STOP, "Stop forwarding").icon(icons.get_stop())
+        } else {
+            MenuItem::new(RULE_START_STOP, "Start forwarding").icon(icons.get_play())
+        },
+        MenuItem::new(RULE_EDIT, "Edit rule").icon(icons.get_edit()),
+        MenuItem::new(RULE_DUPLICATE, "Duplicate").icon(icons.get_copy()),
+        MenuItem::separator(),
+        MenuItem::new(RULE_COPY_ADDRESS, "Copy local address").icon(icons.get_clipboard()).note(&address),
+        MenuItem::separator(),
+        MenuItem::new(RULE_DELETE, "Delete rule").icon(icons.get_trash()).danger(),
+    ];
+    let (ctx, id) = (ctx.clone(), id.to_string());
+    overlay::show_context_menu(&ui, x, y, items, move |pick| match pick.as_str() {
+        // Re-read the state: the rule may have started or stopped on its own while the menu was open.
+        RULE_START_STOP if with_page(|page| page.runs.get(&id).is_some_and(Run::active)).unwrap_or(false) => stop(&ctx, &id),
+        RULE_START_STOP => start(&ctx, &id),
+        RULE_EDIT => open_editor(&ctx, Some(id.clone())),
+        RULE_DUPLICATE => duplicate_rule(&ctx, &rule),
+        RULE_COPY_ADDRESS => overlay::copy_text(&address, "Address copied"),
+        RULE_DELETE => confirm_delete_rule(&ctx, &id, &rule.label),
+        _ => {}
+    });
+}
+
+/// Saves a copy of `rule` under "<label> copy" and opens it in the editor. The copy does not start on unlock: it
+/// listens on the same port, so both would not run at once.
+fn duplicate_rule(ctx: &Rc<AppCtx>, rule: &Forward) {
+    let item = Item::new(ItemData::Forward(Forward { label: format!("{} copy", rule.label), auto_start: false, ..rule.clone() }));
+    let id = item.id.clone();
+    let put = match ctx.vault.try_borrow_mut() {
+        Ok(mut vault) => match vault.as_mut() {
+            Some(vault) => vault.put(item).map_err(|e| e.to_string()),
+            None => Err("the vault is locked".to_string()),
+        },
+        Err(_) => Err("busy, try again".to_string()),
+    };
+    match put {
+        Ok(()) => {
+            ctx.notify_items_changed(std::slice::from_ref(&id));
+            open_editor(ctx, Some(id));
+        }
+        Err(e) => overlay::toast_error(&format!("Could not duplicate the rule: {e}")),
+    }
+}
+
+/// Asks, then deletes rule `id`; a running rule stops and an editor open on it closes.
+fn confirm_delete_rule(ctx: &Rc<AppCtx>, id: &str, label: &str) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let (ctx, id) = (ctx.clone(), id.to_string());
+    let title = format!("Delete \u{201c}{label}\u{201d}?");
+    let body = "The rule is removed from the vault on every device. If it is running here, it stops.";
+    overlay::show_confirm(&ui, &title, body, "Delete rule", "Cancel", true, move || {
+        let result = match ctx.vault.try_borrow_mut() {
+            Ok(mut vault) => match vault.as_mut() {
+                Some(vault) => vault.delete(&id).map_err(|e| e.to_string()),
+                None => Err("the vault is locked".to_string()),
+            },
+            Err(_) => Err("busy, try again".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                if with_page(|page| page.editor.as_ref().and_then(|e| e.id.as_deref()) == Some(id.as_str())).unwrap_or(false) {
+                    close_editor(&ctx);
+                }
+                ctx.notify_items_changed(std::slice::from_ref(&id));
+            }
+            Err(e) => overlay::toast_error(&format!("Could not delete the rule: {e}")),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(kind: ForwardKind, bind_addr: &str, bind_port: u16, dest_host: &str, dest_port: u16) -> Forward {
+        Forward { kind, bind_addr: bind_addr.into(), bind_port, dest_host: dest_host.into(), dest_port, ..Forward::default() }
+    }
+
+    #[test]
+    fn the_copied_local_address_is_where_this_machine_reaches_the_rule() {
+        assert_eq!(local_address(&rule(ForwardKind::Local, "127.0.0.1", 5433, "localhost", 5432)), "127.0.0.1:5433");
+        assert_eq!(local_address(&rule(ForwardKind::Dynamic, "", 1080, "", 0)), format!("{DEFAULT_BIND}:1080"), "an empty bind address listens on the default");
+        assert_eq!(local_address(&rule(ForwardKind::Remote, "0.0.0.0", 8080, "127.0.0.1", 3000)), "127.0.0.1:3000", "a remote rule lands on its destination here");
+        assert_eq!(local_address(&rule(ForwardKind::Local, "::1", 8022, "db", 22)), "[::1]:8022");
+    }
 }

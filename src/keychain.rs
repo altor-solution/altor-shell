@@ -15,7 +15,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
-use crate::{KeyRow, KeysBridge, Nav, Ov, Page, hosts, overlay};
+use crate::overlay::Item as MenuItem;
+use crate::{Icons, KeyRow, KeysBridge, Nav, Ov, Page, hosts, overlay};
 
 pub type KeyId = String;
 
@@ -102,14 +103,19 @@ pub fn install(ctx: &Rc<AppCtx>) {
             s.entries.iter().find(|e| Some(&e.id) == s.selected.as_ref()).map(|e| e.public.clone())
         });
         let Some(public) = public else { return };
-        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(public)) {
-            Ok(()) => overlay::toast("Public key copied", None),
-            Err(_) => overlay::toast_error("Could not copy to the clipboard"),
-        }
+        overlay::copy_text(&public, "Public key copied");
     });
     b.on_delete_key({
         let ctx = ctx.clone();
-        move || ask_delete(&ctx)
+        move || {
+            if let Some(id) = STATE.with(|s| s.borrow().selected.clone()) {
+                ask_delete(&ctx, &id);
+            }
+        }
+    });
+    overlay::on_context_menu("key", {
+        let ctx = ctx.clone();
+        move |index, x, y| key_menu(&ctx, index, x, y)
     });
     b.on_open_host({
         let ctx = ctx.clone();
@@ -345,11 +351,11 @@ fn update_key(ctx: &Rc<AppCtx>, id: &str, edit: impl FnOnce(&mut Key)) -> Result
     vault.put(item).map_err(|e| e.to_string())
 }
 
-fn ask_delete(ctx: &Rc<AppCtx>) {
+fn ask_delete(ctx: &Rc<AppCtx>, id: &str) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let Some((id, label, used)) = STATE.with(|s| {
         let s = s.borrow();
-        let e = s.entries.iter().find(|e| Some(&e.id) == s.selected.as_ref())?;
+        let e = s.entries.iter().find(|e| e.id == id)?;
         Some((e.id.clone(), e.label.clone(), e.used_by.len()))
     }) else {
         return;
@@ -376,7 +382,12 @@ fn ask_delete(ctx: &Rc<AppCtx>) {
             };
             match outcome {
                 DeleteOutcome::Deleted => {
-                    STATE.with(|s| s.borrow_mut().selected = None);
+                    STATE.with(|s| {
+                        let mut s = s.borrow_mut();
+                        if s.selected.as_ref() == Some(&id) {
+                            s.selected = None;
+                        }
+                    });
                     ctx.notify_items_changed(&[id.clone()]);
                     overlay::toast("Key deleted", None);
                 }
@@ -385,6 +396,87 @@ fn ask_delete(ctx: &Rc<AppCtx>) {
             }
         },
     );
+}
+
+/// Why a key cannot be deleted from its menu: the hosts that still sign in with it. `None` when none do.
+fn delete_blocker(used_by: usize) -> Option<String> {
+    match used_by {
+        0 => None,
+        1 => Some("used by 1 host".into()),
+        n => Some(format!("used by {n} hosts")),
+    }
+}
+
+/// Row ids of a key's context menu; a "Show hosts using it" child row is `KEY_HOST` + the host's id.
+const KEY_COPY_PUBLIC: &str = "copy-public";
+const KEY_COPY_FINGERPRINT: &str = "copy-fingerprint";
+const KEY_SAVE_PUBLIC: &str = "save-public";
+const KEY_RENAME: &str = "rename";
+const KEY_HOSTS: &str = "hosts";
+const KEY_HOST: &str = "host:";
+const KEY_DELETE: &str = "delete";
+
+/// A key's context menu, on its card; `index` is the card's place in the list.
+fn key_menu(ctx: &Rc<AppCtx>, index: &str, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Some((id, label, public, fingerprint, used_by)) = STATE.with(|s| {
+        let s = s.borrow();
+        let e = s.entries.get(index.parse::<usize>().ok()?)?;
+        Some((e.id.clone(), e.label.clone(), e.public.clone(), e.fingerprint.clone(), e.used_by.clone()))
+    }) else {
+        return;
+    };
+    let icons = ui.global::<Icons>();
+    let hosts_row = MenuItem::new(KEY_HOSTS, "Show hosts using it").icon(icons.get_server());
+    let hosts_row = if used_by.is_empty() {
+        hosts_row.disabled("not used")
+    } else {
+        hosts_row.submenu(used_by.iter().map(|(host, name)| MenuItem::new(&format!("{KEY_HOST}{host}"), name)).collect())
+    };
+    let delete_row = MenuItem::new(KEY_DELETE, "Delete key").icon(icons.get_trash()).danger();
+    let items = vec![
+        MenuItem::new(KEY_COPY_PUBLIC, "Copy public key").icon(icons.get_copy()),
+        MenuItem::new(KEY_COPY_FINGERPRINT, "Copy fingerprint").icon(icons.get_fingerprint()),
+        MenuItem::new(KEY_SAVE_PUBLIC, "Save public key as…").icon(icons.get_export()),
+        MenuItem::separator(),
+        MenuItem::new(KEY_RENAME, "Rename").icon(icons.get_rename()),
+        hosts_row,
+        MenuItem::separator(),
+        match delete_blocker(used_by.len()) {
+            Some(why) => delete_row.disabled(&why),
+            None => delete_row,
+        },
+    ];
+    let ctx = ctx.clone();
+    overlay::show_context_menu(&ui, x, y, items, move |pick| match pick.as_str() {
+        KEY_COPY_PUBLIC => overlay::copy_text(&public, "Public key copied"),
+        KEY_COPY_FINGERPRINT => overlay::copy_text(&fingerprint, "Fingerprint copied"),
+        KEY_SAVE_PUBLIC => save_public(&label, &public),
+        KEY_RENAME => {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            let b = ui.global::<KeysBridge>();
+            b.set_focus_label(true);
+            STATE.with(|s| s.borrow_mut().selected = Some(id.clone()));
+            show_detail(&ctx);
+        }
+        KEY_DELETE => ask_delete(&ctx, &id),
+        other => {
+            if let Some(host) = other.strip_prefix(KEY_HOST) {
+                ctx.set_page(Page::Hosts);
+                hosts::select_host(&ctx, host.to_string());
+            }
+        }
+    });
+}
+
+/// Writes the public key line to a file the user picks, `<label>.pub` by default.
+fn save_public(label: &str, public: &str) {
+    // The native dialog runs its own loop: nothing is borrowed while it is open.
+    let Some(path) = rfd::FileDialog::new().set_title("Save public key").set_file_name(format!("{label}.pub")).save_file() else { return };
+    match std::fs::write(&path, format!("{}\n", public.trim_end())) {
+        Ok(()) => overlay::toast("Public key saved", None),
+        Err(e) => overlay::toast_error(&format!("Could not save the public key: {e}")),
+    }
 }
 
 /// Reads a key file (never more than the size limit) and starts the import.
@@ -756,6 +848,18 @@ mod tests {
         add_host(&mut v, "ovh-relay", &key);
         assert_eq!(delete_key(&mut v, &key), DeleteOutcome::InUse(vec!["ovh-relay".to_owned()]));
         assert!(matches!(v.get(&key), Ok(Some(_))));
+    }
+
+    #[test]
+    fn a_key_in_use_cannot_be_deleted_from_its_menu_which_says_by_how_many_hosts() {
+        let dir = TempDir::new();
+        let mut v = vault(&dir);
+        let used = add_key(&mut v, "laptop");
+        add_host(&mut v, "ovh-relay", &used);
+        add_host(&mut v, "raspberry", &used);
+        add_key(&mut v, "spare");
+        let blockers: Vec<(String, Option<String>)> = entries_of(&v).into_iter().map(|e| (e.label, delete_blocker(e.used_by.len()))).collect();
+        assert_eq!(blockers, [("laptop".to_owned(), Some("used by 2 hosts".to_owned())), ("spare".to_owned(), None)]);
     }
 
     #[test]

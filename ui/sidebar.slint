@@ -3,6 +3,7 @@ import { IconButton, Icon, Icons } from "primitives.slint";
 import { NavLink, SessionRow, SectionHead, Tone } from "controls.slint";
 import { TabItem, TabRename } from "titlebar.slint";
 import { HostsStyle } from "hosts.slint";
+import { Ov } from "state.slint";
 
 // A nav link that can be switched off: dimmed, no hover, no click.
 component SideLink inherits Rectangle {
@@ -64,8 +65,8 @@ export component Sidebar inherits Rectangle {
     callback new-menu(length, length);
     callback editing-done();
 
-    // Id of the row being renamed, or -1.
-    property <int> renaming: -1;
+    // Id of the row being renamed, or -1; its context menu's Rename sets it too.
+    in-out property <int> renaming: -1;
 
     width: Theme.sidebar-width;
     clip: true;
@@ -151,6 +152,7 @@ export component Sidebar inherits Rectangle {
                         if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.tab-press(item.id, parent.y + self.mouse-y); }
                         if e.kind == PointerEventKind.up && e.button == PointerEventButton.middle { root.tab-close(item.id); }
                         if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.tab-release(); }
+                        if Ov.is-menu-press(e) { Ov.context-menu("tab", item.id + "", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
                     }
                     moved => { if self.pressed { root.tab-move(parent.y + self.mouse-y); } }
                     double-clicked => { root.renaming = item.id; }

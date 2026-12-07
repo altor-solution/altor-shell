@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { Icon, Icons } from "primitives.slint";
 import { Btn, Badge, Card, Panel, Note, Sw, Seg, Spinner, Tone } from "controls.slint";
 import { DialogInput } from "ssh-dialogs.slint";
+import { Ov } from "state.slint";
 
 // One key card.
 export struct KeyRow { label: string, sub: string, fingerprint: string }
@@ -23,6 +24,8 @@ export global KeysBridge {
     in property <string> sel-public;
     in property <[string]> sel-used;
     callback select(int);
+    // Set by Rust when a key's context menu asks to rename it: the panel's label field takes the focus and clears it.
+    in-out property <bool> focus-label;
     callback close-panel();
     callback rename(string);
     callback copy-public();
@@ -57,6 +60,8 @@ export global KeysBridge {
 component KeyCard inherits Card {
     in property <KeyRow> info;
     callback clicked;
+    // A right-click on the card, at this window point.
+    callback menu(length, length);
     height: 84px;
     VerticalLayout {
         padding: 12px;
@@ -82,6 +87,9 @@ component KeyCard inherits Card {
     TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if Ov.is-menu-press(e) { root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        }
     }
 }
 
@@ -138,6 +146,7 @@ export component KeychainPage inherits Rectangle {
                             info: row;
                             selected: KeysBridge.selected == i;
                             clicked => { KeysBridge.select(i); }
+                            menu(x, y) => { Ov.context-menu("key", i + "", x, y); }
                         }
                     }
                     Rectangle {
@@ -176,6 +185,20 @@ export component KeychainPage inherits Rectangle {
                 vertical-stretch: 0;
                 text <=> KeysBridge.sel-label;
                 committed(text) => { KeysBridge.rename(text); }
+                // The panel may open with the request (init) or already be open (changed).
+                property <bool> asked: KeysBridge.focus-label;
+                changed asked => {
+                    if self.asked {
+                        self.focus-input();
+                        KeysBridge.focus-label = false;
+                    }
+                }
+                init => {
+                    if KeysBridge.focus-label {
+                        self.focus-input();
+                        KeysBridge.focus-label = false;
+                    }
+                }
             }
             VerticalLayout {
                 spacing: 5px;

@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icon, IconSlot, IconButton, Icons } from "primitives.slint";
+import { Ov } from "state.slint";
 
 // Semantic colour of a status: dots, badges, banners, stat values.
 export enum Tone { accent, ok, warn, danger, neutral }
@@ -285,6 +286,8 @@ export component PillTab inherits Rectangle {
     callback drag-start(length);
     callback drag-move(length);
     callback drag-end;
+    // A right-click on the tab, at this window point.
+    callback menu(length, length);
     property <bool> hovered: ta.has-hover || close-ta.has-hover;
     height: 28px;
     width: row.preferred-width;
@@ -299,6 +302,7 @@ export component PillTab inherits Rectangle {
             if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.drag-start(self.mouse-x); }
             if e.kind == PointerEventKind.up && e.button == PointerEventButton.middle { root.middle-clicked(); }
             if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel { root.drag-end(); }
+            if Ov.is-menu-press(e) { root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
         }
         moved => { if self.pressed { root.drag-move(self.mouse-x); } }
     }
@@ -459,10 +463,18 @@ export component BucketHead inherits Rectangle {
     in property <bool> open: true;
     callback toggled;
     callback add;
+    // A right-click on the bucket, at this window point.
+    callback menu(length, length);
     height: 21px + 8px;
     border-radius: 5px;
     background: ta.has-hover ? Theme.hover.with-alpha(0.05) : transparent;
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+        pointer-event(e) => {
+            if Ov.is-menu-press(e) { root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        }
+    }
     HorizontalLayout {
         padding: 4px;
         padding-left: 6px;

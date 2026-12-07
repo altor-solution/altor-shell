@@ -2,6 +2,7 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Btn, Badge, Banner, Card, Tone } from "controls.slint";
 import { Icons, IconButton } from "primitives.slint";
+import { Ov } from "state.slint";
 
 // One trusted host key as the table shows it: `hashed` rows carry the shortened `|1|salt…=` name instead of a host.
 export struct KnownRow { id: string, host: string, hashed: bool, key-type: string, fingerprint: string, added: string }
@@ -24,7 +25,13 @@ component KnownTableRow inherits Rectangle {
     height: 49px;
     background: ta.has-hover ? Theme.hover : transparent;
     Rectangle { y: 0px; height: 1px; background: Theme.line; }
-    ta := TouchArea { }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if Ov.is-menu-press(e) {
+                Ov.context-menu("known-host", root.entry.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
     HorizontalLayout {
         padding-left: 14px;
         padding-right: 14px;

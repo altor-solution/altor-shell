@@ -235,9 +235,24 @@ impl SshSession {
 
     /// Asks the pool for the tab's connection again (joining one a sibling tab already opened); the shell follows
     /// when `Connected` arrives. Signing in runs the same path as the first connect, so a password is asked again.
-    fn start_reconnect(&mut self, tabs: &mut Tabs, job: Reconnect) {
+    pub fn start_reconnect(&mut self, tabs: &mut Tabs, job: Reconnect) {
         let Reconnect { id, key, target, signin } = job;
-        let auth = match signin {
+        let auth = match self.auth_for(signin) {
+            Ok(auth) => auth,
+            // A key that cannot be read will not become readable by waiting.
+            Err(e) => return self.reconnect_failed(tabs, id, LostKind::Auth, &e),
+        };
+        let stored = self.store.as_ref().map(|s| s.entries_for(&target.host, target.port)).unwrap_or_default();
+        let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
+        if let Err(e) = self.send(Cmd::Connect { key, holder: holder(id), target, auth, known_key_algs }) {
+            self.reconnect_failed(tabs, id, LostKind::Network, &e);
+        }
+    }
+
+    /// How a tab that signs in with `signin` authenticates now: a password or passphrase is asked for again, a key is
+    /// read again from its file or the vault.
+    fn auth_for(&self, signin: Signin) -> Result<Auth, String> {
+        match signin {
             Signin::Password => Ok(Auth::Password(None)),
             Signin::KeyboardInteractive => Ok(Auth::KeyboardInteractive),
             Signin::KeyFile(path) => read_key_at(&path).map(|key| Auth::Key { key, passphrase: None }),
@@ -248,16 +263,6 @@ impl SshSession {
                 },
                 Err(_) => Err("Busy, try again.".to_string()),
             },
-        };
-        let auth = match auth {
-            Ok(auth) => auth,
-            // A key that cannot be read will not become readable by waiting.
-            Err(e) => return self.reconnect_failed(tabs, id, LostKind::Auth, &e),
-        };
-        let stored = self.store.as_ref().map(|s| s.entries_for(&target.host, target.port)).unwrap_or_default();
-        let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
-        if let Err(e) = self.send(Cmd::Connect { key, holder: holder(id), target, auth, known_key_algs }) {
-            self.reconnect_failed(tabs, id, LostKind::Network, &e);
         }
     }
 
@@ -666,6 +671,23 @@ pub fn connect_host(ctx: &Rc<AppCtx>, host_id: HostId, spec: ConnectSpec) -> Res
         let mut tabs = ctx.tabs.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
         let id = tabs.open_ssh(key.clone(), target.clone(), &title, Some((avatar, tint)), signin);
         session.start(&mut tabs, id, key, target, auth);
+    }
+    if let Some(ui) = ctx.app.upgrade() {
+        show_active(&ui, &ctx.shared);
+        ui.invoke_focus_terminal();
+    }
+    Ok(())
+}
+
+/// Opens another tab like SSH tab `id` (same connection, target and sign-in) and shows it.
+pub fn duplicate_tab(ctx: &Rc<AppCtx>, id: TabId) -> Result<(), String> {
+    {
+        let mut session = ctx.ssh.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
+        let mut tabs = ctx.tabs.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
+        let (key, target, label, avatar, signin) = tabs.ssh_spec(id).ok_or("the tab is closed")?;
+        let auth = session.auth_for(signin.clone())?;
+        let new = tabs.open_ssh(key.clone(), target.clone(), &label, avatar, signin);
+        session.start(&mut tabs, new, key, target, auth);
     }
     if let Some(ui) = ctx.app.upgrade() {
         show_active(&ui, &ctx.shared);

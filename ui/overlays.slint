@@ -7,14 +7,9 @@ import { MenuRow, MenuPlace, Ov } from "state.slint";
 export component MenuItemRow inherits Rectangle {
     in property <MenuRow> r;
     in property <bool> cur;
-    // Context-menu look (see MenuEntry): an icon column, a key cap, a note or a submenu arrow on the right. Select lists
+    // Context-menu look (see MenuRow): an icon column, a key cap, a note or a submenu arrow on the right. Select lists
     // and plain menus leave it off.
     in property <bool> context;
-    in property <image> icon;
-    in property <string> kbd;
-    in property <string> note;
-    in property <bool> disabled;
-    in property <bool> submenu;
     callback picked;
     // The pointer entered (true) or left the row; a menu opens or closes child menus on it.
     callback hover(bool);
@@ -23,18 +18,18 @@ export component MenuItemRow inherits Rectangle {
     if r.head: Text { x: 9px; text: r.label; color: context ? Theme.muted : Theme.faint; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
     if context && !r.sep && !r.head: Rectangle {
         border-radius: 4px;
-        background: !root.disabled && (cta.has-hover || cur) ? Theme.hover : transparent;
+        background: !r.disabled && (cta.has-hover || cur) ? Theme.hover : transparent;
         animate background { duration: Theme.d-hover; }
-        opacity: root.disabled ? 0.45 : 1.0;
+        opacity: r.disabled ? 0.45 : 1.0;
         HorizontalLayout {
             padding-left: 9px;
             padding-right: 9px;
             spacing: 10px;
             Rectangle {
                 width: 15px;
-                if root.icon.width > 0: Icon {
+                if r.icon.width > 0: Icon {
                     y: (parent.height - self.height) / 2;
-                    source: root.icon;
+                    source: r.icon;
                     width: 15px;
                     height: 15px;
                     tint: r.danger ? Theme.danger : Theme.muted;
@@ -52,33 +47,33 @@ export component MenuItemRow inherits Rectangle {
                 width: 14px;
                 Icon { source: Icons.check; width: 14px; height: 14px; tint: Theme.accent; y: (parent.height - self.height) / 2; }
             }
-            if root.submenu: Rectangle {
+            if r.submenu: Rectangle {
                 width: 13px;
                 Icon { source: Icons.chevron-right; width: 13px; height: 13px; tint: Theme.dim; y: (parent.height - self.height) / 2; }
             }
-            if !root.submenu && root.kbd != "": Rectangle {
+            if !r.submenu && r.kbd != "": Rectangle {
                 width: cap.preferred-width + 12px;
                 Rectangle {
                     y: (parent.height - self.height) / 2;
                     height: 18px;
                     border-radius: 4px;
                     background: Theme.line;
-                    cap := Text { text: root.kbd; color: Theme.dim; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                    cap := Text { text: r.kbd; color: Theme.dim; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                 }
             }
-            if !root.submenu && root.kbd == "" && root.note != "": Text {
-                text: root.note;
+            if !r.submenu && r.kbd == "" && r.note != "": Text {
+                text: r.note;
                 color: Theme.dim;
                 font-size: 11.5px;
                 vertical-alignment: center;
             }
         }
         cta := TouchArea {
-            enabled: !root.disabled;
+            enabled: !r.disabled;
             mouse-cursor: pointer;
             accessible-role: button;
             accessible-label: r.label;
-            accessible-description: root.disabled ? root.note : root.kbd;
+            accessible-description: r.disabled ? r.note : r.kbd;
             changed has-hover => { root.hover(self.has-hover); }
             clicked => { root.picked(); }
         }
@@ -121,7 +116,7 @@ export component PopHost inherits Rectangle {
     property <length> bw: Ov.pop-context ? root.context-w : Ov.pop-w;
     property <length> bh: col.preferred-height + 10px;
     property <length> context-w: 236px;
-    property <MenuPlace> at: Ov.place-at-pointer(Ov.pop-x, Ov.pop-y, bw, bh, root.width, root.height);
+    property <MenuPlace> at: Ov.place-at-pointer(Ov.pop-right ? Ov.pop-x - bw : Ov.pop-x, Ov.pop-y, bw, bh, root.width, root.height);
     // Top of the parent row of the open child menu, and whether that menu is about to close (the pointer moved on to
     // a plain row; the delay lets it cross other rows on its way into the child menu).
     property <length> sub-row-y;
@@ -173,16 +168,11 @@ export component PopHost inherits Rectangle {
             padding: 5px;
             spacing: Ov.pop-context ? 0px : 1px;
             for e[i] in Ov.menu: MenuItemRow {
-                r: e.row;
+                r: e;
                 context: Ov.pop-context;
-                icon: e.icon;
-                kbd: e.kbd;
-                note: e.note;
-                disabled: e.disabled;
-                submenu: e.submenu;
                 cur: Ov.sub-parent == i;
                 picked => {
-                    if e.submenu { root.open-sub(i, self.absolute-position.y); } else { Ov.menu-pick(e.row.id); }
+                    if e.submenu { root.open-sub(i, self.absolute-position.y); } else { Ov.menu-pick(e.id); }
                 }
                 hover(on) => {
                     if on && e.submenu && !e.disabled {
@@ -224,13 +214,9 @@ export component PopHost inherits Rectangle {
         subcol := VerticalLayout {
             padding: 5px;
             for e in Ov.sub-menu: MenuItemRow {
-                r: e.row;
+                r: e;
                 context: true;
-                icon: e.icon;
-                kbd: e.kbd;
-                note: e.note;
-                disabled: e.disabled;
-                picked => { Ov.menu-pick(e.row.id); }
+                picked => { Ov.menu-pick(e.id); }
                 hover(on) => { if on { root.sub-closing = false; } }
             }
         }
@@ -268,16 +254,28 @@ export component SelectHost inherits Rectangle {
                 border-width: 1px;
                 border-color: q.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
                 Icon { x: 8px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
-                q := TextInput {
-                    x: 28px;
-                    width: parent.width - 36px;
-                    height: parent.height;
-                    vertical-alignment: center;
-                    single-line: true;
-                    color: Theme.text;
-                    font-size: Theme.font-sm + 1px;
-                    text <=> Ov.sel-query;
-                    edited => { Ov.sel-filter(self.text); }
+                // The search field is outside the window's shortcut scope, so it closes the list on Esc itself.
+                FocusScope {
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    capture-key-pressed(e) => {
+                        if e.text == Key.Escape {
+                            Ov.sel-open = false;
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    q := TextInput {
+                        x: 28px;
+                        width: parent.width - 36px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        single-line: true;
+                        color: Theme.text;
+                        font-size: Theme.font-sm + 1px;
+                        text <=> Ov.sel-query;
+                        edited => { Ov.sel-filter(self.text); }
+                    }
                 }
                 if Ov.sel-query == "": Text { x: 28px; text: "Search"; color: Theme.faint; font-size: Theme.font-sm + 1px; vertical-alignment: center; }
             }
@@ -301,28 +299,41 @@ export component OverlayFrame inherits Rectangle {
     visible: p > 0.001;
     Rectangle { background: Theme.scrim; opacity: p; }
     TouchArea { enabled: root.open; clicked => { root.dismiss(); } }
-    card := Rectangle {
-        width: min(card-w, root.width - 32px);
-        height: min(card-h >= 0px ? card-h : body.preferred-height, root.height - 32px);
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2 + (1 - p) * 8px;
-        opacity: p;
-        transform-scale: 0.985 + 0.015 * p;
-        background: Theme.surface-overlay;
-        border-radius: Theme.radius-dialog;
-        border-width: 1px;
-        border-color: root.card-border;
-        drop-shadow-blur: 48px;
-        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.55 : 0.25);
-        drop-shadow-offset-y: 16px;
-        TouchArea { }
-        body := VerticalLayout {
-            padding-left: 24px;
-            padding-right: 24px;
-            padding-top: 22px;
-            padding-bottom: 22px;
-            spacing: 14px;
-            @children
+    // A dialog is outside the window's shortcut scope: Esc while one of its menus or lists is open closes that first.
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape && (Ov.pop-open || Ov.sel-open) {
+                Ov.pop-open = false;
+                Ov.sel-open = false;
+                return accept;
+            }
+            return reject;
+        }
+        card := Rectangle {
+            width: min(card-w, root.width - 32px);
+            height: min(card-h >= 0px ? card-h : body.preferred-height, root.height - 32px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2 + (1 - p) * 8px;
+            opacity: p;
+            transform-scale: 0.985 + 0.015 * p;
+            background: Theme.surface-overlay;
+            border-radius: Theme.radius-dialog;
+            border-width: 1px;
+            border-color: root.card-border;
+            drop-shadow-blur: 48px;
+            drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.55 : 0.25);
+            drop-shadow-offset-y: 16px;
+            TouchArea { }
+            body := VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 22px;
+                padding-bottom: 22px;
+                spacing: 14px;
+                @children
+            }
         }
     }
 }

@@ -293,6 +293,11 @@ component HostDrawer inherits FocusScope {
             HostsBridge.ed-save();
             return accept;
         }
+        // Ctrl+Enter saves and connects, as the footer's Connect button does.
+        if e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && e.text == Key.Return {
+            HostsBridge.ed-connect();
+            return accept;
+        }
         return reject;
     }
     Rectangle {
@@ -485,6 +490,8 @@ component HostDrawer inherits FocusScope {
                         Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.warn; }
                     }
                     if !HostsBridge.ed-new && HostsBridge.ed-dirty: Text { text: "Unsaved"; color: Theme.warn; font-size: 12px; vertical-alignment: center; }
+                    // Keeps the buttons right-aligned while the mark is hidden and this row would otherwise be empty.
+                    Rectangle { horizontal-stretch: 1; }
                 }
                 if HostsBridge.ed-new: Btn { kind: 4; label: "Cancel"; clicked => { HostsBridge.ed-close(); } }
                 if !HostsBridge.ed-new: Btn { kind: 4; label: "Discard"; enabled: HostsBridge.ed-dirty; clicked => { HostsBridge.ed-discard(); } }
@@ -553,24 +560,34 @@ export component HostsPage inherits Rectangle {
                 }
                 for sec in HostsBridge.sections: VerticalLayout {
                     spacing: 10px;
-                    HorizontalLayout {
-                        spacing: 6px;
-                        Rectangle {
-                            width: 14px;
-                            Icon { y: (parent.height - self.height) / 2; source: Icons.hash; width: 14px; height: 14px; tint: HostsStyle.group-ink(sec.tint); }
+                    Rectangle {
+                        height: head.preferred-height;
+                        TouchArea {
+                            pointer-event(e) => {
+                                if Ov.is-menu-press(e) {
+                                    Ov.context-menu("group", sec.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            }
                         }
-                        Text { text: sec.name; color: Theme.bucket; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
-                        Text { text: sec.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            Rectangle { x: 8px; width: parent.width - 8px; y: parent.height / 2; height: 1px; background: Theme.line; }
-                        }
-                        if sec.id != "": IconButton {
-                            size: 22px;
-                            icon-size: 13px;
-                            icon: Icons.gear;
-                            radius: 5px;
-                            clicked => { HostsBridge.edit-group(sec.id); }
+                        head := HorizontalLayout {
+                            spacing: 6px;
+                            Rectangle {
+                                width: 14px;
+                                Icon { y: (parent.height - self.height) / 2; source: Icons.hash; width: 14px; height: 14px; tint: HostsStyle.group-ink(sec.tint); }
+                            }
+                            Text { text: sec.name; color: Theme.bucket; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
+                            Text { text: sec.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                Rectangle { x: 8px; width: parent.width - 8px; y: parent.height / 2; height: 1px; background: Theme.line; }
+                            }
+                            if sec.id != "": IconButton {
+                                size: 22px;
+                                icon-size: 13px;
+                                icon: Icons.gear;
+                                radius: 5px;
+                                clicked => { HostsBridge.edit-group(sec.id); }
+                            }
                         }
                     }
                     Rectangle {
@@ -616,6 +633,11 @@ export component HostsPage inherits Rectangle {
                                 mouse-cursor: pointer;
                                 clicked => { HostsBridge.select-host(card.id); }
                                 double-clicked => { HostsBridge.connect-host(card.id); }
+                                pointer-event(e) => {
+                                    if Ov.is-menu-press(e) {
+                                        Ov.context-menu("host", card.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                    }
+                                }
                             }
                         }
                     }
@@ -685,6 +707,11 @@ component HostRow inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
         double-clicked => { root.double-clicked(); }
+        pointer-event(e) => {
+            if Ov.is-menu-press(e) {
+                Ov.context-menu("host", item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
 }
 
@@ -719,6 +746,7 @@ export component GroupsList inherits Rectangle {
                             open: item.open;
                             toggled => { HostsBridge.side-toggle(item.id); }
                             add => { HostsBridge.new-host(item.id); }
+                            menu(x, y) => { Ov.context-menu("group", item.id, x, y); }
                         }
                     }
                     if item.kind == 1: Rectangle {

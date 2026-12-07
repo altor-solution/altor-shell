@@ -13,10 +13,10 @@ use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
 use crate::keychain;
-use crate::overlay::{self, Anchor};
+use crate::overlay::{self, Anchor, Item as MenuItem};
 use crate::ssh_session::{self, ConnectSpec, HostAuth};
 use crate::tabs::Status;
-use crate::{GroupChoice, HostCard, HostSection, HostsBridge, MenuRow, Nav, Ov, Page, SideRow, StatItem, Tone};
+use crate::{GroupChoice, HostCard, HostSection, HostsBridge, Icons, MenuRow, Nav, Page, SideRow, StatItem, Tone};
 
 /// How long a rebuild skipped because the vault or the tabs were busy waits before trying again.
 const RETRY: Duration = Duration::from_millis(500);
@@ -770,10 +770,11 @@ fn report_editor_error(ctx: &Rc<AppCtx>, message: &str) {
     }
 }
 
-fn delete_host(ctx: &Rc<AppCtx>) {
+fn delete_host(ctx: &Rc<AppCtx>, id: &str) {
     let Some(ui) = ctx.app.upgrade() else { return };
-    let Some(id) = with_state(|s| s.selected.clone()) else { return };
-    let name = ui.global::<HostsBridge>().get_ed_label().to_string();
+    let Ok(Some((_, hosts))) = read_vault(ctx) else { return overlay::toast_error("Busy, try again.") };
+    let Some(name) = hosts.into_iter().find(|h| h.id == id).map(|h| h.label) else { return };
+    let id = id.to_string();
     let title = format!("Delete \u{201c}{name}\u{201d}?");
     let body = "The host and its saved password are removed from the vault on every device. Open sessions stay connected.";
     overlay::show_confirm(&ui, &title, body, "Delete host", "Cancel", true, {
@@ -785,7 +786,10 @@ fn delete_host(ctx: &Rc<AppCtx>) {
             };
             match result {
                 Ok(()) => {
-                    close_editor(&ctx);
+                    // The editor closes only when it shows the host that is gone.
+                    if with_state(|s| s.selected.as_deref() == Some(id.as_str())) {
+                        close_editor(&ctx);
+                    }
                     ctx.notify_items_changed(std::slice::from_ref(&id));
                 }
                 Err(e) => overlay::toast_error(&format!("Could not delete the host: {e}")),
@@ -795,7 +799,7 @@ fn delete_host(ctx: &Rc<AppCtx>) {
 }
 
 /// Opens an SSH tab on the saved host.
-fn connect(ctx: &Rc<AppCtx>, id: &str) {
+pub fn connect(ctx: &Rc<AppCtx>, id: &str) {
     let spec = {
         let Ok(guard) = ctx.vault.try_borrow() else { return overlay::toast_error("Busy, try again.") };
         let Some(Item { data: ItemData::Host(h), .. }) = guard.as_ref().and_then(|v| v.get(id).ok().flatten()) else { return };
@@ -841,32 +845,89 @@ fn paste_target(ctx: &Rc<AppCtx>, part: i32, text: &str) -> bool {
     true
 }
 
-/// Menu row ids of the editor's ⋯ menu.
+/// Shows the newest open tab on the saved host; false when it has none.
+fn show_open_tab(ctx: &Rc<AppCtx>, id: &str) -> bool {
+    let shown = ctx.tabs.try_borrow_mut().is_ok_and(|mut t| t.activate_latest(&ConnKey::Host(id.to_string())));
+    if shown && let Some(ui) = ctx.app.upgrade() {
+        crate::show_active(&ui, &ctx.shared);
+        ui.invoke_focus_terminal();
+    }
+    shown
+}
+
+/// Menu row ids of the editor's ⋯ menu, shared with a host's context menu.
 const MENU_CONNECT: &str = "connect";
 const MENU_COPY: &str = "copy";
 const MENU_DUPLICATE: &str = "duplicate";
 const MENU_DELETE: &str = "delete";
+/// Further row ids of a host's context menu. A "Move to group" child row is `MOVE_TO` + the group's id (`NO_GROUP`
+/// for none); the same prefix carries a group's new parent in a group's context menu.
+const HOST_SHOW: &str = "show";
+const HOST_EDIT: &str = "edit";
+const HOST_COPY_ADDRESS: &str = "copy-address";
+const MENU_MOVE: &str = "move";
+const MOVE_TO: &str = "move:";
 
-fn menu_row(id: &str, label: &str, danger: bool) -> MenuRow {
-    MenuRow { id: id.into(), label: label.into(), hint: "".into(), check: false, sep: false, danger, head: false }
+/// The drawer's shortcut for saving and connecting, as its key cap reads.
+fn connect_keys() -> &'static str {
+    if cfg!(target_os = "macos") { "\u{2318}\u{21a9}" } else { "Ctrl+Enter" }
 }
 
-fn menu_sep() -> MenuRow {
-    MenuRow { id: "".into(), label: "".into(), hint: "".into(), check: false, sep: true, danger: false, head: false }
+/// The groups a host can be moved to, as (row id, label) in tree order: "No group" unless it has none, then every
+/// group but its own.
+fn host_move_targets(groups: &[GroupRec], current: Option<&str>) -> Vec<(String, String)> {
+    let known = current.filter(|c| groups.iter().any(|g| g.id == *c));
+    let mut out = Vec::new();
+    if known.is_some() {
+        out.push((NO_GROUP.to_string(), "No group".to_string()));
+    }
+    for (depth, i) in build_tree(groups).order() {
+        if Some(groups[i].id.as_str()) != known {
+            out.push((groups[i].id.clone(), format!("{}{}", "\u{2003}".repeat(depth), groups[i].name)));
+        }
+    }
+    out
+}
+
+/// The parents group `id` can be moved under, as (row id, label): the top level unless it is there already, then every
+/// group outside its own subtree except its current parent.
+fn group_move_targets(groups: &[GroupRec], id: &str) -> Vec<(String, String)> {
+    let parent = groups.iter().find(|g| g.id == id).and_then(|g| g.parent.as_deref()).filter(|p| groups.iter().any(|g| g.id == *p));
+    let mut out = Vec::new();
+    if parent.is_some() {
+        out.push((NO_GROUP.to_string(), "Top level".to_string()));
+    }
+    for (depth, i) in parent_candidates(groups, id) {
+        if Some(groups[i].id.as_str()) != parent {
+            out.push((groups[i].id.clone(), format!("{}{}", "\u{2003}".repeat(depth), groups[i].name)));
+        }
+    }
+    out
+}
+
+/// What deleting a group does to what is in it, for its menu row; empty for an empty group.
+fn group_delete_note(hosts: usize, groups: usize) -> String {
+    match (hosts, groups) {
+        (0, 0) => String::new(),
+        (1, _) => "1 host moves up".to_string(),
+        (0, 1) => "1 subgroup moves up".to_string(),
+        (0, n) => format!("{n} subgroups move up"),
+        (n, _) => format!("{n} hosts move up"),
+    }
 }
 
 /// The editor header's ⋯ menu; its actions work on the saved host.
 fn editor_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
     let Some(ui) = ctx.app.upgrade() else { return };
-    let rows = vec![
-        menu_row(MENU_CONNECT, "Connect in new tab", false),
-        menu_row(MENU_COPY, "Copy SSH command", false),
-        menu_row(MENU_DUPLICATE, "Duplicate host", false),
-        menu_sep(),
-        menu_row(MENU_DELETE, "Delete host…", true),
+    let icons = ui.global::<Icons>();
+    let items = vec![
+        MenuItem::new(MENU_CONNECT, "Connect in new tab").icon(icons.get_tab_plus()).kbd(connect_keys()),
+        MenuItem::new(MENU_COPY, "Copy SSH command").icon(icons.get_terminal()),
+        MenuItem::new(MENU_DUPLICATE, "Duplicate host").icon(icons.get_copy()),
+        MenuItem::separator(),
+        MenuItem::new(MENU_DELETE, "Delete host…").icon(icons.get_trash()).danger(),
     ];
-    ui.global::<Ov>().set_pop_w(240.0);
-    overlay::show_menu(&ui, Anchor { x, y, right: true }, rows, {
+    overlay::show_item_menu(&ui, Anchor { x, y, right: true }, items, {
         let ctx = ctx.clone();
         move |id| {
             let Some(host) = with_state(|s| s.selected.clone()) else { return };
@@ -874,20 +935,95 @@ fn editor_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
                 MENU_CONNECT => connect(&ctx, &host),
                 MENU_COPY => copy_ssh_command(&ctx, &host),
                 MENU_DUPLICATE => duplicate_host(&ctx, &host),
-                MENU_DELETE => delete_host(&ctx),
+                MENU_DELETE => delete_host(&ctx, &host),
                 _ => {}
             }
         }
     });
 }
 
+/// A host's context menu, on its card or its sidebar row.
+fn host_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Ok(Some((groups, hosts))) = read_vault(ctx) else { return };
+    let Some(h) = hosts.into_iter().find(|h| h.id == id) else { return };
+    let icons = ui.global::<Icons>();
+    let targets = host_move_targets(&groups, h.group.as_deref());
+    let move_row = MenuItem::new(MENU_MOVE, "Move to group").icon(icons.get_folder());
+    let move_row = if targets.is_empty() {
+        move_row.disabled("no groups")
+    } else {
+        move_row.submenu(targets.iter().map(|(gid, label)| MenuItem::new(&format!("{MOVE_TO}{gid}"), label)).collect())
+    };
+    let command_note = if h.user.is_empty() { "ssh …".to_string() } else { format!("ssh {}@…", h.user) };
+    let items = vec![
+        MenuItem::new(HOST_SHOW, "Connect").icon(icons.get_terminal()),
+        MenuItem::new(MENU_CONNECT, "Connect in new tab").icon(icons.get_tab_plus()),
+        MenuItem::separator(),
+        MenuItem::new(HOST_EDIT, "Edit host").icon(icons.get_edit()),
+        MenuItem::new(MENU_DUPLICATE, "Duplicate").icon(icons.get_copy()),
+        move_row,
+        MenuItem::separator(),
+        MenuItem::new(HOST_COPY_ADDRESS, "Copy address").icon(icons.get_clipboard()),
+        MenuItem::new(MENU_COPY, "Copy SSH command").icon(icons.get_terminal()).note(&command_note),
+        MenuItem::separator(),
+        MenuItem::new(MENU_DELETE, "Delete host…").icon(icons.get_trash()).danger(),
+    ];
+    let (id, address) = (h.id.clone(), address_line(&h));
+    overlay::show_context_menu(&ui, x, y, items, {
+        let ctx = ctx.clone();
+        move |pick| match pick.as_str() {
+            HOST_SHOW => {
+                if !show_open_tab(&ctx, &id) {
+                    connect(&ctx, &id);
+                }
+            }
+            MENU_CONNECT => connect(&ctx, &id),
+            HOST_EDIT => open_editor(&ctx, &id),
+            MENU_DUPLICATE => duplicate_host(&ctx, &id),
+            HOST_COPY_ADDRESS => overlay::copy_text(&address, "Address copied"),
+            MENU_COPY => copy_ssh_command(&ctx, &id),
+            MENU_DELETE => delete_host(&ctx, &id),
+            other => {
+                if let Some(group) = other.strip_prefix(MOVE_TO) {
+                    move_host(&ctx, &id, (group != NO_GROUP).then(|| group.to_string()));
+                }
+            }
+        }
+    });
+}
+
+/// Puts the saved host in `group` (`None`: no group). An editor open on it follows, keeping its other edits.
+fn move_host(ctx: &Rc<AppCtx>, id: &str, group: Option<String>) {
+    let result: Result<(), String> = (|| {
+        let mut guard = ctx.vault.try_borrow_mut().map_err(|_| "Busy, try again.".to_string())?;
+        let vault = guard.as_mut().ok_or("The vault is locked.")?;
+        let Some(Item { data: ItemData::Host(h), .. }) = vault.get(id).map_err(|e| e.to_string())?.cloned() else {
+            return Err("The host no longer exists.".into());
+        };
+        vault.put(Item { id: id.to_string(), data: ItemData::Host(Host { group_id: group.clone(), ..h }) }).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = result {
+        return overlay::toast_error(&format!("Could not move the host: {e}"));
+    }
+    if let Some(ui) = ctx.app.upgrade() {
+        let b = ui.global::<HostsBridge>();
+        if b.get_ed_open() && with_state(|s| s.selected.as_deref() == Some(id)) {
+            let clean = !b.get_ed_dirty();
+            with_state(|s| s.editor_group = group.clone());
+            b.set_ed_group_name(group_name(ctx, group.as_deref()).into());
+            if clean {
+                mark_clean(&b);
+            }
+        }
+    }
+    ctx.notify_items_changed(&[id.to_string()]);
+}
+
 fn copy_ssh_command(ctx: &Rc<AppCtx>, id: &str) {
     let Ok(Some((_, hosts))) = read_vault(ctx) else { return overlay::toast_error("Busy, try again.") };
     let Some(h) = hosts.into_iter().find(|h| h.id == id) else { return };
-    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(ssh_command(&h.user, &h.address, h.port))) {
-        Ok(()) => overlay::toast("SSH command copied", None),
-        Err(_) => overlay::toast_error("Could not copy to the clipboard"),
-    }
+    overlay::copy_text(&ssh_command(&h.user, &h.address, h.port), "SSH command copied");
 }
 
 /// Saves a copy of the host under "<label> copy" and opens it in the editor.
@@ -918,8 +1054,9 @@ const NEW_GROUP: &str = "group";
 
 fn new_host_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
     let Some(ui) = ctx.app.upgrade() else { return };
-    ui.global::<Ov>().set_pop_w(220.0);
-    overlay::show_menu(&ui, Anchor { x, y, right: true }, vec![menu_row(NEW_HOST, "New host", false), menu_row(NEW_GROUP, "New group", false)], {
+    let icons = ui.global::<Icons>();
+    let items = vec![MenuItem::new(NEW_HOST, "New host").icon(icons.get_plus()), MenuItem::new(NEW_GROUP, "New group").icon(icons.get_hash())];
+    overlay::show_item_menu(&ui, Anchor { x, y, right: true }, items, {
         let ctx = ctx.clone();
         move |id| match id.as_str() {
             NEW_HOST => open_editor_new(&ctx, None),
@@ -934,14 +1071,13 @@ fn pick_group_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
     let Ok(Some((groups, _))) = read_vault(ctx) else { return };
     let current = with_state(|s| s.editor_group.clone());
     let tree = build_tree(&groups);
-    let row = |id: &str, label: String, check: bool| MenuRow { id: id.into(), label: label.into(), hint: "".into(), check, sep: false, danger: false, head: false };
+    let row = |id: &str, label: String, check: bool| MenuRow { id: id.into(), label: label.into(), check, ..Default::default() };
     let mut rows = vec![row(NO_GROUP, "No group".into(), current.is_none())];
     for (depth, i) in tree.order() {
         let label = format!("{}{}", "\u{2003}".repeat(depth), groups[i].name);
         rows.push(row(&groups[i].id, label, current.as_deref() == Some(groups[i].id.as_str())));
     }
-    ui.global::<Ov>().set_pop_w(w);
-    overlay::show_menu(&ui, Anchor { x, y, right: false }, rows, {
+    overlay::show_menu(&ui, Anchor { x, y, right: false }, Some(w), rows, {
         let ctx = ctx.clone();
         move |id| {
             let group = (id != NO_GROUP).then_some(id);
@@ -961,14 +1097,13 @@ const NO_KEYS: &str = "-";
 fn pick_key_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let current = with_state(|s| s.editor_key.clone());
-    let row = |id: &str, label: String, check: bool| MenuRow { id: id.into(), label: label.into(), hint: "".into(), check, sep: false, danger: false, head: false };
+    let row = |id: &str, label: String, check: bool| MenuRow { id: id.into(), label: label.into(), check, ..Default::default() };
     let mut rows: Vec<MenuRow> =
         keychain::key_options(ctx).into_iter().map(|(id, label)| row(&id, label, current.as_deref() == Some(id.as_str()))).collect();
     if rows.is_empty() {
         rows.push(row(NO_KEYS, "No keys yet. Add one in Keychain.".into(), false));
     }
-    ui.global::<Ov>().set_pop_w(w);
-    overlay::show_menu(&ui, Anchor { x, y, right: false }, rows, {
+    overlay::show_menu(&ui, Anchor { x, y, right: false }, Some(w), rows, {
         let ctx = ctx.clone();
         move |id| {
             if id == NO_KEYS {
@@ -981,6 +1116,72 @@ fn pick_key_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
             with_state(|s| s.editor_key = Some(id));
         }
     });
+}
+
+/// Row ids of a group's context menu; its "Move to" child rows are `MOVE_TO` + the new parent's id.
+const GROUP_NEW_HOST: &str = "new-host";
+const GROUP_NEW_SUB: &str = "new-subgroup";
+const GROUP_RENAME: &str = "rename";
+const GROUP_DELETE: &str = "delete";
+
+/// A group's context menu, on its sidebar bucket or its section header. The "Ungrouped" bucket (id "") has none.
+fn group_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let Ok(Some((groups, _))) = read_vault(ctx) else { return };
+    if !groups.iter().any(|g| g.id == id) {
+        return;
+    }
+    let Some((hosts, subgroups)) = ctx.vault.try_borrow().ok().and_then(|g| g.as_ref().map(|v| v.count_group_members(id))) else { return };
+    let icons = ui.global::<Icons>();
+    let targets = group_move_targets(&groups, id);
+    let move_row = MenuItem::new(MENU_MOVE, "Move to").icon(icons.get_folder());
+    let move_row = if targets.is_empty() {
+        move_row.disabled("no other groups")
+    } else {
+        move_row.submenu(targets.iter().map(|(gid, label)| MenuItem::new(&format!("{MOVE_TO}{gid}"), label)).collect())
+    };
+    let items = vec![
+        MenuItem::new(GROUP_NEW_HOST, "New host in group").icon(icons.get_plus()),
+        MenuItem::new(GROUP_NEW_SUB, "New subgroup").icon(icons.get_stack()),
+        MenuItem::separator(),
+        MenuItem::new(GROUP_RENAME, "Rename").icon(icons.get_rename()),
+        move_row,
+        MenuItem::separator(),
+        MenuItem::new(GROUP_DELETE, "Delete group…").icon(icons.get_trash()).danger().note(&group_delete_note(hosts, subgroups)),
+    ];
+    let id = id.to_string();
+    overlay::show_context_menu(&ui, x, y, items, {
+        let ctx = ctx.clone();
+        move |pick| match pick.as_str() {
+            GROUP_NEW_HOST => open_editor_new(&ctx, Some(id.clone())),
+            GROUP_NEW_SUB => {
+                open_group_dialog(&ctx, None);
+                with_state(|s| s.group_dialog.parent = Some(id.clone()));
+                fill_group_dialog(&ctx);
+            }
+            GROUP_RENAME => open_group_dialog(&ctx, Some(id.clone())),
+            GROUP_DELETE => delete_group(&ctx, &id),
+            other => {
+                if let Some(parent) = other.strip_prefix(MOVE_TO) {
+                    move_group(&ctx, &id, (parent != NO_GROUP).then_some(parent));
+                }
+            }
+        }
+    });
+}
+
+fn move_group(ctx: &Rc<AppCtx>, id: &str, parent: Option<&str>) {
+    let result = match ctx.vault.try_borrow_mut() {
+        Ok(mut guard) => guard.as_mut().ok_or(VaultError::NoVault).and_then(|v| v.move_group(id, parent)).map_err(|e| match e {
+            VaultError::GroupCycle => "a group cannot be moved into itself or one of its subgroups".to_string(),
+            other => other.to_string(),
+        }),
+        Err(_) => Err("busy, try again".to_string()),
+    };
+    match result {
+        Ok(()) => ctx.notify_items_changed(&[id.to_string()]),
+        Err(e) => overlay::toast_error(&format!("Could not move the group: {e}")),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1013,10 +1214,9 @@ fn pick_parent_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
     let choices = ui.global::<HostsBridge>().get_gd_parents();
     let rows: Vec<MenuRow> = choices
         .iter()
-        .map(|c| MenuRow { id: c.id, label: c.label, hint: "".into(), check: c.checked, sep: false, danger: false, head: false })
+        .map(|c| MenuRow { id: c.id, label: c.label, check: c.checked, ..Default::default() })
         .collect();
-    ui.global::<Ov>().set_pop_w(w);
-    overlay::show_menu(&ui, Anchor { x, y, right: false }, rows, {
+    overlay::show_menu(&ui, Anchor { x, y, right: false }, Some(w), rows, {
         let ctx = ctx.clone();
         move |id| {
             with_state(|s| s.group_dialog.parent = (!id.is_empty()).then(|| id.to_string()));
@@ -1085,9 +1285,9 @@ fn save_group(ctx: &Rc<AppCtx>) {
     }
 }
 
-fn delete_group(ctx: &Rc<AppCtx>) {
+fn delete_group(ctx: &Rc<AppCtx>, id: &str) {
     let Some(ui) = ctx.app.upgrade() else { return };
-    let Some(id) = with_state(|s| s.group_dialog.id.clone()) else { return };
+    let id = id.to_string();
     let Ok(guard) = ctx.vault.try_borrow() else { return };
     let Some(vault) = guard.as_ref() else { return };
     let (hosts, groups) = vault.count_group_members(&id);
@@ -1227,7 +1427,11 @@ pub fn install(ctx: &Rc<AppCtx>) {
     });
     b.on_gd_delete({
         let ctx = ctx.clone();
-        move || delete_group(&ctx)
+        move || {
+            if let Some(id) = with_state(|s| s.group_dialog.id.clone()) {
+                delete_group(&ctx, &id);
+            }
+        }
     });
     b.on_gd_pick_parent({
         let ctx = ctx.clone();
@@ -1255,17 +1459,30 @@ pub fn install(ctx: &Rc<AppCtx>) {
     b.on_side_click({
         let ctx = ctx.clone();
         move |id| {
-            let shown = ctx.tabs.try_borrow_mut().is_ok_and(|mut t| t.activate_latest(&ConnKey::Host(id.to_string())));
-            if shown {
-                if let Some(ui) = ctx.app.upgrade() {
-                    crate::show_active(&ui, &ctx.shared);
-                    ui.invoke_focus_terminal();
-                }
-            } else {
+            if !show_open_tab(&ctx, &id) {
                 open_editor(&ctx, &id);
             }
         }
     });
+
+    overlay::on_context_menu("host", {
+        let ctx = ctx.clone();
+        move |id, x, y| host_menu(&ctx, id, x, y)
+    });
+    overlay::on_context_menu("group", {
+        let ctx = ctx.clone();
+        move |id, x, y| group_menu(&ctx, id, x, y)
+    });
+}
+
+/// Opens the editor on a new host with the address and port already filled in.
+pub fn new_host_at(ctx: &Rc<AppCtx>, address: &str, port: u16) {
+    open_editor_new(ctx, None);
+    if let Some(ui) = ctx.app.upgrade() {
+        let b = ui.global::<HostsBridge>();
+        b.set_ed_address(address.into());
+        b.set_ed_port(port.to_string().into());
+    }
 }
 
 /// Vault items changed; `ids` lists them (empty: any).
@@ -1445,6 +1662,33 @@ mod tests {
         assert_eq!(ids, vec!["d"]);
         let ids: Vec<&str> = parent_candidates(&groups, "c").into_iter().map(|(_, i)| groups[i].id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "d"]);
+    }
+
+    #[test]
+    fn moving_a_host_offers_every_group_but_its_own_and_no_group_only_when_it_has_one() {
+        let groups = vec![group("a", "A", None), group("b", "B", Some("a")), group("c", "C", None)];
+        let ids = |current: Option<&str>| host_move_targets(&groups, current).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(Some("b")), [NO_GROUP, "a", "c"]);
+        assert_eq!(ids(None), ["a", "b", "c"]);
+        // A group that no longer exists counts as no group.
+        assert_eq!(ids(Some("gone")), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn moving_a_group_never_offers_its_current_parent_or_its_own_subtree() {
+        let groups = vec![group("a", "A", None), group("b", "B", Some("a")), group("c", "C", Some("b")), group("d", "D", None)];
+        let ids = |id: &str| group_move_targets(&groups, id).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids("b"), [NO_GROUP, "d"], "the top level, and groups outside B other than its parent A");
+        assert_eq!(ids("a"), ["d"], "already at the top level");
+        assert_eq!(ids("c"), [NO_GROUP, "a", "d"]);
+    }
+
+    #[test]
+    fn deleting_a_group_says_what_moves_up() {
+        assert_eq!(group_delete_note(0, 0), "");
+        assert_eq!(group_delete_note(1, 2), "1 host moves up");
+        assert_eq!(group_delete_note(3, 0), "3 hosts move up");
+        assert_eq!(group_delete_note(0, 2), "2 subgroups move up");
     }
 
     #[test]

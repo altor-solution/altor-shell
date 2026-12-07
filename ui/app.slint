@@ -83,6 +83,9 @@ export component App inherits Window {
     callback tab-extent(int, length, length);
     callback tab-close(int);
     callback tab-rename(int, string);
+    // Id of the tab whose rename field is open (-1 none), in whichever view lists the tabs; Rust sets it for a tab's
+    // context menu.
+    in-out property <int> tab-renaming: -1;
     callback new-menu(length, length);
     callback show-vault();
     callback toggle-theme <=> titlebar.toggle-theme;
@@ -122,6 +125,11 @@ export component App inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
+            if e.text == Key.Escape && (Ov.pop-open || Ov.sel-open) {
+                Ov.pop-open = false;
+                Ov.sel-open = false;
+                return accept;
+            }
             if !root.locked && !e.modifiers.alt && root.is-tabs-shortcut(e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? (root.apple ? 8 : 2) : 0)) {
                 root.toggle-tabs-placement();
                 return accept;
@@ -144,6 +152,7 @@ export component App inherits Window {
         VerticalLayout {
             titlebar := TitleBar {
                 tabs: root.tabs;
+                renaming <=> root.tab-renaming;
                 tabs-visible: !root.locked && root.tabs-position == TabsPosition.top;
                 tools-visible: !root.locked;
                 sidebar-toggle-visible: root.sidebar-shown(root.tabs-position, root.vault-selected, true);
@@ -187,6 +196,7 @@ export component App inherits Window {
                 if root.sidebar-shown(root.tabs-position, root.vault-selected, root.sidebar-visible): Sidebar {
                     visible: !root.locked;
                     tabs: root.tabs;
+                    renaming <=> root.tab-renaming;
                     tabs-visible: root.tabs-position == TabsPosition.sidebar;
                     settings-enabled: true;
                     settings-active: root.settings-shown;

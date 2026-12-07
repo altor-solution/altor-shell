@@ -2,6 +2,7 @@ import { Theme } from "theme.slint";
 import { Icon, IconButton, Icons } from "primitives.slint";
 import { PillTab, Spinner, StatusDot, Tone } from "controls.slint";
 import { Prefs } from "settings.slint";
+import { Ov } from "state.slint";
 
 // One open terminal as both tab views show it (pills here, rows in the sidebar).
 export struct TabItem {
@@ -128,8 +129,8 @@ export component TitleBar inherits Rectangle {
     callback win-maximize();
     callback win-close();
 
-    // Id of the pill being renamed, or -1.
-    property <int> renaming: -1;
+    // Id of the pill being renamed, or -1; its context menu's Rename sets it too.
+    in-out property <int> renaming: -1;
 
     public function focus-search() {
         search.focus();
@@ -220,6 +221,7 @@ export component TitleBar inherits Rectangle {
                             middle-clicked => { root.tab-close(item.id); }
                             double-clicked => { root.renaming = item.id; }
                             close => { root.tab-close(item.id); }
+                            menu(x, y) => { Ov.context-menu("tab", item.id + "", x, y); }
                         }
                         if item.id == root.renaming: TabRename {
                             y: (parent.height - self.height) / 2;

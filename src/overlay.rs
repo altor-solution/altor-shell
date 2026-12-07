@@ -48,7 +48,7 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
 
-use crate::{App, MenuEntry, MenuPlace, MenuRow, Ov, ToastRow};
+use crate::{App, MenuPlace, MenuRow, Ov, ToastRow};
 
 /// How long a toast stays before it leaves on its own.
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
@@ -58,6 +58,8 @@ const TOAST_LEAVE: Duration = Duration::from_millis(220);
 const MENU_MARGIN: f32 = 8.0;
 /// Space between a parent menu and its child menu.
 const SUBMENU_GAP: f32 = 2.0;
+/// Width of a plain menu opened without one of its own.
+const MENU_W: f32 = 230.0;
 
 /// Where a menu opens: the trigger's bottom-left corner in logical px, or its bottom-right with `right`.
 #[derive(Clone, Copy)]
@@ -71,73 +73,70 @@ type SelHandler = Rc<dyn Fn(&str)>;
 type ContextHandler = Rc<dyn Fn(&str, f32, f32)>;
 
 /// One row of a context menu as callers build it (see the module docs).
-#[allow(dead_code, reason = "built by the screens that open context menus")]
 pub struct Item {
-    entry: MenuEntry,
-    children: Vec<MenuEntry>,
+    row: MenuRow,
+    children: Vec<MenuRow>,
 }
 
-#[allow(dead_code, reason = "called by the screens that open context menus")]
 impl Item {
     /// A row that hands `id` to the menu's pick handler.
     pub fn new(id: &str, label: &str) -> Item {
-        let row = MenuRow { id: id.into(), label: label.into(), ..Default::default() };
-        Item { entry: MenuEntry { row, ..Default::default() }, children: Vec::new() }
+        Item { row: MenuRow { id: id.into(), label: label.into(), ..Default::default() }, children: Vec::new() }
     }
 
     pub fn separator() -> Item {
-        let row = MenuRow { sep: true, ..Default::default() };
-        Item { entry: MenuEntry { row, ..Default::default() }, children: Vec::new() }
+        Item { row: MenuRow { sep: true, ..Default::default() }, children: Vec::new() }
     }
 
     /// A small title over the rows after it; not clickable.
+    #[allow(dead_code, reason = "no menu has a heading yet")]
     pub fn heading(label: &str) -> Item {
-        let row = MenuRow { label: label.into(), head: true, ..Default::default() };
-        Item { entry: MenuEntry { row, ..Default::default() }, children: Vec::new() }
+        Item { row: MenuRow { label: label.into(), head: true, ..Default::default() }, children: Vec::new() }
     }
 
     pub fn icon(mut self, icon: slint::Image) -> Item {
-        self.entry.icon = icon;
+        self.row.icon = icon;
         self
     }
 
     /// The row's shortcut, drawn as a key cap on the right.
     pub fn kbd(mut self, keys: &str) -> Item {
-        self.entry.kbd = keys.into();
+        self.row.kbd = keys.into();
         self
     }
 
     /// Dim text on the right, where a shortcut would go.
     pub fn note(mut self, text: &str) -> Item {
-        self.entry.note = text.into();
+        self.row.note = text.into();
         self
     }
 
     /// Shown dimmed and not clickable, with `why` on the right.
     pub fn disabled(mut self, why: &str) -> Item {
-        self.entry.disabled = true;
-        self.entry.note = why.into();
-        self.entry.kbd = "".into();
+        self.row.disabled = true;
+        self.row.note = why.into();
+        self.row.kbd = "".into();
         self
     }
 
     /// Red text and icon: the row destroys something.
     pub fn danger(mut self) -> Item {
-        self.entry.row.danger = true;
+        self.row.danger = true;
         self
     }
 
     /// A tick on the right.
+    #[allow(dead_code, reason = "no context menu ticks a row yet")]
     pub fn check(mut self, on: bool) -> Item {
-        self.entry.row.check = on;
+        self.row.check = on;
         self
     }
 
     /// Rows of a child menu that opens beside this one; picking one of them reaches the menu's pick handler. One level:
     /// a child's own children are dropped.
     pub fn submenu(mut self, children: Vec<Item>) -> Item {
-        self.entry.submenu = true;
-        self.children = children.into_iter().map(|c| c.entry).collect();
+        self.row.submenu = true;
+        self.children = children.into_iter().map(|c| c.row).collect();
         self
     }
 }
@@ -149,7 +148,7 @@ thread_local! {
     /// What each kind of element (`Ov.context-menu`'s first argument) does when its context menu is asked for.
     static CONTEXT: RefCell<HashMap<String, ContextHandler>> = RefCell::new(HashMap::new());
     /// Child-menu rows of the open menu, by the index of their parent row.
-    static SUBMENUS: RefCell<Vec<Vec<MenuEntry>>> = const { RefCell::new(Vec::new()) };
+    static SUBMENUS: RefCell<Vec<Vec<MenuRow>>> = const { RefCell::new(Vec::new()) };
     static ON_PICK: RefCell<Option<Box<dyn Fn(String)>>> = const { RefCell::new(None) };
     static ON_ACCEPT: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static TOASTS: Rc<VecModel<ToastRow>> = Rc::default();
@@ -223,13 +222,12 @@ pub fn install(ui: &App) {
     });
 }
 
-/// Opens a popup menu at `anchor`; `on_pick` receives the picked row's id.
-#[allow(dead_code, reason = "called by the screens that open menus")]
-pub fn show_menu(ui: &App, anchor: Anchor, rows: Vec<MenuRow>, on_pick: impl Fn(String) + 'static) {
-    let entries = rows.into_iter().map(|row| MenuEntry { row, ..Default::default() }).collect();
-    open_menu(ui, entries, Vec::new(), on_pick);
+/// Opens a popup menu at `anchor`, `width` wide (the default without one); `on_pick` receives the picked row's id.
+pub fn show_menu(ui: &App, anchor: Anchor, width: Option<f32>, rows: Vec<MenuRow>, on_pick: impl Fn(String) + 'static) {
+    open_menu(ui, rows, Vec::new(), on_pick);
     let ov = ui.global::<Ov>();
     ov.set_pop_context(false);
+    ov.set_pop_w(width.unwrap_or(MENU_W));
     ov.set_pop_x(anchor.x);
     ov.set_pop_y(anchor.y);
     ov.set_pop_right(anchor.right);
@@ -238,31 +236,35 @@ pub fn show_menu(ui: &App, anchor: Anchor, rows: Vec<MenuRow>, on_pick: impl Fn(
 
 /// Opens a context menu at the window point `x`, `y` (the pointer, or below the focused element for a key);
 /// `on_pick` receives the picked row's id, a child menu's rows included.
-#[allow(dead_code, reason = "called by the screens that open context menus")]
 pub fn show_context_menu(ui: &App, x: f32, y: f32, items: Vec<Item>, on_pick: impl Fn(String) + 'static) {
-    let (entries, children) = items.into_iter().map(|item| (item.entry, item.children)).unzip();
-    open_menu(ui, entries, children, on_pick);
+    show_item_menu(ui, Anchor { x, y, right: false }, items, on_pick);
+}
+
+/// Opens a menu of context-menu rows (icons, key caps, child menus) under a button: `anchor` is its bottom-left corner,
+/// or its bottom-right with `right`; the menu flips to the other side where the window has no room.
+pub fn show_item_menu(ui: &App, anchor: Anchor, items: Vec<Item>, on_pick: impl Fn(String) + 'static) {
+    let (rows, children) = items.into_iter().map(|item| (item.row, item.children)).unzip();
+    open_menu(ui, rows, children, on_pick);
     let ov = ui.global::<Ov>();
     ov.set_pop_context(true);
-    ov.set_pop_x(x);
-    ov.set_pop_y(y);
-    ov.set_pop_right(false);
+    ov.set_pop_x(anchor.x);
+    ov.set_pop_y(anchor.y);
+    ov.set_pop_right(anchor.right);
     ov.set_pop_open(true);
 }
 
 /// Makes a right-click (or the menu key) on an element of `kind` run `handler` with the element's id and the window
 /// point to open its context menu at. Each screen registers its own kinds.
-#[allow(dead_code, reason = "called by the screens that open context menus")]
 pub fn on_context_menu(kind: &str, handler: impl Fn(&str, f32, f32) + 'static) {
     CONTEXT.with(|c| c.borrow_mut().insert(kind.to_owned(), Rc::new(handler)));
 }
 
-fn open_menu(ui: &App, entries: Vec<MenuEntry>, children: Vec<Vec<MenuEntry>>, on_pick: impl Fn(String) + 'static) {
+fn open_menu(ui: &App, rows: Vec<MenuRow>, children: Vec<Vec<MenuRow>>, on_pick: impl Fn(String) + 'static) {
     ON_PICK.with(|h| *h.borrow_mut() = Some(Box::new(on_pick)));
     SUBMENUS.with(|s| *s.borrow_mut() = children);
     let ov = ui.global::<Ov>();
     ov.set_sub_parent(-1);
-    ov.set_menu(ModelRc::new(VecModel::from(entries)));
+    ov.set_menu(ModelRc::new(VecModel::from(rows)));
 }
 
 /// Where one side of a menu goes along an axis: from `at` towards the far edge when it fits there, else ending at
@@ -349,6 +351,14 @@ pub fn toast(text: &str, action: Option<(&str, Box<dyn Fn()>)>) {
 #[allow(dead_code, reason = "called by the screens that report failures")]
 pub fn toast_error(text: &str) {
     push_toast(text, None, true);
+}
+
+/// Puts `text` on the clipboard and confirms with the toast `done`; a clipboard that refuses it is reported instead.
+pub fn copy_text(text: &str, done: &str) {
+    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_owned())) {
+        Ok(()) => toast(done, None),
+        Err(_) => toast_error("Could not copy to the clipboard"),
+    }
 }
 
 fn push_toast(text: &str, action: Option<(&str, Box<dyn Fn()>)>, error: bool) {

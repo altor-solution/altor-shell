@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
 import { Btn, Badge, StatusDot, Tone, ToneColor, Seg, Panel, Note, Field, Sw } from "controls.slint";
 import { Icon, Icons } from "primitives.slint";
+import { Ov } from "state.slint";
 
 // One rule of the table. `kind` is "L", "R" or "D"; `tone` colours the status dot and text.
 export struct ForwardRow { id: string, kind: string, label: string, route: string, host: string, status: string, tone: Tone }
@@ -127,6 +128,11 @@ component RuleRow inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if Ov.is-menu-press(e) {
+                Ov.context-menu("forward", root.rule.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
 }
 

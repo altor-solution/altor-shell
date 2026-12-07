@@ -1,10 +1,20 @@
-// Row of every popup menu and select list.
-export struct MenuRow { id: string, label: string, hint: string, check: bool, sep: bool, danger: bool, head: bool }
-
-// A popup-menu row with what a context menu adds to it; a menu opened with plain MenuRows leaves the rest empty and
-// looks as it always did. `kbd` is a key cap on the right ("Ctrl+W"), `note` dim text there instead (on a disabled row,
-// why it is disabled), `submenu` an arrow that opens the row's child menu beside it.
-export struct MenuEntry { row: MenuRow, icon: image, kbd: string, note: string, disabled: bool, submenu: bool }
+// Row of every popup menu and select list. The fields after `head` are what a context menu adds; a plain menu or select
+// list leaves them empty and looks as it always did. `kbd` is a key cap on the right ("Ctrl+W"), `note` dim text there
+// instead (on a disabled row, why it is disabled), `submenu` an arrow that opens the row's child menu beside it.
+export struct MenuRow {
+    id: string,
+    label: string,
+    hint: string,
+    check: bool,
+    sep: bool,
+    danger: bool,
+    head: bool,
+    icon: image,
+    kbd: string,
+    note: string,
+    disabled: bool,
+    submenu: bool,
+}
 
 // Top-left corner of a placed menu, in window coordinates.
 export struct MenuPlace { x: length, y: length }
@@ -17,17 +27,19 @@ export global Ov {
     in-out property <bool> pop-open;
     in-out property <length> pop-x;
     in-out property <length> pop-y;
-    in-out property <length> pop-w: 230px;
+    // Width of a plain menu; Rust sets it every time one opens, so one menu's width never carries over to the next.
+    in-out property <length> pop-w;
     in-out property <bool> pop-right;
     // A context menu: opened at the point pop-x / pop-y (right and down from it, on the other side where the window has
-    // no room, see place-at-pointer), with the context-menu row look and child menus.
+    // no room, see place-at-pointer), with the context-menu row look and child menus. With pop-right the point is the
+    // menu's right edge instead (a trigger's bottom-right corner).
     in-out property <bool> pop-context;
-    in property <[MenuEntry]> menu;
+    in property <[MenuRow]> menu;
     callback menu-pick(string);
     // Child menu: index in `menu` of the row whose submenu is open (-1 none), and its rows, which Rust fills when
     // submenu-open asks for them.
     in-out property <int> sub-parent: -1;
-    in property <[MenuEntry]> sub-menu;
+    in property <[MenuRow]> sub-menu;
     callback submenu-open(int);
     // Menu placement, computed in Rust: pointer x, y, menu width, height, window width, height.
     pure callback place-at-pointer(length, length, length, length, length, length) -> MenuPlace;
