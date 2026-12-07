@@ -15,7 +15,7 @@ use altor_shell_core::theme::{ThemeMode, TERMINAL_THEMES, font, terminal_theme};
 use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::overlay;
-use crate::term_view::Look;
+use crate::term_view::{Action, Look, Os, shortcut};
 use crate::text_raster::Fonts;
 use crate::vault_ui::{self, VaultCell};
 use crate::{App, MenuRow, Ov, Prefs, Shared, TabsPosition, ThemeChip, Tone, app_mode, apply_theme};
@@ -75,6 +75,17 @@ fn font_label(family: Option<&str>) -> String {
         Some(name) if name != font::MONO => name.to_owned(),
         _ => format!("{} (bundled)", font::MONO),
     }
+}
+
+/// Saves the tabs placement, shows it now and keeps the Settings tiles in step. Tab order and the active tab belong to
+/// the tab model, which this does not touch.
+fn set_tabs_position(ui: &App, store: &Store, position: settings::TabsPosition) {
+    store.update(|s| s.terminal_tabs_position = position);
+    ui.set_tabs_position(match position {
+        settings::TabsPosition::Top => TabsPosition::Top,
+        settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
+    });
+    ui.global::<Prefs>().set_tabs_sidebar(position == settings::TabsPosition::Sidebar);
 }
 
 /// Puts `s` on the page.
@@ -264,12 +275,21 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
         let (store, weak) = (store.clone(), ui.as_weak());
         move |sidebar| {
             let position = if sidebar { settings::TabsPosition::Sidebar } else { settings::TabsPosition::Top };
-            store.update(|s| s.terminal_tabs_position = position);
             if let Some(ui) = weak.upgrade() {
-                ui.set_tabs_position(if sidebar { TabsPosition::Sidebar } else { TabsPosition::Top });
+                set_tabs_position(&ui, &store, position);
             }
         }
     });
+    // Title-bar button and Ctrl/Cmd+Shift+L take the same path as the Settings tiles.
+    ui.on_toggle_tabs_placement({
+        let (store, weak) = (store.clone(), ui.as_weak());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                set_tabs_position(&ui, &store, store.snapshot().terminal_tabs_position.flipped());
+            }
+        }
+    });
+    ui.on_is_tabs_shortcut(|text, mods| shortcut(Os::CURRENT, &text, mods, false) == Action::ToggleTabsPlacement);
     p.on_app_theme_picked({
         let (store, weak) = (store.clone(), ui.as_weak());
         move |index| {

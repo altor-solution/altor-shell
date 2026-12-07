@@ -23,6 +23,16 @@ pub enum TabsPosition {
     Sidebar,
 }
 
+impl TabsPosition {
+    /// The other placement.
+    pub fn flipped(self) -> Self {
+        match self {
+            TabsPosition::Top => TabsPosition::Sidebar,
+            TabsPosition::Sidebar => TabsPosition::Top,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppTheme {
@@ -216,6 +226,12 @@ mod tests {
         assert_eq!(s.app_theme, AppTheme::Dark);
         assert!(s.option_as_alt);
         assert!(s.right_click_paste && s.confirm_multiline_paste);
+    }
+
+    #[test]
+    fn flipping_the_tabs_placement_switches_between_sidebar_and_top() {
+        assert_eq!(TabsPosition::Sidebar.flipped(), TabsPosition::Top);
+        assert_eq!(TabsPosition::Top.flipped(), TabsPosition::Sidebar);
     }
 
     #[test]

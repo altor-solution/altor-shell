@@ -81,6 +81,10 @@ export component App inherits Window {
     callback new-menu(length, length);
     callback show-vault();
     callback toggle-theme <=> titlebar.toggle-theme;
+    callback toggle-tabs-placement <=> titlebar.toggle-tabs-placement;
+    // Whether a key press (text, modifier bits as the terminal reports them) is the app's tabs-placement shortcut;
+    // the mapping lives in Rust beside the copy/paste shortcuts.
+    pure callback is-tabs-shortcut(string, int) -> bool;
     // Ctrl+N / Cmd+N: show terminal N (1-based).
     callback activate-nth(int);
     callback search-edited <=> titlebar.search-edited;
@@ -113,6 +117,10 @@ export component App inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
+            if !root.locked && !e.modifiers.alt && root.is-tabs-shortcut(e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? (root.apple ? 8 : 2) : 0)) {
+                root.toggle-tabs-placement();
+                return accept;
+            }
             if !root.locked && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
                 if e.text.character-count == 1 && e.text.is-float() && e.text != "0" {
                     root.settings-shown = false;
@@ -135,6 +143,7 @@ export component App inherits Window {
                 tools-visible: !root.locked;
                 vault-shown: root.vault-shown || root.settings-shown;
                 show-theme-toggle: true;
+                tabs-in-sidebar: root.tabs-position == TabsPosition.sidebar;
                 apple: root.apple;
                 caption-buttons: root.frameless;
                 toggle-sidebar => {

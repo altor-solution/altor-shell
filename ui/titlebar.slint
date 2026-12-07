@@ -95,6 +95,8 @@ export component TitleBar inherits Rectangle {
     // Windows caption buttons (frameless window only).
     in property <bool> caption-buttons;
     in property <bool> show-theme-toggle;
+    // Terminals are listed in the sidebar now; the button offers the title bar.
+    in property <bool> tabs-in-sidebar;
     // Why the search text is not a quick-connect address; editing the field clears it.
     in-out property <string> search-error;
     // Where the search field sits in the window, for the error shown under it.
@@ -118,6 +120,7 @@ export component TitleBar inherits Rectangle {
     callback search-edited(string);
     callback search-accepted(string);
     callback toggle-theme();
+    callback toggle-tabs-placement();
     callback win-drag();
     callback win-minimize();
     callback win-maximize();
@@ -312,6 +315,17 @@ export component TitleBar inherits Rectangle {
                     accessible-label: "Sync: " + Prefs.sync-label;
                     clicked => { Prefs.sync-open(); }
                 }
+            }
+        }
+        if root.tools-visible: Rectangle {
+            width: 30px;
+            IconButton {
+                y: (parent.height - self.height) / 2;
+                size: 30px;
+                icon: root.tabs-in-sidebar ? Icons.tabs-top : Icons.tabs-sidebar;
+                accessible-role: button;
+                accessible-label: root.tabs-in-sidebar ? "Show terminals in the title bar" : "Show terminals in the sidebar";
+                clicked => { root.toggle-tabs-placement(); }
             }
         }
         if root.tools-visible && root.show-theme-toggle: Rectangle {
