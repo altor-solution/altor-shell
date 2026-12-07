@@ -18,6 +18,10 @@ rfd = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 zeroize = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+windows = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
@@ -78,6 +82,9 @@ rfd = "0.18"
 objc2 = "0.5.2"
 objc2-app-kit = { version = "0.2.2", features = ["NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.2.2", features = ["NSGeometry"] }
+# Windows: the "animation effects" switch, and the adapter probe that picks Skia's GPU or software surface.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
 tokio = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

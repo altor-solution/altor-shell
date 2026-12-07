@@ -9,6 +9,10 @@ export global ToneColor {
     pure public function ink(t: Tone) -> color {
         return t == Tone.accent ? Theme.accent : t == Tone.ok ? Theme.ok : t == Tone.warn ? Theme.warn : t == Tone.danger ? Theme.danger : Theme.dim;
     }
+    // A status dot: the tone, with idle shown as a quiet grey.
+    pure public function dot(t: Tone) -> color {
+        return t == Tone.neutral ? Theme.faint : ink(t);
+    }
     pure public function tint(t: Tone) -> color {
         return t == Tone.accent ? Theme.accent-tint : t == Tone.ok ? Theme.ok-tint : t == Tone.warn ? Theme.warn-tint : t == Tone.danger ? Theme.danger-tint : Theme.line;
     }
@@ -148,6 +152,68 @@ export component StatusDot inherits Rectangle {
     height: size;
     border-radius: size / 2;
     background: tone == Tone.neutral ? Theme.faint : ToneColor.ink(tone);
+}
+
+// A status dot that breathes between full and 35% opacity over `period` ms (each half eased like CSS `ease`); steady
+// when `pulse` is off or motion is reduced.
+export component PulseDot inherits Rectangle {
+    in property <length> size: 7px;
+    in property <color> tone: Theme.accent;
+    in property <bool> pulse: true;
+    in property <int> period: 1400;
+    property <float> p: mod(Theme.clock / 1ms, period) / period;
+    // Progress inside the current half (0 at full opacity, 1 at the dip).
+    property <float> h: p < 0.5 ? p * 2 : (p - 0.5) * 2;
+    property <float> e: ease(h);
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: tone;
+    opacity: pulse && !Theme.reduced-motion ? (p < 0.5 ? 1 - 0.65 * e : 0.35 + 0.65 * e) : 1.0;
+    // CSS `ease` = cubic-bezier(.25, .1, .25, 1): x(t) = .75t - .75t^2 + t^3 has x' >= .5625, so four Newton steps from
+    // t = x land well inside 1e-4.
+    pure function step(t: float, x: float) -> float {
+        return t - (0.75 * t - 0.75 * t * t + t * t * t - x) / (0.75 - 1.5 * t + 3 * t * t);
+    }
+    pure function ease(x: float) -> float {
+        return bez-y(step(step(step(step(x, x), x), x), x));
+    }
+    pure function bez-y(t: float) -> float {
+        return 0.3 * t * (1 - t) * (1 - t) + 3 * t * t * (1 - t) + t * t * t;
+    }
+}
+
+// A band of `peak` sweeping left to right across `base` text. CSS paints a linear-gradient(angle) image `size` x the
+// element wide, moving its background-position from 100% to 0% over `speed`; Slint fills the text with a gradient over
+// the element's own box, so the band's stops are mapped onto that box. Reduced motion drops the band.
+export component ShimmerText inherits Text {
+    in property <color> base: Theme.dim;
+    in property <color> peak: Theme.text;
+    in property <angle> angle: 100deg;
+    in property <float> edge: 0.38;
+    in property <float> size: 2.6;
+    in property <duration> speed: 2200ms;
+    in property <duration> delay: -1100ms;
+    property <float> f: mod(mod((Theme.clock - delay) / 1ms, speed / 1ms) + speed / 1ms, speed / 1ms) / (speed / 1ms);
+    property <float> w: self.width / 1px;
+    property <float> sa: sin(angle);
+    property <float> lt: w * sa + self.height / 1px * abs(cos(angle));
+    property <float> li: size * w * sa + self.height / 1px * abs(cos(angle));
+    // How far the image's centre sits right of the element's centre, along the gradient line.
+    property <float> sh: (-(1 - f) * (size - 1) * w + (size - 1) * w / 2) * sa;
+    property <float> q1: clamp(at(edge), 0, 1);
+    property <float> q2: clamp(at(0.5), 0, 1);
+    property <float> q3: clamp(at(1 - edge), 0, 1);
+    color: Theme.reduced-motion || w <= 0 ? base
+        : @linear-gradient(angle, ink(0) 0%, ink(q1) q1 * 100%, ink(q2) q2 * 100%, ink(q3) q3 * 100%, ink(1) 100%);
+    // Image stop -> position on the element's own gradient line.
+    pure function at(t: float) -> float {
+        return 0.5 + ((t - 0.5) * li + sh) / lt;
+    }
+    // Colour at a position on the element's line: the image's stops base | edge base | 50% peak | 1-edge base | base.
+    pure function ink(q: float) -> color {
+        return base.mix(peak, 1 - clamp(1 - abs(0.5 + ((q - 0.5) * lt - sh) / li - 0.5) / (0.5 - edge), 0, 1));
+    }
 }
 
 export component Spinner inherits Rectangle {
@@ -320,7 +386,7 @@ export component PillTab inherits Rectangle {
         alignment: start;
         if dot: Rectangle {
             width: 7px;
-            StatusDot { tone: root.dot-tone; y: (parent.height - self.height) / 2; }
+            PulseDot { tone: ToneColor.dot(root.dot-tone); pulse: root.dot-tone == Tone.warn; y: (parent.height - self.height) / 2; }
         }
         if icon.width > 0: IconSlot { source: root.icon; size: 13px; tint: root.icon-tint; }
         Text {
@@ -436,6 +502,14 @@ export component SessionRow inherits Rectangle {
                     border-radius: Theme.radius-avatar-sm;
                     background: root.avatar-bg;
                     Text { text: root.monogram; color: root.avatar-fg; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    // The dot pulses while connecting; the ring stays put on top so only the fill breathes.
+                    PulseDot {
+                        x: parent.width - 12px + 3px;
+                        y: parent.height - 12px + 3px;
+                        size: 12px;
+                        tone: ToneColor.dot(root.status);
+                        pulse: root.status == Tone.warn;
+                    }
                     Rectangle {
                         x: parent.width - 12px + 3px;
                         y: parent.height - 12px + 3px;
@@ -444,7 +518,6 @@ export component SessionRow inherits Rectangle {
                         border-radius: 6px;
                         border-width: 2px;
                         border-color: root.ring;
-                        background: root.status == Tone.neutral ? Theme.faint : ToneColor.ink(root.status);
                     }
                 }
             }
@@ -453,7 +526,9 @@ export component SessionRow inherits Rectangle {
                 horizontal-stretch: 1;
                 Text { text: root.name; color: root.active ? Theme.text : Theme.text-nav; font-size: Theme.font-md; font-weight: root.active ? 600 : 400; overflow: elide; }
                 if status-text != "": Text { text: root.status-text; color: root.status == Tone.neutral ? Theme.dim : ToneColor.ink(root.status); font-size: 11px; overflow: elide; }
-                if status-text == "" && sub != "": Text { text: root.sub; color: Theme.dim; font-size: 12px; font-family: Theme.mono; overflow: elide; }
+                if status-text == "" && sub != "" && root.status != Tone.ok: Text { text: root.sub; color: Theme.dim; font-size: 12px; font-family: Theme.mono; overflow: elide; }
+                // A running terminal's live line shimmers.
+                if status-text == "" && sub != "" && root.status == Tone.ok: ShimmerText { text: root.sub; font-size: 12px; font-family: Theme.mono; overflow: elide; }
             }
             if meta != "": Text { text: root.meta; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
             if meta == "" && meta-icon.width > 0: IconSlot { source: root.meta-icon; size: 13px; tint: Theme.dim; }

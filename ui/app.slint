@@ -260,33 +260,52 @@ export component App inherits Window {
                     editing-done => { root.focus-terminal(); }
                     GroupsList { }
                 }
-                // Content: no panel of its own, the terminal fills it with the status strip under it.
-                VerticalLayout {
+                // Content: in light a bordered card on the tinted chrome, its right edge past the view so the border
+                // shows on top, left and bottom only; in dark no panel of its own. The terminal fills it with the status
+                // strip under it.
+                Rectangle {
                     horizontal-stretch: 1;
+                    clip: true;
+                    property <length> inset: Theme.dark ? 0px : 1px;
                     Rectangle {
-                        vertical-stretch: 1;
-                        // While the sidebar slides the terminal already has its final size: cut on the right, or
-                        // with terminal ground beside it.
-                        clip: true;
-                        background: term.visible ? Theme.code-bg : transparent;
-                        term := TerminalSurface {
-                            width: parent.width + root.sidebar-w - root.sidebar-w-final;
-                            height: parent.height;
-                            visible: !root.locked && !root.vault-shown && !root.settings-shown;
-                            frame: root.term-frame;
-                            apple: root.apple;
-                            ime-textinput: root.ime-textinput;
-                            ime-area: root.term-ime-area;
-                        }
-                        if root.vault-shown && !root.settings-shown: VaultArea { width: parent.width; height: parent.height; }
-                        if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
+                        width: parent.width + 1px;
+                        height: parent.height;
+                        border-width: 1px;
+                        border-color: Theme.main-border;
+                        border-top-left-radius: Theme.dark ? 0px : 8px;
+                        border-bottom-left-radius: Theme.dark ? 0px : 8px;
+                        background: Theme.main-bg;
                     }
-                    if !root.vault-shown && !root.settings-shown: TermStatusBar {
-                        endpoint: root.term-endpoint;
-                        size: root.term-size;
-                        forward: Nav.forward-status;
-                        composing: root.term-composing;
-                        hint: root.term-hint;
+                    VerticalLayout {
+                        x: parent.inset;
+                        y: parent.inset;
+                        width: parent.width - parent.inset;
+                        height: parent.height - 2 * parent.inset;
+                        Rectangle {
+                            vertical-stretch: 1;
+                            // While the sidebar slides the terminal already has its final size: cut on the right, or
+                            // with terminal ground beside it.
+                            clip: true;
+                            background: term.visible ? Theme.code-bg : transparent;
+                            term := TerminalSurface {
+                                width: parent.width + root.sidebar-w - root.sidebar-w-final;
+                                height: parent.height;
+                                visible: !root.locked && !root.vault-shown && !root.settings-shown;
+                                frame: root.term-frame;
+                                apple: root.apple;
+                                ime-textinput: root.ime-textinput;
+                                ime-area: root.term-ime-area;
+                            }
+                            if root.vault-shown && !root.settings-shown: VaultArea { width: parent.width; height: parent.height; }
+                            if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
+                        }
+                        if !root.vault-shown && !root.settings-shown: TermStatusBar {
+                            endpoint: root.term-endpoint;
+                            size: root.term-size;
+                            forward: Nav.forward-status;
+                            composing: root.term-composing;
+                            hint: root.term-hint;
+                        }
                     }
                 }
             }

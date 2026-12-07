@@ -8,6 +8,12 @@ export global Theme {
 
     out property <color> app-bg: dark ? #1f242b : #eef1f9;
     out property <color> line: dark ? rgba(255, 255, 255, 0.08) : rgba(0, 0, 0, 0.08);
+    // Light chrome: the title bar and the sidebar are tinted bands and the content is a bordered card on them. Dark
+    // keeps the flat page ground, so these are transparent there.
+    out property <brush> chrome-top: dark ? transparent : @linear-gradient(90deg, #d3dfef 0%, #d1deee 6.3%, #d1deee 12.5%, #d2dded 25%, #d3dcec 37.5%, #d7deec 50%, #d8deee 62.5%, #d9ddee 75%, #dadcee 87.5%, #dcddf0 100%);
+    out property <brush> chrome-nav: dark ? transparent : @linear-gradient(180deg, #d3e0ef 0.4%, #d4e0ee 7.9%, #d7e2ee 21.6%, #d8e3ee 35.4%, #d8e2ed 49.2%, #d9e3ee 62.9%, #d7e2ed 76.7%, #d8e3ed 90.5%, #d5e2ed 99.6%);
+    out property <brush> main-bg: dark ? transparent : @linear-gradient(90deg, #eef3f8 0.5%, #eff3f9 13.3%, #f0f3f9 33%, #f1f3f9 52.7%, #f2f3f9 72.4%, #f2f3f9 92.1%, #f2f3f9 99.4%);
+    out property <color> main-border: dark ? transparent : #14285a21;
     out property <color> card: dark ? rgba(255, 255, 255, 0.045) : rgba(255, 255, 255, 0.62);
     out property <color> card-raised: dark ? rgba(255, 255, 255, 0.055) : rgba(255, 255, 255, 0.70);
     out property <color> control: dark ? rgba(255, 255, 255, 0.09) : rgba(255, 255, 255, 0.72);

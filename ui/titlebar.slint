@@ -140,6 +140,7 @@ export component TitleBar inherits Rectangle {
     }
 
     height: Theme.titlebar-height;
+    background: Theme.chrome-top;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
     // The click that closed a popup is not the first half of a double-click on the bar.
     property <bool> popup-just-closed;

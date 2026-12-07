@@ -40,6 +40,7 @@ fn apply_theme(ui: &App, mode: ThemeMode) {
     let t = ui.global::<Theme>();
     t.set_dark(mode == ThemeMode::Dark);
     t.set_sans(font::SANS.into());
+    t.set_reduced_motion(window::system_reduced_motion());
     // Windows 11 ships Cascadia Mono; its heavier strokes read better at 12px than the bundled fallback.
     if cfg!(windows) && std::path::Path::new(r"C:\Windows\Fonts\CascadiaMono.ttf").exists() {
         t.set_mono("Cascadia Mono".into());
@@ -95,9 +96,16 @@ fn main() -> Result<(), slint::PlatformError> {
     let path = core_settings::default_path();
     let settings = path.as_deref().map(core_settings::load).unwrap_or_default();
     let option_as_alt = settings.option_as_alt;
+    // Without a GPU the Skia GPU surface would land on WARP; the software surface draws the same UI faster there.
+    let renderer = if window::has_gpu() {
+        "skia"
+    } else {
+        eprintln!("renderer: no hardware GPU, using skia-software");
+        "skia-software"
+    };
     slint::BackendSelector::new()
         .backend_name("winit".into())
-        .renderer_name("skia".into())
+        .renderer_name(renderer.into())
         .with_winit_window_attributes_hook(move |attrs| window::attributes(attrs, option_as_alt))
         .select()?;
 

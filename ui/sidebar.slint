@@ -69,6 +69,7 @@ export component Sidebar inherits Rectangle {
     in-out property <int> renaming: -1;
 
     width: Theme.sidebar-width;
+    background: Theme.chrome-nav;
     clip: true;
     // The content keeps the full width whatever the box's width: folding slides it away instead of squeezing it.
     Rectangle { x: Theme.sidebar-width - 1px; width: 1px; background: Theme.line; }

@@ -46,6 +46,46 @@ pub fn close(ui: &App) {
     let _ = ui.hide();
 }
 
+/// True when Windows' "Animation effects" switch is off. Other systems keep the animations on.
+#[cfg(windows)]
+pub fn system_reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    let mut on: i32 = 1;
+    // SAFETY: the out pointer is a live i32; the size argument is unused for this query.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    ok != 0 && on == 0
+}
+
+#[cfg(not(windows))]
+pub fn system_reduced_motion() -> bool {
+    false
+}
+
+/// True when a hardware adapter can make the D3D12 device (feature level 11_0) Skia's GPU surface needs. Without one
+/// Slint would fall to the Basic Render Driver (WARP) only after the window is up; the caller picks the software
+/// surface up front instead.
+#[cfg(windows)]
+pub fn has_gpu() -> bool {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+
+    // SAFETY: plain COM calls on interfaces this function owns; a null device pointer only asks whether creation would succeed.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
+        (0..).map_while(|i| factory.EnumAdapters1(i).ok()).any(|a| {
+            let hw = a.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0);
+            hw && D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_11_0, std::ptr::null_mut::<Option<ID3D12Device>>()).is_ok()
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn has_gpu() -> bool {
+    true
+}
+
 /// Window attributes before the window is created. macOS: transparent title bar, content under it, no title text, and
 /// Option typing Alt (or accented characters when `option_as_alt` is off); everything else is left as Slint set it.
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables, reason = "only macOS has the Option key setting"))]
