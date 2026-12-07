@@ -4,7 +4,10 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use altor_shell_core::term::{CursorPos, Grid, GridCell, TermColors, Terminal};
+use altor_shell_core::term::{
+    CursorPos, Grid, GridCell, MouseAction, MouseEvent, NO_BUTTON, TermColors, Terminal, alternate_scroll_bytes, encode_mouse,
+    paste_bytes, paste_has_line_break, text_line_count,
+};
 use altor_shell_core::settings::{DEFAULT_TERMINAL_THEME, FONT_SIZE_DEFAULT};
 use altor_shell_core::theme::{DARK, TerminalTheme, terminal_theme};
 use slint::Image;
@@ -65,14 +68,74 @@ mod k {
     pub const PAGE_DOWN: char = '\u{F72D}';
 }
 
-fn arrow(code: char, mods: i32) -> Vec<u8> {
+fn arrow(code: char, mods: i32, app_cursor: bool) -> Vec<u8> {
     let m = 1 + (mods & SHIFT != 0) as i32 + 2 * (mods & ALT != 0) as i32 + 4 * (mods & CTRL != 0) as i32;
-    if m > 1 { format!("\x1b[1;{m}{code}").into_bytes() } else { format!("\x1b[{code}").into_bytes() }
+    if m > 1 {
+        format!("\x1b[1;{m}{code}").into_bytes()
+    } else if app_cursor {
+        format!("\x1bO{code}").into_bytes()
+    } else {
+        format!("\x1b[{code}").into_bytes()
+    }
+}
+
+/// Which shortcut set applies: macOS copies and pastes with Cmd; everywhere else Ctrl(+Shift) does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Mac,
+    Other,
+}
+
+impl Os {
+    pub const CURRENT: Os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Other };
+}
+
+/// What a key press means before it is turned into bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Copy,
+    Paste,
+    /// Goes to the program through `key_bytes`.
+    Key,
+}
+
+/// Routes copy and paste shortcuts. Windows/Linux: Ctrl+C copies only while something is selected (otherwise it is the
+/// interrupt), Ctrl+Shift+C always copies, Ctrl+V and Ctrl+Shift+V paste. macOS: Cmd+C and Cmd+V; Ctrl+C always
+/// interrupts.
+pub fn shortcut(os: Os, text: &str, mods: i32, has_selection: bool) -> Action {
+    let c = text.chars().next().unwrap_or('\0');
+    let (is_c, is_v) = (matches!(c, 'c' | 'C' | '\u{3}'), matches!(c, 'v' | 'V' | '\u{16}'));
+    match os {
+        Os::Mac if mods & CMD != 0 && is_c => Action::Copy,
+        Os::Mac if mods & CMD != 0 && is_v => Action::Paste,
+        Os::Mac => Action::Key,
+        Os::Other if mods & CTRL == 0 => Action::Key,
+        Os::Other if is_c && (mods & SHIFT != 0 || has_selection) => Action::Copy,
+        Os::Other if is_v => Action::Paste,
+        Os::Other => Action::Key,
+    }
+}
+
+/// The input settings the view acts on (mirrors the Settings page toggles).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputPrefs {
+    pub select_to_copy: bool,
+    pub right_click_paste: bool,
+    pub confirm_paste: bool,
+}
+
+/// Something the view needs the app to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewEvent {
+    /// This many lines were copied to the clipboard.
+    Copied(usize),
+    /// The text holds a line break and waits for the user's go-ahead.
+    ConfirmPaste(String),
 }
 
 /// The bytes a shell expects for one Slint key event; `None` for keys the terminal leaves alone (modifiers alone,
 /// anything with Cmd held).
-pub fn key_bytes(text: &str, mods: i32) -> Option<Vec<u8>> {
+pub fn key_bytes(text: &str, mods: i32, app_cursor: bool) -> Option<Vec<u8>> {
     if mods & CMD != 0 {
         return None;
     }
@@ -81,12 +144,12 @@ pub fn key_bytes(text: &str, mods: i32) -> Option<Vec<u8>> {
     Some(match c {
         // Shift, Control, Alt, AltGr, CapsLock, ShiftR, ControlR, Meta, MetaR: pressed on their own.
         '\u{10}'..='\u{18}' => return None,
-        k::UP => arrow('A', mods),
-        k::DOWN => arrow('B', mods),
-        k::RIGHT => arrow('C', mods),
-        k::LEFT => arrow('D', mods),
-        k::HOME => arrow('H', mods),
-        k::END => arrow('F', mods),
+        k::UP => arrow('A', mods, app_cursor),
+        k::DOWN => arrow('B', mods, app_cursor),
+        k::RIGHT => arrow('C', mods, app_cursor),
+        k::LEFT => arrow('D', mods, app_cursor),
+        k::HOME => arrow('H', mods, app_cursor),
+        k::END => arrow('F', mods, app_cursor),
         k::PAGE_UP => b"\x1b[5~".to_vec(),
         k::PAGE_DOWN => b"\x1b[6~".to_vec(),
         k::INSERT => b"\x1b[2~".to_vec(),
@@ -238,6 +301,13 @@ pub struct TermView {
     scrollbar: (usize, usize),
     grid: Option<Grid>,
     anchor: Option<CursorPos>,
+    /// Button of the press the program is being told about, until its release.
+    reporting: Option<u8>,
+    /// Cell last reported as motion, and the cell the pointer is over now (the wheel reports there).
+    last_motion: Option<CursorPos>,
+    hover: CursorPos,
+    prefs: InputPrefs,
+    events: Vec<ViewEvent>,
     last_down: Option<(Instant, f32, f32, u8)>,
     image: Image,
     image_dirty: bool,
@@ -274,6 +344,11 @@ impl TermView {
             scrollbar: (0, 0),
             grid: None,
             anchor: None,
+            reporting: None,
+            last_motion: None,
+            hover: CursorPos { row: 0, col: 0 },
+            prefs: InputPrefs::default(),
+            events: Vec::new(),
             last_down: None,
             image: Image::default(),
             image_dirty: false,
@@ -619,9 +694,87 @@ impl TermView {
         CursorPos { row, col }
     }
 
-    /// Pointer events from Slint: `kind` 0 down, 1 move (button held), 2 up.
-    pub fn pointer(&mut self, kind: i32, x: f32, y: f32) {
+    /// Settings the input paths act on; set before each event.
+    pub fn set_prefs(&mut self, prefs: InputPrefs) {
+        self.prefs = prefs;
+    }
+
+    /// What the app has to show because of the last events; empties the queue.
+    pub fn take_events(&mut self) -> Vec<ViewEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Terminal size in cells.
+    pub fn cells(&self) -> (usize, usize) {
+        (self.cols, self.rows)
+    }
+
+    /// True while an input-method composition is on screen.
+    pub fn composing(&self) -> bool {
+        !self.preedit.is_empty()
+    }
+
+    /// Tells the program about a mouse event when it asked for them (and Shift is not held); true when it did.
+    fn report(&mut self, action: MouseAction, button: u8, at: CursorPos, mods: i32) -> bool {
+        let Some(term) = self.term.as_mut() else { return false };
+        let ev = MouseEvent { action, button, col: at.col, row: at.row, shift: mods & SHIFT != 0, alt: mods & ALT != 0, ctrl: mods & CTRL != 0 };
+        match encode_mouse(&term.mode(), &ev) {
+            Some(bytes) => {
+                term.write(&bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Pointer events from Slint: `kind` 0 down, 1 move, 2 up. `button` is 0 left, 1 middle, 2 right (ignored for
+    /// moves, which follow the button pressed last); `mods` as for `key`.
+    pub fn pointer(&mut self, kind: i32, button: i32, x: f32, y: f32, mods: i32) {
         let here = self.cell_at(x, y);
+        self.hover = here;
+        let Some(mode) = self.term.as_ref().map(|t| t.mode()) else { return };
+        // The program gets the mouse unless Shift asks for local selection; a press it took stays its until released.
+        match kind {
+            0 if mode.reports_mouse() && mods & SHIFT == 0 => {
+                self.reporting = Some(button.clamp(0, 2) as u8);
+                self.last_motion = Some(here);
+                self.report(MouseAction::Press, button.clamp(0, 2) as u8, here, mods);
+                return;
+            }
+            1 if self.reporting.is_some() || mode.mouse_motion => {
+                if self.last_motion != Some(here) {
+                    self.last_motion = Some(here);
+                    self.report(MouseAction::Motion, self.reporting.unwrap_or(NO_BUTTON), here, mods);
+                }
+                return;
+            }
+            2 if self.reporting.is_some() => {
+                let held = self.reporting.take().unwrap_or(0);
+                self.report(MouseAction::Release, held, here, mods);
+                return;
+            }
+            _ => {}
+        }
+        if kind == 0 && button == 2 {
+            if self.prefs.right_click_paste {
+                if let Some(t) = read_clipboard() {
+                    self.request_paste(t);
+                }
+            }
+            return;
+        }
+        if kind == 0 && button != 0 {
+            return;
+        }
+        if kind == 2 {
+            if button == 0 {
+                self.anchor = None;
+                if self.prefs.select_to_copy {
+                    self.copy_selection(false);
+                }
+            }
+            return;
+        }
         let (Some(term), Some(grid)) = (self.term.as_mut(), self.grid.as_ref()) else { return };
         match kind {
             0 => {
@@ -662,11 +815,23 @@ impl TermView {
         }
     }
 
-    /// Wheel / touchpad: positive `dy` scrolls up into history.
-    pub fn wheel(&mut self, dy: f32) {
+    /// Wheel / touchpad: positive `dy` scrolls up into history. A program that asked for the mouse gets wheel buttons
+    /// (Shift scrolls locally instead); a full-screen program without mouse reporting gets arrow keys.
+    pub fn wheel(&mut self, dy: f32, mods: i32) {
         let Some(term) = self.term.as_mut() else { return };
         let lines = (dy / (self.look.font_px * ROW_H_RATIO)).round() as i32;
         let lines = if lines == 0 { dy.signum() as i32 } else { lines };
+        let (mode, up, n) = (term.mode(), lines > 0, lines.unsigned_abs() as usize);
+        if mods & SHIFT == 0 && mode.reports_mouse() {
+            for _ in 0..n {
+                self.report(MouseAction::Press, if up { 64 } else { 65 }, self.hover, mods);
+            }
+            return;
+        }
+        if mode.alt_screen && mode.alternate_scroll && !mode.reports_mouse() {
+            term.write(&alternate_scroll_bytes(&mode, up, n));
+            return;
+        }
         term.scroll_display(lines);
         self.force_rows();
     }
@@ -691,10 +856,34 @@ impl TermView {
         }
     }
 
-    /// Writes `text` as pasted input (line breaks become Enter).
+    /// Writes `text` as pasted input, encoded the way the program's paste mode asks.
     pub fn paste(&mut self, text: &str) {
-        let bytes = text.replace("\r\n", "\r").replace('\n', "\r");
-        self.send(bytes.as_bytes());
+        let Some(bracketed) = self.term.as_ref().map(|t| t.mode().bracketed_paste) else { return };
+        self.send(&paste_bytes(text, bracketed));
+    }
+
+    /// A paste the user asked for: sent at once, or queued for confirmation when it holds a line break and the setting
+    /// asks for one.
+    fn request_paste(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.prefs.confirm_paste && paste_has_line_break(&text) {
+            self.events.push(ViewEvent::ConfirmPaste(text));
+        } else {
+            self.paste(&text);
+        }
+    }
+
+    /// Copies the selection to the clipboard and queues the "Copied" notice; true when something was selected.
+    fn copy_selection(&mut self, clear: bool) -> bool {
+        let Some(text) = self.selected_text() else { return false };
+        copy_to_clipboard(&text);
+        self.events.push(ViewEvent::Copied(text_line_count(&text)));
+        if clear {
+            self.clear_selection();
+        }
+        true
     }
 
     /// Page the scrollback with Shift+PageUp/PageDown; true when handled.
@@ -708,26 +897,25 @@ impl TermView {
 
     /// One key press from the surface; true when the terminal used it.
     pub fn key(&mut self, text: &str, mods: i32) -> bool {
-        let c = text.chars().next().unwrap_or('\0');
-        let (ctrl, shift) = (mods & CTRL != 0, mods & SHIFT != 0);
-        // Ctrl+C copies a selection and otherwise interrupts, as Windows Terminal does.
-        if ctrl && matches!(c, 'c' | 'C' | '\u{3}') {
-            if let Some(t) = self.selected_text() {
-                copy_to_clipboard(&t);
-                self.clear_selection();
+        match shortcut(Os::CURRENT, text, mods, self.selected_text().is_some()) {
+            Action::Copy => {
+                self.copy_selection(true);
                 return true;
             }
-        }
-        if ctrl && matches!(c, 'v' | 'V' | '\u{16}') {
-            if let Some(t) = read_clipboard() {
-                self.paste(&t);
+            Action::Paste => {
+                if let Some(t) = read_clipboard() {
+                    self.request_paste(t);
+                }
+                return true;
             }
-            return true;
+            Action::Key => {}
         }
-        if shift && matches!(c, k::PAGE_UP | k::PAGE_DOWN) {
+        let c = text.chars().next().unwrap_or('\0');
+        if mods & SHIFT != 0 && matches!(c, k::PAGE_UP | k::PAGE_DOWN) {
             return self.page_scroll(c == k::PAGE_UP);
         }
-        match key_bytes(text, mods) {
+        let app_cursor = self.term.as_ref().is_some_and(|t| t.mode().app_cursor);
+        match key_bytes(text, mods, app_cursor) {
             Some(bytes) => {
                 self.send(&bytes);
                 true
@@ -828,27 +1016,27 @@ mod tests {
 
     #[test]
     fn arrows_and_editing_keys_become_the_escape_sequences_a_shell_reads() {
-        assert_eq!(key_bytes("\u{F700}", 0).unwrap(), b"\x1b[A");
-        assert_eq!(key_bytes("\u{F703}", CTRL).unwrap(), b"\x1b[1;5C");
-        assert_eq!(key_bytes("\u{7f}", 0).unwrap(), b"\x1b[3~");
-        assert_eq!(key_bytes("\u{8}", 0).unwrap(), vec![0x7f]);
-        assert_eq!(key_bytes("\n", 0).unwrap(), b"\r");
-        assert_eq!(key_bytes("\t", SHIFT).unwrap(), b"\x1b[Z");
+        assert_eq!(key_bytes("\u{F700}", 0, false).unwrap(), b"\x1b[A");
+        assert_eq!(key_bytes("\u{F703}", CTRL, false).unwrap(), b"\x1b[1;5C");
+        assert_eq!(key_bytes("\u{7f}", 0, false).unwrap(), b"\x1b[3~");
+        assert_eq!(key_bytes("\u{8}", 0, false).unwrap(), vec![0x7f]);
+        assert_eq!(key_bytes("\n", 0, false).unwrap(), b"\r");
+        assert_eq!(key_bytes("\t", SHIFT, false).unwrap(), b"\x1b[Z");
     }
 
     #[test]
     fn ctrl_letters_alt_letters_and_modifier_only_presses() {
-        assert_eq!(key_bytes("c", CTRL).unwrap(), vec![3]);
-        assert_eq!(key_bytes("x", ALT).unwrap(), vec![0x1b, b'x']);
-        assert_eq!(key_bytes("é", 0).unwrap(), "é".as_bytes());
-        assert!(key_bytes("\u{10}", 0).is_none(), "Shift alone types nothing");
+        assert_eq!(key_bytes("c", CTRL, false).unwrap(), vec![3]);
+        assert_eq!(key_bytes("x", ALT, false).unwrap(), vec![0x1b, b'x']);
+        assert_eq!(key_bytes("é", 0, false).unwrap(), "é".as_bytes());
+        assert!(key_bytes("\u{10}", 0, false).is_none(), "Shift alone types nothing");
     }
 
     #[test]
     fn command_shortcuts_never_reach_the_shell_as_control_characters() {
-        assert!(key_bytes("c", CMD).is_none(), "Cmd+C must not interrupt the program");
-        assert!(key_bytes("c", CMD | CTRL).is_none());
-        assert_eq!(key_bytes("c", CTRL).unwrap(), vec![3], "physical Ctrl+C still interrupts");
+        assert!(key_bytes("c", CMD, false).is_none(), "Cmd+C must not interrupt the program");
+        assert!(key_bytes("c", CMD | CTRL, false).is_none());
+        assert_eq!(key_bytes("c", CTRL, false).unwrap(), vec![3], "physical Ctrl+C still interrupts");
     }
 
     #[test]
@@ -875,5 +1063,129 @@ mod tests {
     #[test]
     fn copied_terminal_lines_lose_trailing_spaces() {
         assert_eq!(trim_lines("one   \ntwo \n"), "one\ntwo");
+    }
+
+    fn feed(v: &mut TermView, tx: &std::sync::mpsc::Sender<PtyEvent>, bytes: &[u8]) {
+        tx.send(PtyEvent::Data(bytes.to_vec())).unwrap();
+        v.tick();
+    }
+
+    /// Logical pixel at the middle of a cell (the test view runs at scale 1).
+    fn at(v: &TermView, col: usize, row: usize) -> (f32, f32) {
+        ((v.pad_x + col as i32 * v.cw + v.cw / 2) as f32, (v.pad_y + row as i32 * v.rh + v.rh / 2) as f32)
+    }
+
+    #[test]
+    fn windows_ctrl_c_copies_a_selection_and_otherwise_interrupts() {
+        assert_eq!(shortcut(Os::Other, "c", CTRL, true), Action::Copy);
+        assert_eq!(shortcut(Os::Other, "c", CTRL, false), Action::Key);
+        assert_eq!(key_bytes("c", CTRL, false).unwrap(), vec![3]);
+        assert_eq!(shortcut(Os::Other, "C", CTRL | SHIFT, false), Action::Copy);
+        assert_eq!(shortcut(Os::Other, "v", CTRL, false), Action::Paste);
+        assert_eq!(shortcut(Os::Other, "V", CTRL | SHIFT, false), Action::Paste);
+        assert_eq!(shortcut(Os::Other, "c", 0, true), Action::Key, "a bare letter is typed");
+    }
+
+    #[test]
+    fn mac_cmd_copies_and_pastes_while_ctrl_c_always_interrupts() {
+        assert_eq!(shortcut(Os::Mac, "c", CTRL, true), Action::Key, "physical Ctrl+C interrupts even with a selection");
+        assert_eq!(key_bytes("c", CTRL, false).unwrap(), vec![3]);
+        assert_eq!(shortcut(Os::Mac, "c", CMD, false), Action::Copy);
+        assert_eq!(shortcut(Os::Mac, "v", CMD, false), Action::Paste);
+        assert_eq!(shortcut(Os::Mac, "v", CTRL, false), Action::Key);
+    }
+
+    #[test]
+    fn application_cursor_mode_changes_arrows_and_home_end_only() {
+        assert_eq!(key_bytes("\u{F700}", 0, true).unwrap(), b"\x1bOA");
+        assert_eq!(key_bytes("\u{F700}", 0, false).unwrap(), b"\x1b[A");
+        assert_eq!(key_bytes("\u{F729}", 0, true).unwrap(), b"\x1bOH");
+        assert_eq!(key_bytes("\u{F72B}", 0, true).unwrap(), b"\x1bOF");
+        assert_eq!(key_bytes("\u{F703}", CTRL, true).unwrap(), b"\x1b[1;5C", "modified arrows keep the CSI form");
+    }
+
+    #[test]
+    fn the_view_sends_application_cursor_keys_once_the_program_asks_for_them() {
+        let (mut v, sent, tx) = view_on_wire();
+        v.key("\u{F700}", 0);
+        feed(&mut v, &tx, b"\x1b[?1h");
+        v.key("\u{F700}", 0);
+        assert_eq!(*sent.borrow(), b"\x1b[A\x1bOA");
+    }
+
+    #[test]
+    fn a_paste_with_a_line_break_waits_for_confirmation_only_when_the_setting_is_on() {
+        let (mut v, sent, _tx) = view_on_wire();
+        v.set_prefs(InputPrefs { confirm_paste: true, ..InputPrefs::default() });
+        v.request_paste("a\nb".into());
+        v.request_paste("ls\r".into());
+        assert!(sent.borrow().is_empty(), "nothing is sent before the user agrees");
+        assert_eq!(v.take_events(), vec![ViewEvent::ConfirmPaste("a\nb".into()), ViewEvent::ConfirmPaste("ls\r".into())]);
+        v.request_paste("one line".into());
+        assert_eq!(*sent.borrow(), b"one line");
+        v.set_prefs(InputPrefs::default());
+        v.request_paste("x\ny".into());
+        assert_eq!(*sent.borrow(), b"one linex\ry", "setting off: sent directly");
+        assert!(v.take_events().is_empty());
+    }
+
+    #[test]
+    fn a_paste_follows_the_bracketed_mode_the_program_switched_on() {
+        let (mut v, sent, tx) = view_on_wire();
+        v.paste("a\x1b[201~b");
+        assert_eq!(*sent.borrow(), b"a[201~b");
+        sent.borrow_mut().clear();
+        feed(&mut v, &tx, b"\x1b[?2004h");
+        v.paste("a\x1b[201~b");
+        assert_eq!(*sent.borrow(), b"\x1b[200~a[201~b\x1b[201~");
+    }
+
+    #[test]
+    fn a_click_is_reported_to_a_program_that_wants_the_mouse_but_shift_selects_instead() {
+        let (mut v, sent, tx) = view_on_wire();
+        feed(&mut v, &tx, b"hello world\x1b[?1000h\x1b[?1006h");
+        let (x, y) = at(&v, 4, 2);
+        v.pointer(0, 0, x, y, 0);
+        v.pointer(2, 0, x, y, 0);
+        assert_eq!(*sent.borrow(), b"\x1b[<0;5;3M\x1b[<0;5;3m");
+        sent.borrow_mut().clear();
+
+        let (x0, y0) = at(&v, 0, 0);
+        let (x1, _) = at(&v, 4, 0);
+        v.pointer(0, 0, x0, y0, SHIFT);
+        v.pointer(1, 0, x1, y0, SHIFT);
+        v.pointer(2, 0, x1, y0, SHIFT);
+        assert!(sent.borrow().is_empty(), "Shift keeps the mouse for the user");
+        assert_eq!(v.selected_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_drag_is_reported_as_motion_with_the_button_held_once_per_cell() {
+        let (mut v, sent, tx) = view_on_wire();
+        feed(&mut v, &tx, b"\x1b[?1002h\x1b[?1006h");
+        let (x, y) = at(&v, 1, 1);
+        let (x2, _) = at(&v, 2, 1);
+        v.pointer(0, 0, x, y, 0);
+        v.pointer(1, 0, x2, y, 0);
+        v.pointer(1, 0, x2 + 1.0, y, 0);
+        v.pointer(2, 0, x2, y, 0);
+        assert_eq!(*sent.borrow(), b"\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<0;3;2m");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_arrows_in_a_full_screen_program_and_reports_buttons_when_the_mouse_is_wanted() {
+        let (mut v, sent, tx) = view_on_wire();
+        feed(&mut v, &tx, b"\x1b[?1049h");
+        v.wheel(40.0, 0);
+        assert!(sent.borrow().starts_with(b"\x1b[A"), "wheel up is Up arrows: {:?}", sent.borrow());
+        sent.borrow_mut().clear();
+        feed(&mut v, &tx, b"\x1b[?1000h\x1b[?1006h");
+        let (x, y) = at(&v, 2, 1);
+        v.pointer(1, 0, x, y, 0);
+        v.wheel(-40.0, 0);
+        assert!(sent.borrow().starts_with(b"\x1b[<65;3;2M"), "wheel down is button 65 at the pointer: {:?}", sent.borrow());
+        sent.borrow_mut().clear();
+        v.wheel(40.0, SHIFT);
+        assert!(sent.borrow().is_empty(), "Shift scrolls locally");
     }
 }

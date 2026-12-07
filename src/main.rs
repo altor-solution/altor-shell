@@ -19,7 +19,7 @@ use slint::winit_030::winit::window::Theme as OsTheme;
 use slint::{Timer, TimerMode};
 
 use tabs::{Active, Tabs};
-use term_view::{Look, TermView};
+use term_view::{InputPrefs, Look, TermView, ViewEvent};
 
 slint::include_modules!();
 
@@ -51,15 +51,16 @@ struct Shared {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    let path = core_settings::default_path();
+    let settings = path.as_deref().map(core_settings::load).unwrap_or_default();
+    let option_as_alt = settings.option_as_alt;
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("femtovg".into())
-        .with_winit_window_attributes_hook(window::attributes)
+        .with_winit_window_attributes_hook(move |attrs| window::attributes(attrs, option_as_alt))
         .select()?;
 
     let ui = App::new()?;
-    let path = core_settings::default_path();
-    let settings = path.as_deref().map(core_settings::load).unwrap_or_default();
     apply_theme(&ui, app_mode(&ui, settings.app_theme));
     let apple = cfg!(target_os = "macos");
     ui.set_apple(apple);
@@ -88,18 +89,31 @@ fn main() -> Result<(), slint::PlatformError> {
     winit_hook::install(&ui, shared.tabs.clone(), shared.focused.clone());
     wire_ime(&ui, &shared);
 
+    ui.set_term_endpoint(format!("Local · {}", shell_name()).into());
+
     // Pumps every shell and hands the shown one's picture to Slint at most once per frame.
     let frames = Timer::default();
     {
         let (shared, weak) = (shared.clone(), ui.as_weak());
+        #[cfg(target_os = "macos")]
+        let option_alt = Cell::new(option_as_alt);
         frames.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             // A tick that lands while a callback holds the tabs is skipped; the next one catches up.
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.pump_all();
-            let (Some(ui), Some(v)) = (weak.upgrade(), tabs.active_view_mut()) else { return };
+            let Some(ui) = weak.upgrade() else { return };
+            #[cfg(target_os = "macos")]
+            {
+                let on = ui.global::<Prefs>().get_option_as_alt();
+                if option_alt.replace(on) != on {
+                    window::set_option_as_alt(&ui, on);
+                }
+            }
+            let Some(v) = tabs.active_view_mut() else { return };
             if let Some(img) = v.image_if_due() {
                 ui.set_term_frame(img);
             }
+            show_status(&ui, v);
             follow_cursor(&ui, v, shared.focused.get(), &shared.anchor);
         });
     }
@@ -146,6 +160,81 @@ fn with_active<R>(shared: &Shared, f: impl FnOnce(&mut TermView) -> R) -> Option
     tabs.active_view_mut().map(f)
 }
 
+/// The shell's program name, for the status strip.
+fn shell_name() -> String {
+    let cmd = altor_shell_core::pty::default_shell();
+    let program = cmd.get_argv().first().map(std::path::PathBuf::from).unwrap_or_default();
+    program.file_stem().map_or_else(|| "shell".into(), |s| s.to_string_lossy().into_owned())
+}
+
+/// Puts the shown terminal's size, composition state and the input hints on the status strip; only what changed is set.
+fn show_status(ui: &App, v: &TermView) {
+    let (cols, rows) = v.cells();
+    let size = format!("xterm-256color · {cols}×{rows}");
+    if ui.get_term_size() != size.as_str() {
+        ui.set_term_size(size.into());
+    }
+    if ui.get_term_composing() != v.composing() {
+        ui.set_term_composing(v.composing());
+    }
+    let prefs = input_prefs(ui);
+    let hint = [(prefs.select_to_copy, "Select to copy"), (prefs.right_click_paste, "Right-click to paste")]
+        .iter()
+        .filter_map(|(on, text)| on.then_some(*text))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if ui.get_term_hint() != hint.as_str() {
+        ui.set_term_hint(hint.into());
+    }
+}
+
+/// The terminal toggles of the Settings page.
+fn input_prefs(ui: &App) -> InputPrefs {
+    let p = ui.global::<Prefs>();
+    InputPrefs { select_to_copy: p.get_select_to_copy(), right_click_paste: p.get_right_click_paste(), confirm_paste: p.get_confirm_paste() }
+}
+
+/// Runs `f` on the shown terminal with the current input settings, then shows what it queued (copy notices, paste
+/// confirmations). `None` while the vault is shown or a callback already holds the tabs.
+fn with_input<R>(ui: &App, shared: &Shared, f: impl FnOnce(&mut TermView) -> R) -> Option<R> {
+    let (result, events) = {
+        let mut tabs = shared.tabs.try_borrow_mut().ok()?;
+        let v = tabs.active_view_mut()?;
+        v.set_prefs(input_prefs(ui));
+        (f(v), v.take_events())
+    };
+    for event in events {
+        match event {
+            ViewEvent::Copied(1) => overlay::toast("Copied", None),
+            ViewEvent::Copied(n) => overlay::toast(&format!("Copied {n} lines"), None),
+            ViewEvent::ConfirmPaste(text) => confirm_paste(ui, shared, text),
+        }
+    }
+    Some(result)
+}
+
+/// Asks before pasting text that holds a line break; Paste sends it to the terminal shown then.
+fn confirm_paste(ui: &App, shared: &Shared, text: String) {
+    let lines = altor_shell_core::term::text_line_count(&text);
+    // The preview is only displayed: control characters other than line breaks are left out.
+    let preview: Vec<String> = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .take(5)
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect())
+        .collect();
+    let more = if lines > preview.len() { "\n…" } else { "" };
+    let (shared, weak) = (shared.clone(), ui.as_weak());
+    let title = format!("Paste {lines} lines?");
+    overlay::show_confirm(ui, &title, &format!("{}{more}", preview.join("\n")), "Paste", "Cancel", false, move || {
+        with_active(&shared, |v| v.paste(&text));
+        if let Some(ui) = weak.upgrade() {
+            ui.invoke_focus_terminal();
+        }
+    });
+}
+
 /// Input-method callbacks: terminal focus for the window's event filter, or the hidden text field's keys,
 /// composition and commits. All of them go to the terminal shown at the time.
 fn wire_ime(ui: &App, shared: &Shared) {
@@ -165,8 +254,11 @@ fn wire_ime(ui: &App, shared: &Shared) {
         }
     });
     ui.on_term_capture_key({
-        let shared = shared.clone();
-        move |text, mods| !term_view::is_plain_text(&text, mods) && with_active(&shared, |v| v.key(&text, mods)).unwrap_or(false)
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |text, mods| {
+            let Some(ui) = weak.upgrade() else { return false };
+            !term_view::is_plain_text(&text, mods) && with_input(&ui, &shared, |v| v.key(&text, mods)).unwrap_or(false)
+        }
     });
     ui.on_term_ime_preedit({
         let shared = shared.clone();
@@ -206,26 +298,31 @@ fn wire(ui: &App, shared: &Shared) {
         }
     });
     ui.on_term_pointer({
-        let (shared, push) = (shared.clone(), push.clone());
-        move |kind, x, y| {
-            with_active(&shared, |v| {
-                v.pointer(kind, x, y);
+        let (shared, push, weak) = (shared.clone(), push.clone(), ui.as_weak());
+        move |kind, button, x, y, mods| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_input(&ui, &shared, |v| {
+                v.pointer(kind, button, x, y, mods);
                 push(v);
             });
         }
     });
     ui.on_term_wheel({
-        let (shared, push) = (shared.clone(), push.clone());
-        move |dy| {
-            with_active(&shared, |v| {
-                v.wheel(dy);
+        let (shared, push, weak) = (shared.clone(), push.clone(), ui.as_weak());
+        move |dy, mods| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_input(&ui, &shared, |v| {
+                v.wheel(dy, mods);
                 push(v);
             });
         }
     });
     ui.on_term_key({
-        let shared = shared.clone();
-        move |text, mods| with_active(&shared, |v| v.key(&text, mods)).unwrap_or(false)
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |text, mods| {
+            let Some(ui) = weak.upgrade() else { return false };
+            with_input(&ui, &shared, |v| v.key(&text, mods)).unwrap_or(false)
+        }
     });
 }
 

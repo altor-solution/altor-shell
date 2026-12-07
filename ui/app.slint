@@ -1,6 +1,6 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { TerminalSurface, ImeArea } from "terminal.slint";
+import { TerminalSurface, TermStatusBar, ImeArea } from "terminal.slint";
 import { Ov, MenuRow, ToastRow } from "state.slint";
 import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlays.slint";
 import { TitleBar, TabItem } from "titlebar.slint";
@@ -46,6 +46,12 @@ export component App inherits Window {
     // macOS modifier mapping for the terminal (see TerminalSurface.apple).
     in property <bool> apple;
     in property <image> term-frame;
+    // The strip under the terminal.
+    in property <string> term-endpoint;
+    in property <string> term-size;
+    in property <string> term-forward;
+    in property <bool> term-composing;
+    in property <string> term-hint;
     callback term-key <=> term.key;
     callback term-pointer <=> term.pointer;
     callback term-wheel <=> term.wheel;
@@ -182,20 +188,30 @@ export component App inherits Window {
                     new-menu(x, y) => { root.new-menu(x, y); }
                     editing-done => { root.focus-terminal(); }
                 }
-                // Content: no panel of its own, the terminal fills it.
-                Rectangle {
+                // Content: no panel of its own, the terminal fills it with the status strip under it.
+                VerticalLayout {
                     horizontal-stretch: 1;
-                    term := TerminalSurface {
-                        width: parent.width;
-                        height: parent.height;
-                        visible: !root.vault-shown && !root.settings-shown;
-                        frame: root.term-frame;
-                        apple: root.apple;
-                        ime-textinput: root.ime-textinput;
-                        ime-area: root.term-ime-area;
+                    Rectangle {
+                        vertical-stretch: 1;
+                        term := TerminalSurface {
+                            width: parent.width;
+                            height: parent.height;
+                            visible: !root.vault-shown && !root.settings-shown;
+                            frame: root.term-frame;
+                            apple: root.apple;
+                            ime-textinput: root.ime-textinput;
+                            ime-area: root.term-ime-area;
+                        }
+                        if root.vault-shown && !root.settings-shown: VaultPlaceholder { }
+                        if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
                     }
-                    if root.vault-shown && !root.settings-shown: VaultPlaceholder { }
-                    if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
+                    if !root.vault-shown && !root.settings-shown: TermStatusBar {
+                        endpoint: root.term-endpoint;
+                        size: root.term-size;
+                        forward: root.term-forward;
+                        composing: root.term-composing;
+                        hint: root.term-hint;
+                    }
                 }
             }
         }

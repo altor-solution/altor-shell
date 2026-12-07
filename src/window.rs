@@ -46,16 +46,34 @@ pub fn close(ui: &App) {
     let _ = ui.hide();
 }
 
-/// Window attributes before the window is created. macOS: transparent title bar, content under it, no title text;
-/// everything else is left as Slint set it.
-pub fn attributes(attrs: WindowAttributes) -> WindowAttributes {
+/// Window attributes before the window is created. macOS: transparent title bar, content under it, no title text, and
+/// Option typing Alt (or accented characters when `option_as_alt` is off); everything else is left as Slint set it.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables, reason = "only macOS has the Option key setting"))]
+pub fn attributes(attrs: WindowAttributes, option_as_alt: bool) -> WindowAttributes {
     #[cfg(target_os = "macos")]
     {
         use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
-        attrs.with_titlebar_transparent(true).with_fullsize_content_view(true).with_title_hidden(true)
+        attrs
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true)
+            .with_option_as_alt(option_alt(option_as_alt))
     }
     #[cfg(not(target_os = "macos"))]
     attrs
+}
+
+#[cfg(target_os = "macos")]
+fn option_alt(on: bool) -> slint::winit_030::winit::platform::macos::OptionAsAlt {
+    use slint::winit_030::winit::platform::macos::OptionAsAlt;
+    if on { OptionAsAlt::Both } else { OptionAsAlt::None }
+}
+
+/// Applies the "Use Option as Alt" setting to the open window.
+#[cfg(target_os = "macos")]
+pub fn set_option_as_alt(ui: &App, on: bool) {
+    use slint::winit_030::winit::platform::macos::WindowExtMacOS;
+    ui.window().with_winit_window(|w| w.set_option_as_alt(option_alt(on)));
 }
 
 /// Height of the app's title strip in points (`Theme.titlebar-height`).

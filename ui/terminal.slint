@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { StatusDot, Tone } from "controls.slint";
 
 // Where the input method composes, in physical pixels relative to the surface.
 export struct ImeArea {
@@ -32,16 +33,20 @@ export component TerminalSurface inherits Rectangle {
 
     // A key press with the modifier bitmask from `mods`; true when the terminal used it.
     callback key(string, int) -> bool;
-    // `kind` 0 down, 1 move (button held), 2 up; position in logical pixels.
-    callback pointer(int, length, length);
-    // Wheel / touchpad: positive scrolls up into history.
-    callback wheel(length);
+    // `kind` 0 down, 1 move, 2 up; button 0 left, 1 middle, 2 right; position in logical pixels; modifiers as `key`.
+    callback pointer(int, int, length, length, int);
+    // Wheel / touchpad: positive scrolls up into history; second value is the modifier bitmask.
+    callback wheel(length, int);
     // Logical size and the window's scale factor.
     callback resized(length, length, float);
 
     // 1 Shift, 2 Ctrl, 4 Alt, 8 Cmd (macOS only, never sent as Ctrl).
     pure function mods(m: KeyboardModifiers) -> int {
         return (m.shift ? 1 : 0) + ((apple ? m.meta : m.control) ? 2 : 0) + (m.alt ? 4 : 0) + ((apple && m.control) ? 8 : 0);
+    }
+
+    pure function button-index(b: PointerEventButton) -> int {
+        return b == PointerEventButton.left ? 0 : b == PointerEventButton.middle ? 1 : b == PointerEventButton.right ? 2 : 3;
     }
 
     property <float> scale: 1px / 1phx;
@@ -77,18 +82,19 @@ export component TerminalSurface inherits Rectangle {
         TouchArea {
             mouse-cursor: text;
             pointer-event(e) => {
-                if e.button == PointerEventButton.left {
+                // Left, middle and right only; other buttons are not the terminal's.
+                if root.button-index(e.button) <= 2 {
                     if e.kind == PointerEventKind.down {
                         if root.ime-textinput { ime-field.focus(); } else { fs.focus(); }
-                        root.pointer(0, self.mouse-x, self.mouse-y);
+                        root.pointer(0, root.button-index(e.button), self.mouse-x, self.mouse-y, root.mods(e.modifiers));
                     } else if e.kind == PointerEventKind.up {
-                        root.pointer(2, self.mouse-x, self.mouse-y);
+                        root.pointer(2, root.button-index(e.button), self.mouse-x, self.mouse-y, root.mods(e.modifiers));
                     }
                 }
             }
-            moved => { root.pointer(1, self.mouse-x, self.mouse-y); }
+            moved => { root.pointer(1, 0, self.mouse-x, self.mouse-y, 0); }
             scroll-event(e) => {
-                root.wheel(e.delta-y);
+                root.wheel(e.delta-y, root.mods(e.modifiers));
                 return accept;
             }
         }
@@ -119,4 +125,36 @@ export component TerminalSurface inherits Rectangle {
     changed height => { root.resized(self.width, self.height, root.scale); }
     changed scale => { root.resized(self.width, self.height, root.scale); }
     init => { root.resized(self.width, self.height, root.scale); }
+}
+
+// The strip under the terminal: where it runs, its size, and what the input method is doing. Rust sets every value.
+export component TermStatusBar inherits Rectangle {
+    in property <string> endpoint;
+    in property <string> size;
+    // Port-forward summary; empty hides it.
+    in property <string> forward;
+    // An input-method composition is active.
+    in property <bool> composing;
+    in property <string> hint;
+    height: 30px;
+    background: Theme.code-bg;
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 18px;
+        HorizontalLayout {
+            spacing: 7px;
+            Rectangle {
+                width: 7px;
+                StatusDot { tone: Tone.ok; y: (parent.height - self.height) / 2; }
+            }
+            Text { text: root.endpoint; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; overflow: elide; }
+        }
+        Text { text: root.size; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+        if root.forward != "": Text { text: root.forward; color: Theme.violet; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        if root.composing: Text { text: "IME · composing"; color: Theme.warn; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+        if root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; }
+    }
 }
