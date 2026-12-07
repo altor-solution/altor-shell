@@ -196,6 +196,8 @@ pub struct Terminal {
     /// Output received but not parsed yet (`pump` ran out of budget mid-chunk); parsing resumes at `pending_at`.
     pending: Vec<u8>,
     pending_at: usize,
+    /// Time budget of one `pump`; a field only so a test can exhaust it up front.
+    pump_time: Duration,
     exit: Option<Option<i32>>,
     lost: Option<String>,
     colors: TermColors,
@@ -226,6 +228,7 @@ impl Terminal {
             rx,
             pending: Vec::new(),
             pending_at: 0,
+            pump_time: PUMP_TIME,
             exit: None,
             lost: None,
             colors: TermColors::default(),
@@ -233,7 +236,9 @@ impl Terminal {
     }
 
     /// Moves queued output into the screen and answers the program's queries; true when anything changed. Parses at
-    /// most `PUMP_BYTES` / `PUMP_TIME` worth per call, so keep calling it on later ticks while it returns true.
+    /// most `PUMP_BYTES` / `PUMP_TIME` worth per call, so keep calling it on later ticks while it returns true. Every
+    /// call that finds output parses at least one slice, whatever the clock says, and it returns true while output
+    /// may still be queued, so a caller looping until false never stops with data pending.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
         let started = Instant::now();
@@ -253,7 +258,8 @@ impl Terminal {
             self.parser.advance(&mut self.term, &self.pending[self.pending_at..end]);
             parsed += end - self.pending_at;
             self.pending_at = end;
-            if parsed >= PUMP_BYTES || started.elapsed() >= PUMP_TIME {
+            changed = true;
+            if parsed >= PUMP_BYTES || started.elapsed() >= self.pump_time {
                 break;
             }
         }
@@ -810,7 +816,8 @@ mod tests {
         }
         tx.send(PtyEvent::Data(b"END-OF-FLOOD".to_vec())).unwrap();
 
-        // `snapshot` pumps once more, so two budgets at most have been parsed here.
+        // The byte budget alone bounds one pump (the flood is 4 MiB), whatever the clock. `snapshot` pumps once more,
+        // so two budgets at most have been parsed here.
         assert!(t.pump(), "parsing part of the flood is a change");
         assert!(!t.snapshot().text().contains("END-OF-FLOOD"), "one pump parsed the whole flood");
 
@@ -821,6 +828,23 @@ mod tests {
         }
         assert!(t.snapshot().text().contains("END-OF-FLOOD"), "output was lost");
         assert!(!t.pump(), "nothing left, yet pump reports a change");
+    }
+
+    #[test]
+    fn pump_keeps_making_progress_when_the_time_budget_is_already_spent() {
+        let (mut t, _wire, tx) = wired(80, 24);
+        t.pump_time = Duration::ZERO;
+        let chunk = "z".repeat(3 * PUMP_SLICE + 5);
+        tx.send(PtyEvent::Data(chunk.into_bytes())).unwrap();
+        tx.send(PtyEvent::Data(b"END-OF-FLOOD".to_vec())).unwrap();
+
+        let mut pumps = 0;
+        while t.pump() {
+            pumps += 1;
+            assert!(pumps < 100, "pump never caught up");
+        }
+        assert!(pumps > 1, "the zero budget should have split the work");
+        assert!(t.snapshot().text().contains("END-OF-FLOOD"), "output was lost");
     }
 
     #[test]
