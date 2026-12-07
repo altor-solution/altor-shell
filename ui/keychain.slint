@@ -127,7 +127,7 @@ export component KeychainPage inherits Rectangle {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Btn { label: "Import key file"; clicked => { KeysBridge.import-file(); } }
-                Btn { label: "+ Generate key"; kind: 1; clicked => { KeysBridge.generate(); } }
+                Btn { label: "Generate key"; icon: Icons.plus; icon-size: 14px; kind: 1; clicked => { KeysBridge.generate(); } }
             }
             list := Flickable {
                 // Cards fill the width in columns at least 240px wide, 10px apart.
@@ -270,7 +270,7 @@ component ImportKeyDialog inherits FocusScope {
         spacing: 14px;
         VerticalLayout {
             spacing: 4px;
-            Text { text: "Import private key"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text { text: "Import private key"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
             Text { text: KeysBridge.import-summary; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
         }
         DialogInput {
@@ -321,7 +321,7 @@ component GenerateKeyDialog inherits FocusScope {
         spacing: 14px;
         VerticalLayout {
             spacing: 4px;
-            Text { text: "Generate key"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text { text: "Generate key"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
             Text { text: "Creates a new key pair kept in your vault. Add the public key to the server's authorized_keys."; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
         }
         DialogInput {

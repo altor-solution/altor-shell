@@ -111,11 +111,11 @@ export component MenuItemRow inherits Rectangle {
                 Text {
                     text: r.label;
                     color: r.danger ? Theme.danger : Theme.text;
-                    font-size: Theme.font-sm + 1px;
+                    font-size: Theme.font-md;
                     font-weight: r.hint != "" ? 600 : 400;
                     overflow: elide;
                 }
-                if r.hint != "": Text { text: r.hint; color: Theme.text-secondary; font-size: Theme.font-xs; overflow: elide; }
+                if r.hint != "": Text { text: r.hint; color: Theme.text-secondary; font-size: Theme.font-sm; overflow: elide; }
             }
             if r.check: Rectangle {
                 width: 14px;
@@ -153,10 +153,15 @@ export component PopHost inherits Rectangle {
     }
     visible: Ov.pop-open || (!Ov.pop-context && p > 0.01);
     // Any button pressed outside closes the menu; the press goes no further, so a right-click there does not open a
-    // second menu at the same time.
+    // second menu at the same time. The wheel closes it too, as native menus do, instead of scrolling what lies under
+    // the menu while it stays pinned to where it opened.
     if Ov.pop-open: TouchArea {
         pointer-event(e) => {
             if e.kind == PointerEventKind.down { Ov.pop-open = false; }
+        }
+        scroll-event(e) => {
+            Ov.pop-open = false;
+            accept
         }
     }
     Timer {
@@ -265,10 +270,17 @@ export component SelectHost inherits Rectangle {
     property <length> box-h: 10px + 34px + max(row-h, list-h);
     property <length> below: Ov.sel-y + Ov.sel-h + 3px;
     property <bool> up: below + box-h > root.height - 4px && Ov.sel-y - 3px - box-h > root.height - (below + box-h);
+    // The search field kept the focus after a click into it; hidden, it would go on swallowing every key (the app's
+    // shortcuts included), so whoever hosts the list takes the focus back.
+    callback focus-return();
     property <bool> open: Ov.sel-open;
     changed open => {
         Ov.sel-kc = -1;
         list.content-y = 0px;
+        if !root.open && q.has-focus {
+            q.clear-focus();
+            root.focus-return();
+        }
     }
     // Keeps the keyboard-highlighted option inside the visible part of the list.
     property <int> kc: Ov.sel-kc;
@@ -328,7 +340,7 @@ export component SelectHost inherits Rectangle {
                         vertical-alignment: center;
                         single-line: true;
                         color: Theme.text;
-                        font-size: Theme.font-sm + 1px;
+                        font-size: Theme.font-sm;
                         text <=> Ov.sel-query;
                         edited => {
                             Ov.sel-kc = -1;
@@ -336,7 +348,7 @@ export component SelectHost inherits Rectangle {
                         }
                     }
                 }
-                if Ov.sel-query == "": Text { x: 28px; text: "Search"; color: Theme.faint; font-size: Theme.font-sm + 1px; vertical-alignment: center; }
+                if Ov.sel-query == "": Text { x: 28px; text: "Search"; color: Theme.faint; font-size: Theme.font-sm; vertical-alignment: center; }
             }
             list := ListView {
                 height: root.list-h;
@@ -561,10 +573,10 @@ component ToastCard inherits Rectangle {
         opacity: root.entered && !root.leaving ? max(0.0, 1.0 - drag-x / 260px) : 0.0;
         width: parent.width;
         height: parent.height;
-        border-radius: Theme.radius-card;
+        border-radius: Theme.radius-overlay;
         background: Theme.surface-overlay;
         border-width: 1px;
-        border-color: Theme.overlay-border;
+        border-color: Theme.fly-border;
         drop-shadow-blur: 32px;
         drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.8 : 0.25);
         drop-shadow-offset-y: 12px;

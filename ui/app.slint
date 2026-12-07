@@ -346,7 +346,7 @@ export component App inherits Window {
             width: parent.width - 20px;
             text: root.search-error;
             color: Theme.danger;
-            font-size: Theme.font-sm + 1px;
+            font-size: Theme.font-sm;
             vertical-alignment: center;
             overflow: elide;
         }
@@ -369,6 +369,13 @@ export component App inherits Window {
         if Ov.modal == "known-hosts": KnownHostsDialogs { }
     }
     PopHost { width: parent.width; height: parent.height; }
-    SelectHost { width: parent.width; height: parent.height; }
+    SelectHost {
+        width: parent.width;
+        height: parent.height;
+        // Back to where the keys went before the list opened: the shortcut scope on a page, else the terminal.
+        focus-return => {
+            if root.vault-shown || root.settings-shown { shortcuts.focus(); } else { root.focus-terminal(); }
+        }
+    }
     ToastHost { width: parent.width; height: parent.height; }
 }

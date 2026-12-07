@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Icon, IconSlot, IconButton, Icons } from "primitives.slint";
+import { Icon, IconSlot, IconButton, Icons, CollapseChevron } from "primitives.slint";
 import { Ov } from "state.slint";
 
 // Semantic colour of a status: dots, badges, banners, stat values.
@@ -254,16 +254,6 @@ export component Sw inherits Rectangle {
         animate x { duration: Theme.d-hover + 40ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     }
     TouchArea { mouse-cursor: pointer; clicked => { root.on = !root.on; root.toggled(root.on); } }
-}
-
-export component Chev inherits Rectangle {
-    in property <bool> open;
-    in property <length> size: 12px;
-    width: size;
-    height: size;
-    transform-rotation: open ? 90deg : 0deg;
-    animate transform-rotation { duration: Theme.d-hover + 50ms; easing: ease-in-out; }
-    Icon { source: Icons.chevron-right; width: parent.width; height: parent.height; }
 }
 
 export component Hr inherits Rectangle {
@@ -525,10 +515,11 @@ export component SessionRow inherits Rectangle {
                 alignment: center;
                 horizontal-stretch: 1;
                 Text { text: root.name; color: root.active ? Theme.text : Theme.text-nav; font-size: Theme.font-md; font-weight: root.active ? 600 : 400; overflow: elide; }
-                if status-text != "": Text { text: root.status-text; color: root.status == Tone.neutral ? Theme.dim : ToneColor.ink(root.status); font-size: 11px; overflow: elide; }
-                if status-text == "" && sub != "" && root.status != Tone.ok: Text { text: root.sub; color: Theme.dim; font-size: 12px; font-family: Theme.mono; overflow: elide; }
-                // A running terminal's live line shimmers.
-                if status-text == "" && sub != "" && root.status == Tone.ok: ShimmerText { text: root.sub; font-size: 12px; font-family: Theme.mono; overflow: elide; }
+                if status-text != "" && root.status != Tone.warn: Text { text: root.status-text; color: root.status == Tone.neutral ? Theme.dim : ToneColor.ink(root.status); font-size: 11px; overflow: elide; }
+                // Only a connecting / reconnecting line shimmers: the shimmer reads the animation clock, which repaints
+                // the window every frame for as long as one is on screen, so steady rows stay plain.
+                if status-text != "" && root.status == Tone.warn: ShimmerText { text: root.status-text; base: ToneColor.ink(root.status); peak: Theme.text; font-size: 11px; overflow: elide; }
+                if status-text == "" && sub != "": Text { text: root.sub; color: Theme.dim; font-size: 12px; font-family: Theme.mono; overflow: elide; }
             }
             if meta != "": Text { text: root.meta; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
             if meta == "" && meta-icon.width > 0: IconSlot { source: root.meta-icon; size: 13px; tint: Theme.dim; }
@@ -570,7 +561,7 @@ export component BucketHead inherits Rectangle {
         Text { text: root.name; color: Theme.bucket; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
         Rectangle {
             width: 12px;
-            Chev { open: root.open; y: (parent.height - self.height) / 2; }
+            CollapseChevron { open: root.open; y: (parent.height - self.height) / 2; }
         }
         Text { text: root.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
         IconButton { size: 22px; icon-size: 13px; icon: Icons.plus; radius: 5px; clicked => { root.add(); } }

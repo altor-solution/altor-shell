@@ -1,10 +1,11 @@
 import { Theme } from "theme.slint";
-import { Btn, Badge, StatusDot, Tone, ToneColor, Seg, Panel, Note, Field, Sw } from "controls.slint";
+import { Btn, Badge, PulseDot, Tone, ToneColor, Seg, Panel, Note, Field, Sw } from "controls.slint";
 import { Icon, Icons, ScrollThumb } from "primitives.slint";
 import { Ov } from "state.slint";
 
 // One rule of the table. `kind` is "L", "R" or "D"; `tone` colours the status dot and text.
-export struct ForwardRow { id: string, kind: string, label: string, route: string, host: string, status: string, tone: Tone }
+// `busy`: starting or waiting for SSH, a passing state whose dot pulses.
+export struct ForwardRow { id: string, kind: string, label: string, route: string, host: string, status: string, tone: Tone, busy: bool }
 
 // Set from Rust.
 export global ForwardsBridge {
@@ -113,7 +114,7 @@ component RuleRow inherits Rectangle {
             spacing: 6px;
             VerticalLayout {
                 alignment: center;
-                StatusDot { tone: root.rule.tone; }
+                PulseDot { tone: ToneColor.dot(root.rule.tone); pulse: root.rule.busy; }
             }
             Text {
                 horizontal-stretch: 1;
@@ -303,7 +304,9 @@ export component ForwardsPage inherits Rectangle {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Btn {
-                    label: "+ New rule";
+                    label: "New rule";
+                    icon: Icons.plus;
+                    icon-size: 14px;
                     kind: 1;
                     clicked => { ForwardsBridge.new-rule(); }
                 }

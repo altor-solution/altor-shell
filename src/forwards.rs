@@ -379,7 +379,8 @@ fn render_rows(bridge: &ForwardsBridge<'_>, saved: &Saved) {
             .rules
             .iter()
             .map(|(id, f)| {
-                let (status, tone) = status_cell(page.runs.get(id), page.held.get(id));
+                let run = page.runs.get(id);
+                let (status, tone) = status_cell(run, page.held.get(id));
                 ForwardRow {
                     id: id.into(),
                     kind: kind_letter(f.kind).into(),
@@ -388,6 +389,7 @@ fn render_rows(bridge: &ForwardsBridge<'_>, saved: &Saved) {
                     host: saved.host_label(f.host_id.as_deref()).into(),
                     status: status.into(),
                     tone,
+                    busy: matches!(run.map(|r| &r.status), Some(RunStatus::Starting | RunStatus::Waiting)),
                 }
             })
             .collect()

@@ -1,6 +1,6 @@
 import { Theme, Ease } from "theme.slint";
 import { Icon, IconSlot, Icons, IconButton, ScrollThumb, Collapse, CollapseChevron } from "primitives.slint";
-import { Btn, Badge, Field, Seg, Sw, Card, Note, StatCard, StatusDot, SessionRow, BucketHead, SectionHead, Tone, ToneColor } from "controls.slint";
+import { Btn, Badge, Field, Seg, Sw, Card, Note, StatCard, PulseDot, SessionRow, BucketHead, SectionHead, Tone, ToneColor } from "controls.slint";
 import { Ov } from "state.slint";
 
 // Host card on the Hosts page.
@@ -641,7 +641,7 @@ export component HostsPage inherits Rectangle {
                                     }
                                     Rectangle {
                                         width: 7px;
-                                        StatusDot { y: (parent.height - self.height) / 2; tone: card.status; }
+                                        PulseDot { y: (parent.height - self.height) / 2; tone: ToneColor.dot(card.status); pulse: card.status == Tone.warn; }
                                     }
                                 }
                             }
@@ -693,7 +693,7 @@ export component HostsPage inherits Rectangle {
 // Group dialog: name and parent; deleting is offered when editing.
 export component HostsDialogs inherits VerticalLayout {
     spacing: 14px;
-    Text { text: HostsBridge.gd-editing ? "Edit group" : "New group"; color: Theme.text; font-size: Theme.font-lg + 2px; font-weight: 600; }
+    Text { text: HostsBridge.gd-editing ? "Edit group" : "New group"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
     Field { label: "Name"; text <=> HostsBridge.gd-name; accepted => { HostsBridge.gd-save(); } }
     PickBox {
         label: "Parent group";

@@ -59,12 +59,20 @@ export component DialogInput inherits VerticalLayout {
     }
     spacing: 5px;
     if root.label != "": Text { text: root.label; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+    // The flat Fluent input of Field: soft fill, a bottom stroke that turns accent and 2 px while focused (red when the
+    // value was refused).
     Rectangle {
         height: Theme.control-height;
-        border-radius: Theme.radius-field;
-        background: Theme.field;
+        border-radius: Theme.radius-input;
+        background: input.has-focus ? Theme.input-focus : Theme.input;
         border-width: 1px;
-        border-color: root.invalid ? Theme.danger-tint-border : input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+        border-color: root.invalid ? Theme.danger-tint-border : Theme.input-border;
+        clip: true;
+        Rectangle {
+            y: parent.height - self.height;
+            height: input.has-focus || root.invalid ? 2px : 1px;
+            background: root.invalid ? Theme.danger : input.has-focus ? Theme.accent : Theme.input-stroke;
+        }
         input := TextInput {
             x: 10px;
             width: parent.width - 20px;
@@ -133,19 +141,21 @@ component DialogHead inherits HorizontalLayout {
     VerticalLayout {
         spacing: 4px;
         horizontal-stretch: 1;
-        Text { text: root.title; color: root.danger ? Theme.danger : Theme.text; font-size: Theme.font-lg; font-weight: 600; wrap: word-wrap; }
+        Text { text: root.title; color: root.danger ? Theme.danger : Theme.text; font-size: Theme.font-xl; font-weight: 600; wrap: word-wrap; }
         if root.body != "": Text { text: root.body; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
     }
 }
 
-// One term / value row of a definition list; values in the monospace face, broken anywhere to fit.
+// One term / value row of a definition list; values in the monospace face, broken anywhere to fit. Sized so a full
+// SHA256 fingerprint (51 characters) fits one line of the 500 px dialog instead of leaving its last letter alone on
+// a second one.
 component DefRow inherits HorizontalLayout {
     in property <string> term;
     in property <string> value;
     in property <bool> danger;
     spacing: 12px;
     Text {
-        width: 96px;
+        width: 84px;
         text: root.term;
         color: root.danger ? Theme.danger : Theme.muted;
         font-size: 12.5px;
@@ -155,7 +165,7 @@ component DefRow inherits HorizontalLayout {
         horizontal-stretch: 1;
         text: root.value;
         color: root.danger ? Theme.danger : Theme.text;
-        font-size: 12.5px;
+        font-size: 12px;
         font-family: Theme.mono;
         wrap: char-wrap;
     }
@@ -176,7 +186,7 @@ export component QuickConnectDialog inherits FocusScope {
         spacing: 14px;
         VerticalLayout {
             spacing: 4px;
-            Text { text: "Quick connect"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text { text: "Quick connect"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
             Text { text: "Open a terminal on a host without saving it."; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
         }
         VerticalLayout {

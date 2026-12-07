@@ -28,7 +28,7 @@ pub const PASSWORD: &str = "correct horse battery";
 const HOST_OVH: &str = "demo-host-ovh-relay";
 const FORWARD_POSTGRES: &str = "demo-forward-postgres";
 /// Top-left corner of the Settings font trigger, for the select start page.
-const SELECT_AT: (f32, f32) = (797.0, 453.0);
+const SELECT_AT: (f32, f32) = (1046.0, 482.0);
 
 /// The harness is on: a throwaway data directory was named.
 pub fn active() -> bool {
@@ -327,7 +327,7 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
             ov.set_sel_x(SELECT_AT.0);
             ov.set_sel_y(SELECT_AT.1);
             ov.set_sel_w(240.0);
-            ov.set_sel_h(28.0);
+            ov.set_sel_h(34.0);
             ov.set_sel_id("font".into());
             ov.set_sel_query("".into());
             ov.set_sel_open(true);

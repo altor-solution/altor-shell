@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Btn, StatusDot, Tone } from "controls.slint";
+import { Btn, PulseDot, Tone, ToneColor } from "controls.slint";
 
 
 // What the shown tab's connection looks like; Rust sets it every frame.
@@ -145,7 +145,7 @@ export component TerminalSurface inherits Rectangle {
                 alignment: stretch;
                 Rectangle {
                     width: 7px;
-                    StatusDot { tone: TermLink.tone; y: (parent.height - self.height) / 2; }
+                    PulseDot { tone: ToneColor.dot(TermLink.tone); pulse: TermLink.tone == Tone.warn; y: (parent.height - self.height) / 2; }
                 }
                 Text {
                     text: TermLink.notice;
@@ -196,7 +196,7 @@ export component TermStatusBar inherits Rectangle {
             horizontal-stretch: 0;
             Rectangle {
                 width: 7px;
-                StatusDot { tone: TermLink.tone; y: (parent.height - self.height) / 2; }
+                PulseDot { tone: ToneColor.dot(TermLink.tone); pulse: TermLink.tone == Tone.warn; y: (parent.height - self.height) / 2; }
             }
             Text { text: root.endpoint; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; overflow: elide; }
         }

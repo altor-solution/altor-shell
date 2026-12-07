@@ -84,21 +84,20 @@ component SecretField inherits VerticalLayout {
     }
     spacing: 5px;
     Text { text: root.label; color: Theme.muted; font-size: 12px; }
+    // The flat Fluent input of Field: soft fill, a bottom stroke that turns accent and 2 px while focused (red after a
+    // wrong password).
     Rectangle {
         height: root.tall ? 32px : Theme.control-height;
-        border-radius: Theme.radius-field;
-        background: Theme.field;
+        border-radius: Theme.radius-input;
+        background: input.has-focus ? Theme.input-focus : Theme.input;
         border-width: 1px;
-        border-color: root.invalid ? Theme.danger-tint-border : input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+        border-color: root.invalid ? Theme.danger-tint-border : Theme.input-border;
         opacity: root.enabled ? 1.0 : 0.45;
-        if input.has-focus: Rectangle {
-            x: -3px;
-            y: -3px;
-            width: parent.width + 6px;
-            height: parent.height + 6px;
-            border-radius: Theme.radius-field + 3px;
-            border-width: 3px;
-            border-color: Theme.accent.with-alpha(0.1);
+        clip: true;
+        Rectangle {
+            y: parent.height - self.height;
+            height: input.has-focus || root.invalid ? 2px : 1px;
+            background: root.invalid ? Theme.danger : input.has-focus ? Theme.accent : Theme.input-stroke;
         }
         input := TextInput {
             x: 10px;
@@ -293,13 +292,14 @@ component LockCard inherits Rectangle {
         height: body.preferred-height;
         x: (root.width - self.width) / 2;
         y: max(24px, (root.height - self.height) / 2);
+        // The same surface as a dialog card.
         background: Theme.surface-overlay;
-        border-radius: Theme.radius-dialog;
+        border-radius: Theme.radius-overlay;
         border-width: 1px;
-        border-color: Theme.overlay-border;
-        drop-shadow-blur: 48px;
-        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.55 : 0.25);
-        drop-shadow-offset-y: 16px;
+        border-color: Theme.fly-border;
+        drop-shadow-blur: Theme.dark ? 80px : 64px;
+        drop-shadow-color: Theme.dialog-shadow;
+        drop-shadow-offset-y: 24px;
         body := VerticalLayout {
             padding: 28px;
             spacing: 16px;
@@ -433,7 +433,7 @@ export component ChangePasswordDialog inherits FocusScope {
         spacing: 14px;
         VerticalLayout {
             spacing: 4px;
-            Text { text: "Change master password"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
+            Text { text: "Change master password"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
             Text {
                 text: "Your hosts and keys stay as they are; only the password that opens the vault changes. It cannot be recovered.";
                 color: Theme.text-secondary;
