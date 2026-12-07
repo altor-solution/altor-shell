@@ -415,7 +415,6 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     let host_row = |h: &HostRec, depth: usize| {
         let (monogram, avatar_tint) = avatar(&h.os, &h.label);
         let (tone, text) = status_look(status.get(h.id.as_str()).copied());
-        let tabs_open = tab_count.get(h.id.as_str()).copied().unwrap_or(0);
         SideRow {
             kind: 1,
             id: h.id.as_str().into(),
@@ -429,14 +428,10 @@ fn rebuild(ctx: &Rc<AppCtx>) {
             status_text: text.into(),
             monogram: monogram.into(),
             status: tone,
-            meta: match tabs_open {
-                0 => String::new(),
-                1 => "1 tab".to_string(),
-                n => format!("{n} tabs"),
-            }
-            .into(),
-            forward: tabs_open == 0 && badges.get(&h.id).is_some_and(|b| b.running),
-            active: editor_open && selected.as_deref() == Some(h.id.as_str()),
+            // A host row is a directory entry: open terminals are listed in one place only (tab strip or Terminals).
+            meta: "".into(),
+            forward: badges.get(&h.id).is_some_and(|b| b.running),
+            active: false,
         }
     };
     let bucket = |id: &str, name: &str, depth: usize, count: usize, tint: usize, open: bool| SideRow {

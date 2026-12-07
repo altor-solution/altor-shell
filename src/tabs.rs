@@ -128,8 +128,14 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn label(&self) -> &str {
-        self.custom_title.as_deref().unwrap_or(&self.title)
+    /// The name the tab goes by in both views: the user's own, else the host's label (SSH) or the shell's name. The
+    /// program's own title (`title`) is only the secondary line, so the same tab reads the same everywhere.
+    pub fn label<'a>(&'a self, shell: &'a str) -> &'a str {
+        match (&self.custom_title, &self.kind) {
+            (Some(name), _) => name,
+            (None, Kind::Ssh(ssh)) => &ssh.label,
+            (None, Kind::Local) => shell,
+        }
     }
 }
 
@@ -709,11 +715,7 @@ impl Tabs {
         let (id, grab) = (drag.id, drag.grab);
         let size = self.extents.get(&id).map_or(0.0, |e| e.1);
         let centre = pos - grab + size / 2.0;
-        let target = self
-            .list
-            .iter()
-            .filter(|t| t.id != id && self.extents.get(&t.id).is_some_and(|&(start, size)| start + size / 2.0 < centre))
-            .count();
+        let target = insertion_index(centre, self.list.iter().filter(|t| t.id != id).filter_map(|t| self.extents.get(&t.id)).map(|&(start, size)| start + size / 2.0));
         let Some(from) = self.list.iter().position(|t| t.id == id) else { return false };
         if from == target {
             return false;
@@ -765,9 +767,12 @@ impl Tabs {
             Kind::Ssh(ssh) => (ssh_sub(ssh, tab.status), ssh.avatar.clone().unwrap_or_else(|| (host_monogram(&ssh.label), 0))),
         };
         let status = tone(tab.status);
+        let title = tab.label(&self.shell);
+        // What the program titled itself goes on the second line while the tab is up, unless it only repeats the name.
+        let sub = if tab.status == Status::Running && !tab.title.is_empty() && tab.title != title { tab.title.clone() } else { sub };
         TabItem {
             id: tab.id,
-            title: tab.label().into(),
+            title: title.into(),
             sub: sub.into(),
             monogram: monogram.into(),
             tint,
@@ -778,6 +783,11 @@ impl Tabs {
             shortcut: shortcut.into(),
         }
     }
+}
+
+/// Where a dragged tab lands among the others: after every one whose centre lies before the dragged tab's centre.
+fn insertion_index(centre: f32, others: impl Iterator<Item = f32>) -> usize {
+    others.filter(|c| *c < centre).count()
 }
 
 fn tone(status: Status) -> Tone {
@@ -969,21 +979,66 @@ mod tests {
     }
 
     #[test]
-    fn the_program_titles_its_tab_until_the_user_renames_it_and_an_empty_name_gives_it_back() {
+    fn a_local_tab_goes_by_its_shell_and_shows_what_the_program_titled_itself_underneath_until_renamed() {
         let mut tabs = Tabs::new(Fonts::load(None), false);
         let (view, _sent, tx) = view_on_wire();
         let id = tabs.open(view);
+        let shell = tabs.shell.clone();
         tx.send(PtyEvent::Data(b"\x1b]0;htop\x07".to_vec())).unwrap();
         tabs.pump_all();
-        assert_eq!(titles(&tabs), ["htop"]);
+        assert_eq!(titles(&tabs), [shell.as_str()], "the OSC title does not rename the tab");
+        assert_eq!(sub(&tabs, id), "htop");
         tabs.rename(id, "  build box \u{7}");
         assert_eq!(titles(&tabs), ["build box"]);
         tx.send(PtyEvent::Data(b"\x1b]0;vim\x07".to_vec())).unwrap();
         tabs.pump_all();
         assert_eq!(titles(&tabs), ["build box"], "a rename wins over the program's title");
         tabs.rename(id, "   ");
-        assert_eq!(titles(&tabs), ["vim"]);
+        assert_eq!(titles(&tabs), [shell.as_str()]);
     }
+
+    #[test]
+    fn an_ssh_tab_goes_by_its_host_label_and_shows_the_remote_title_underneath() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let id = ssh_tab(&mut tabs, 1);
+        assert_eq!(titles(&tabs), ["h"]);
+        assert_eq!(sub(&tabs, id), "u@h", "no remote title yet: the address");
+        tabs.list.iter_mut().find(|t| t.id == id).unwrap().title = "root@zorovhs: ~".into();
+        tabs.sync();
+        assert_eq!(titles(&tabs), ["h"], "the same name in the strip and in the sidebar");
+        assert_eq!(sub(&tabs, id), "root@zorovhs: ~");
+    }
+
+    #[test]
+    fn a_drag_in_the_sidebar_reorders_the_one_list_both_placements_and_ctrl_n_read() {
+        // Rows 30 px tall stacked on y, the sidebar's axis.
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let ids = ["a", "b", "c"].map(|name| {
+            let id = tabs.open(view_on_wire().0);
+            tabs.rename(id, name);
+            id
+        });
+        for (i, id) in ids.iter().enumerate() {
+            tabs.set_extent(*id, i as f32 * 30.0, 28.0);
+        }
+        tabs.press(ids[0], 14.0);
+        assert!(tabs.drag_to(80.0), "a's centre is now below c's");
+        tabs.release();
+        assert_eq!(titles(&tabs), ["b", "c", "a"]);
+        let hints: Vec<(String, String)> = tabs.model().iter().map(|r| (r.title.to_string(), r.shortcut.to_string())).collect();
+        assert_eq!(hints[2], ("a".to_string(), "Ctrl+3".to_string()));
+        assert!(tabs.activate_nth(0));
+        assert_eq!(tabs.active(), Active::Tab(ids[1]), "Ctrl+1 follows the new order");
+    }
+
+    #[test]
+    fn a_tab_lands_after_the_centres_it_has_passed() {
+        assert_eq!(insertion_index(10.0, [50.0, 150.0, 250.0].into_iter()), 0);
+        assert_eq!(insertion_index(160.0, [50.0, 150.0, 250.0].into_iter()), 2);
+        assert_eq!(insertion_index(900.0, [50.0, 150.0, 250.0].into_iter()), 3);
+        assert_eq!(insertion_index(5.0, std::iter::empty()), 0);
+    }
+
 
     fn key() -> ConnKey {
         ConnKey::Adhoc { user: "u".into(), host: "h".into(), port: 22 }

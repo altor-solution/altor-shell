@@ -66,7 +66,7 @@ export component App inherits Window {
 
     // Open terminals, one row each, shown as title-bar pills or sidebar rows depending on tabs-position.
     in property <[TabItem]> tabs;
-    in property <TabsPosition> tabs-position: TabsPosition.top;
+    in property <TabsPosition> tabs-position: TabsPosition.sidebar;
     // The content area shows the vault instead of a terminal.
     in property <bool> vault-shown;
     in-out property <bool> sidebar-visible: true;

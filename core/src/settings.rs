@@ -18,8 +18,8 @@ pub const DEFAULT_TERMINAL_THEME: &str = "Altor Dark";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TabsPosition {
-    #[default]
     Top,
+    #[default]
     Sidebar,
 }
 
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(s.font_size, 18.0);
         assert_eq!(s.terminal_theme, "Altor Light");
         assert!(!s.select_to_copy);
-        assert_eq!(s.terminal_tabs_position, TabsPosition::Top);
+        assert_eq!(s.terminal_tabs_position, TabsPosition::Sidebar);
         assert_eq!(s.app_theme, AppTheme::Dark);
         assert!(s.option_as_alt);
         assert!(s.right_click_paste && s.confirm_multiline_paste);
@@ -229,7 +229,7 @@ mod tests {
             select_to_copy: false,
             right_click_paste: false,
             confirm_multiline_paste: false,
-            terminal_tabs_position: TabsPosition::Sidebar,
+            terminal_tabs_position: TabsPosition::Top,
             app_theme: AppTheme::Light,
             option_as_alt: false,
             autoreconnect: true,
@@ -239,7 +239,15 @@ mod tests {
         assert_eq!(load(&path), s);
         assert!(!dir.path().join("nested").join("settings.json.tmp").exists());
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(r#""terminal_tabs_position": "sidebar""#) && text.contains(r#""app_theme": "light""#));
+        assert!(text.contains(r#""terminal_tabs_position": "top""#) && text.contains(r#""app_theme": "light""#));
+    }
+
+    #[test]
+    fn the_default_placement_is_the_sidebar_and_an_explicit_top_is_kept() {
+        assert_eq!(Settings::default().terminal_tabs_position, TabsPosition::Sidebar);
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir, r#"{"terminal_tabs_position": "top"}"#);
+        assert_eq!(load(&path).terminal_tabs_position, TabsPosition::Top);
     }
 
     #[test]
@@ -247,7 +255,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file(&dir, r#"{"terminal_tabs_position": "bottom", "app_theme": "sepia", "font_size": 20, "option_as_alt": false}"#);
         let s = load(&path);
-        assert_eq!(s.terminal_tabs_position, TabsPosition::Top);
+        assert_eq!(s.terminal_tabs_position, TabsPosition::Sidebar);
         assert_eq!(s.app_theme, AppTheme::Dark);
         assert_eq!(s.font_size, 20.0);
         assert!(!s.option_as_alt);
@@ -330,12 +338,12 @@ mod vault_tests {
     fn settings_saved_while_unlocked_reload_from_the_vault() {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = new_vault(&dir);
-        let s = Settings { font_size: 400.0, terminal_tabs_position: TabsPosition::Sidebar, ..Settings::default() };
+        let s = Settings { font_size: 400.0, terminal_tabs_position: TabsPosition::Top, ..Settings::default() };
         save_to_vault(&mut vault, &s).unwrap();
         drop(vault);
 
         let back = load_from_vault(&reopen(&dir)).unwrap();
-        assert_eq!(back.terminal_tabs_position, TabsPosition::Sidebar);
+        assert_eq!(back.terminal_tabs_position, TabsPosition::Top);
         assert_eq!(back.font_size, FONT_SIZE_MAX);
     }
 }
