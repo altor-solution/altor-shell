@@ -1,0 +1,10 @@
+# Public TLS endpoint for altor-server. ALTOR_DOMAIN must resolve to this host;
+# Caddy obtains and renews the certificate on its own.
+{$ALTOR_DOMAIN} {
+	# Above the server's own 8 MiB batch limit, so the server answers oversize pushes itself.
+	request_body {
+		max_size 10MB
+	}
+	# Compose service name; use 127.0.0.1:1234 when altor-server runs on the host (systemd).
+	reverse_proxy altor-server:1234
+}
