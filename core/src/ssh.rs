@@ -274,28 +274,27 @@ pub fn should_retry(kind: LostKind, attempt: u32, autoreconnect: bool) -> bool {
     autoreconnect && kind == LostKind::Network && attempt < MAX_RECONNECT_ATTEMPTS
 }
 
-/// The runtime started last, held weakly so it still stops when its owner drops its sender.
-static LATEST_RUNTIME: Mutex<Option<tokio_mpsc::WeakUnboundedSender<Cmd>>> = Mutex::new(None);
-
-/// A command sender for the runtime started last, while it runs. The Port Forwarding page reaches the pool shared
-/// with the terminal tabs through it, so forwards and tabs to one host use one connection.
-pub fn runtime_commands() -> Option<tokio_mpsc::UnboundedSender<Cmd>> {
-    let latest = LATEST_RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
-    latest.as_ref().and_then(tokio_mpsc::WeakUnboundedSender::upgrade).filter(|cmds| !cmds.is_closed())
+/// What `spawn_runtime` hands back: the command sender, the event queue, and a handle for running other work
+/// (sync) on the same worker threads.
+pub struct RuntimeParts {
+    pub cmds: tokio_mpsc::UnboundedSender<Cmd>,
+    pub events: Receiver<Event>,
+    /// Valid while the runtime runs, i.e. until every command sender is dropped.
+    pub handle: tokio::runtime::Handle,
 }
 
 /// Starts the SSH runtime thread. It stops once every command sender is dropped.
-pub fn spawn_runtime(options: RuntimeOptions) -> io::Result<(tokio_mpsc::UnboundedSender<Cmd>, Receiver<Event>)> {
+pub fn spawn_runtime(options: RuntimeOptions) -> io::Result<RuntimeParts> {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("ssh-worker").enable_all().build()?;
+    let handle = runtime.handle().clone();
     let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
-    *LATEST_RUNTIME.lock().unwrap_or_else(PoisonError::into_inner) = Some(cmd_tx.downgrade());
     let (event_tx, event_rx) = std_mpsc::channel();
     std::thread::Builder::new().name("ssh-runtime".into()).spawn(move || {
         runtime.block_on(command_loop(cmd_rx, event_tx, options));
         runtime.shutdown_background();
     })?;
-    Ok((cmd_tx, event_rx))
+    Ok(RuntimeParts { cmds: cmd_tx, events: event_rx, handle })
 }
 
 async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Sender<Event>, options: RuntimeOptions) {
@@ -1248,7 +1247,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::known_hosts::{HostKeyMatch, HostKeyStore, JsonHostKeyStore, KnownHostEntry, match_known_host};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::known_hosts::{
+        HostKeyMatch, HostKeyStore, KnownHostEntry, VaultHostKeyStore, known_host_items, match_known_host,
+    };
+    use crate::store::Store;
+    use crate::vault::{KdfParams, KnownHost, UnlockedVault, Vault};
 
     const PASSWORD: &str = "s3cret";
     const OS_RELEASE: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n";
@@ -1426,7 +1432,7 @@ mod tests {
 
     fn caller(prompt_timeout: Duration) -> Caller {
         let options = RuntimeOptions { prompt_timeout, ..RuntimeOptions::default() };
-        let (cmds, events) = spawn_runtime(options).unwrap();
+        let RuntimeParts { cmds, events, .. } = spawn_runtime(options).unwrap();
         Caller { cmds, events, held: Vec::new(), decisions: Vec::new(), prompts: Vec::new(), outcomes: HashMap::new() }
     }
 
@@ -1461,7 +1467,7 @@ mod tests {
         fn settle(
             &mut self,
             holder: TabId,
-            store: &mut JsonHostKeyStore,
+            store: &mut VaultHostKeyStore,
             on_unknown: OnUnknown,
             passwords: &mut Vec<&str>,
         ) -> Result<u64, ConnError> {
@@ -1529,10 +1535,25 @@ mod tests {
         }
     }
 
-    fn store_in(dir: &tempfile::TempDir) -> (std::path::PathBuf, JsonHostKeyStore) {
-        let path = dir.path().join("known_hosts.json");
-        let store = JsonHostKeyStore::open(&path).unwrap();
-        (path, store)
+    type VaultCell = Rc<RefCell<Option<UnlockedVault>>>;
+
+    /// Trusted host keys kept the way the app keeps them: in a vault on disk in `dir`.
+    fn store_in(dir: &tempfile::TempDir) -> (VaultCell, VaultHostKeyStore) {
+        let store = Store::open(&dir.path().join("vault.db")).unwrap();
+        let params = KdfParams { m: 64, t: 1, p: 1, ..KdfParams::default() };
+        let cell: VaultCell = Rc::new(RefCell::new(Some(Vault::create(store, "pw", params).unwrap())));
+        (cell.clone(), VaultHostKeyStore::new(cell))
+    }
+
+    /// The vault in `dir` opened again from disk.
+    fn reopen(dir: &tempfile::TempDir) -> VaultHostKeyStore {
+        let store = Store::open(&dir.path().join("vault.db")).unwrap();
+        VaultHostKeyStore::new(Rc::new(RefCell::new(Some(Vault::unlock(store, "pw").unwrap()))))
+    }
+
+    /// Every known-host record in the vault.
+    fn records(cell: &VaultCell) -> Vec<KnownHost> {
+        known_host_items(cell.borrow().as_ref().unwrap()).map(|(_, k)| k.clone()).collect()
     }
 
     // ---- host-key trust
@@ -1556,7 +1577,7 @@ mod tests {
     fn ssh_unknown_host_cancelled_aborts_and_stores_nothing() {
         let server = start_server(private_key(1), None);
         let dir = tempfile::tempdir().unwrap();
-        let (path, mut store) = store_in(&dir);
+        let (vault, mut store) = store_in(&dir);
         let mut c = caller(WAIT);
 
         c.send(connect_cmd(adhoc(server.port), 1, server.port, stored_password(PASSWORD), vec![]));
@@ -1564,14 +1585,14 @@ mod tests {
 
         assert_eq!(result, Err(ConnError::HostKeyRejected));
         assert_eq!(c.decisions, vec![HostKeyMatch::Unknown]);
-        assert!(!path.exists(), "nothing may be stored for a declined host");
+        assert!(records(&vault).is_empty(), "nothing may be stored for a declined host");
     }
 
     #[test]
     fn ssh_unknown_host_trusted_is_stored_and_next_connect_is_silent() {
         let server = start_server(private_key(1), None);
         let dir = tempfile::tempdir().unwrap();
-        let (path, mut store) = store_in(&dir);
+        let (_, mut store) = store_in(&dir);
         let mut c = caller(WAIT);
 
         c.send(connect_cmd(adhoc(server.port), 1, server.port, stored_password(PASSWORD), vec![]));
@@ -1579,7 +1600,7 @@ mod tests {
         c.send(Cmd::Release { key: adhoc(server.port), holder: tab(1), generation: Some(first) });
 
         // A store freshly read from disk: the trust decision survived.
-        let mut reopened = JsonHostKeyStore::open(&path).unwrap();
+        let mut reopened = reopen(&dir);
         c.decisions.clear();
         c.send(connect_cmd(adhoc(server.port), 2, server.port, stored_password(PASSWORD), vec![Algorithm::Ed25519]));
         let second = c.settle(2, &mut reopened, OnUnknown::Cancel, &mut vec![]).unwrap();
@@ -1593,9 +1614,9 @@ mod tests {
     fn ssh_changed_key_of_same_algorithm_is_refused_and_store_unchanged() {
         let server = start_server(private_key(2), None);
         let dir = tempfile::tempdir().unwrap();
-        let (path, mut store) = store_in(&dir);
+        let (vault, mut store) = store_in(&dir);
         store.trust(KnownHostEntry::new("127.0.0.1", server.port, &public_key(1))).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        let before = records(&vault);
         let mut c = caller(WAIT);
 
         c.send(connect_cmd(adhoc(server.port), 1, server.port, stored_password(PASSWORD), vec![Algorithm::Ed25519]));
@@ -1603,7 +1624,7 @@ mod tests {
 
         let Err(ConnError::HostKeyMismatch(m)) = result else { panic!("expected a mismatch, got {result:?}") };
         assert_eq!(m.new_fp, crate::known_hosts::fingerprint(&public_key(2)));
-        assert_eq!(std::fs::read(&path).unwrap(), before, "a mismatch never writes the store");
+        assert_eq!(records(&vault), before, "a mismatch never writes the store");
     }
 
     #[test]
@@ -1628,9 +1649,9 @@ mod tests {
         let server = start_server(private_key(1), None);
         let ecdsa = PublicKey::from_openssh(ECDSA_KEY).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let (path, mut store) = store_in(&dir);
+        let (vault, mut store) = store_in(&dir);
         store.trust(KnownHostEntry::new("127.0.0.1", server.port, &ecdsa)).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        let before = records(&vault);
         let mut c = caller(WAIT);
 
         c.send(connect_cmd(adhoc(server.port), 1, server.port, stored_password(PASSWORD), vec![ecdsa.algorithm()]));
@@ -1638,7 +1659,7 @@ mod tests {
 
         assert!(matches!(c.decisions.as_slice(), [HostKeyMatch::Mismatch(_)]), "decisions: {:?}", c.decisions);
         assert!(matches!(result, Err(ConnError::HostKeyMismatch(_))), "{result:?}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(records(&vault), before);
     }
 
     #[test]
@@ -1659,7 +1680,7 @@ mod tests {
     fn ssh_unanswered_host_key_check_times_out_and_stores_nothing() {
         let server = start_server(private_key(1), None);
         let dir = tempfile::tempdir().unwrap();
-        let (path, mut store) = store_in(&dir);
+        let (vault, mut store) = store_in(&dir);
         let mut c = caller(Duration::from_millis(300));
 
         c.send(connect_cmd(adhoc(server.port), 1, server.port, stored_password(PASSWORD), vec![]));
@@ -1667,7 +1688,7 @@ mod tests {
 
         assert_eq!(result, Err(ConnError::HostKeyUnanswered));
         assert_eq!(c.held.len(), 1, "asked once, left unanswered");
-        assert!(!path.exists());
+        assert!(records(&vault).is_empty());
     }
 
     // ---- authentication

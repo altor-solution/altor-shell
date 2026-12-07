@@ -786,7 +786,12 @@ impl UnlockedVault {
         previous: Option<(i64, i64)>,
     ) -> Result<(i64, i64), VaultError> {
         let updated_at = next_updated_at((self.now_ms)(), previous.map(|(_, at)| at));
-        let rev = previous.map_or(0, |(rev, _)| rev);
+        // The server revision to build on is the stored one: sync records each push there, after this vault read
+        // the row, so the in-memory copy lags behind it.
+        let rev = match self.store.row(id)? {
+            Some(stored) => stored.rev,
+            None => previous.map_or(0, |(rev, _)| rev),
+        };
         let aad = item_aad(id, kind, deleted, updated_at);
         let row = RawRow {
             id: id.to_owned(),

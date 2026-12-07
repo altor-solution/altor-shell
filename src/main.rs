@@ -118,6 +118,10 @@ fn main() -> Result<(), slint::PlatformError> {
             // Hooks that read the tabs or the session run before this tick borrows them.
             ssh_session::dispatch_os_detected(&ctx);
             show_forward_status(&ctx);
+            // Tab state changes made during the last tick reach the Hosts page now, with nothing borrowed.
+            if ctx.tabs.try_borrow().is_ok_and(|tabs| tabs.take_hosts_changed()) {
+                ctx.notify_tabs_changed();
+            }
             // A tick that lands while a callback holds the tabs is skipped; the next one catches up.
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.pump_all();
@@ -159,9 +163,17 @@ fn main() -> Result<(), slint::PlatformError> {
     forwards::install(&ctx);
     known_hosts::install(&ctx);
 
+    // A sync pull changed items: every page re-reads them.
+    vault_ui::on_items_changed({
+        let ctx = ctx.clone();
+        move |_, ids| ctx.notify_items_changed(ids)
+    });
+
     // Launch shows the create or unlock card, or opens the vault with the remembered key.
     let first_unlock = Cell::new(true);
-    vault_ui::start(&ui, vault, path, move |ui| {
+    let ssh = shared.ssh.clone();
+    let runtime = move || ssh.try_borrow_mut().map_err(|_| "busy, try again".to_string())?.runtime_handle();
+    vault_ui::start(&ui, vault, path, runtime, move |ui| {
         let s = settings::unlocked(ui, &shared, &prefs);
         if first_unlock.replace(false) {
             // The fonts were loaded from the settings file read at launch; the vault's choice wins. No terminal is
@@ -185,7 +197,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.invoke_focus_terminal();
     });
 
-    ui.run()
+    let result = ui.run();
+    // What sync still has to send goes out before the process ends.
+    vault_ui::shutdown();
+    result
 }
 
 /// Puts what `tabs` shows on screen: the vault page, or the shown terminal's picture with the input method's

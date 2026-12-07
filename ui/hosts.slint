@@ -17,7 +17,7 @@ export struct StatItem { label: string, value: string, tone: Tone }
 export struct SideRow { kind: int, id: string, depth: int, name: string, count: string, tint: int, open: bool, avatar: int, sub: string, status-text: string, monogram: string, status: Tone, meta: string, forward: bool, active: bool }
 
 // Tints chosen in Rust as small integers: avatars 0 slate, 1 orange, 2 pink, 3 accent; group icons cycle 0..3.
-global HostsStyle {
+export global HostsStyle {
     pure public function avatar-bg(t: int) -> color {
         return t == 1 ? Theme.avatar-orange-bg : t == 2 ? Theme.avatar-pink-bg : t == 3 ? Theme.avatar-accent-bg : Theme.avatar-slate-bg;
     }

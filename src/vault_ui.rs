@@ -234,6 +234,8 @@ struct Gate {
     settings_path: Option<PathBuf>,
     /// Runs after every unlock (also the silent one at launch), once the vault is in `vault`.
     on_unlocked: Box<dyn Fn(&App)>,
+    /// The SSH runtime's handle (started on demand); sync runs on the same threads.
+    runtime: Box<dyn Fn() -> Result<tokio::runtime::Handle, String>>,
     sync: RefCell<SyncSlot>,
     /// Replacing the vault was already confirmed (from Settings → Sync): the set-up form does not ask again.
     replace_confirmed: Cell<bool>,
@@ -242,8 +244,8 @@ struct Gate {
 /// The sync engine of the open vault and the runtime it runs on.
 #[derive(Default)]
 struct SyncSlot {
-    /// Created on first use; lives until the app quits.
-    runtime: Option<tokio::runtime::Runtime>,
+    /// Fetched on first use; the runtime lives until the app quits.
+    runtime: Option<tokio::runtime::Handle>,
     engine: Option<SyncEngine>,
     events: Option<Receiver<SyncEvent>>,
     /// Server host shown in the sidebar footer while the engine runs.
@@ -289,8 +291,15 @@ fn off_thread<T: Send + 'static>(weak: Weak<App>, job: impl FnOnce() -> T + Send
 }
 
 /// Decides what launch shows and connects the screens, the Lock button and the change-password dialog.
-/// `settings_path` is the pre-vault settings file; the database sits next to it.
-pub fn start(ui: &App, vault: VaultCell, settings_path: Option<PathBuf>, on_unlocked: impl Fn(&App) + 'static) {
+/// `settings_path` is the pre-vault settings file; the database sits next to it. `runtime` hands out the handle of
+/// the runtime sync runs on.
+pub fn start(
+    ui: &App,
+    vault: VaultCell,
+    settings_path: Option<PathBuf>,
+    runtime: impl Fn() -> Result<tokio::runtime::Handle, String> + 'static,
+    on_unlocked: impl Fn(&App) + 'static,
+) {
     let db = settings_path.as_deref().and_then(Path::parent).map(store::db_path);
     if let Some(db) = &db {
         sync::remove_stale_bootstrap(db);
@@ -302,6 +311,7 @@ pub fn start(ui: &App, vault: VaultCell, settings_path: Option<PathBuf>, on_unlo
         keys: Arc::new(OsKeychain),
         settings_path,
         on_unlocked: Box::new(on_unlocked),
+        runtime: Box::new(runtime),
         sync: RefCell::default(),
         replace_confirmed: Cell::new(false),
     });
@@ -360,10 +370,7 @@ pub fn start(ui: &App, vault: VaultCell, settings_path: Option<PathBuf>, on_unlo
     });
     ui.on_lock_vault({
         let weak = ui.as_weak();
-        // Dropped with the window when the app quits.
-        let quit = QuitSync;
         move || {
-            let _ = &quit;
             if let Some(ui) = weak.upgrade() {
                 lock(&ui);
             }
@@ -628,20 +635,13 @@ fn capitalized(text: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-/// The sync runtime, started on first use: one worker for the HTTP traffic, store work on its blocking pool.
+/// The runtime sync runs on (the SSH one): its workers carry the HTTP traffic, its blocking pool the store work.
 fn runtime_handle(gate: &Gate) -> Result<tokio::runtime::Handle, String> {
-    let mut slot = gate.sync.borrow_mut();
-    if let Some(runtime) = &slot.runtime {
-        return Ok(runtime.handle().clone());
+    if let Some(handle) = &gate.sync.borrow().runtime {
+        return Ok(handle.clone());
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("altor-sync")
-        .enable_all()
-        .build()
-        .map_err(|e| format!("sync could not start: {e}"))?;
-    let handle = runtime.handle().clone();
-    slot.runtime = Some(runtime);
+    let handle = (gate.runtime)().map_err(|e| format!("sync could not start: {e}"))?;
+    gate.sync.borrow_mut().runtime = Some(handle.clone());
     Ok(handle)
 }
 
@@ -874,16 +874,12 @@ fn show_sync(ui: &App, gate: &Gate) {
     }
 }
 
-/// Stops sync for good when the app quits, after a last push of what is still waiting. Dropped together with the
-/// window's callbacks.
-struct QuitSync;
-
-impl Drop for QuitSync {
-    fn drop(&mut self) {
-        if let Some(gate) = GATE.try_with(|g| g.borrow().clone()).ok().flatten() {
-            stop_engine(&gate, true);
-            wait_stopped(&gate);
-        }
+/// Stops sync for good when the app quits, after a last push of what is still waiting (at most
+/// [`FINAL_PUSH_TIMEOUT`]). Call once the event loop has returned.
+pub fn shutdown() {
+    if let Some(gate) = gate() {
+        stop_engine(&gate, true);
+        wait_stopped(&gate);
     }
 }
 
@@ -984,7 +980,7 @@ fn run_setup(ui: &App, cfg: SyncConfig, password: Zeroizing<String>, remember: b
     let weak = ui.as_weak();
     let job = async move {
         sync::bootstrap_replacing(&cfg, &password, &db).await.map_err(|e| setup_error(&e))?;
-        // Key derivation is slow: kept off the runtime's only worker.
+        // Key derivation is slow: kept off the runtime's workers, which also carry the SSH connections.
         tokio::task::spawn_blocking(move || {
             let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
             let (vault, warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;

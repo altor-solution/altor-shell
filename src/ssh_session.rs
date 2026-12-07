@@ -10,6 +10,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, KnownHostEntry, match_known_host};
+use altor_shell_core::vault::ItemData;
 use altor_shell_core::ssh::{
     self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostId, HostKeyVerdict, Lease, LostKind, OsId,
     PromptKind, QuickConnect, RuntimeOptions, Target,
@@ -96,6 +97,7 @@ impl Prompt {
 struct Runtime {
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
+    handle: tokio::runtime::Handle,
 }
 
 pub struct SshSession {
@@ -112,6 +114,8 @@ pub struct SshSession {
     autoreconnect: bool,
     /// Saved hosts whose system was detected, waiting for `dispatch_os_detected`.
     os_detected: Vec<(HostId, OsId)>,
+    /// The open vault, read for the names of saved hosts.
+    vault: VaultCell,
 }
 
 /// How a saved host signs in.
@@ -130,6 +134,8 @@ pub struct ConnectSpec {
     pub title: String,
     /// Letters on the tab's badge.
     pub avatar: String,
+    /// The badge's tint, numbered as `HostsStyle` in `ui/hosts.slint` maps them.
+    pub tint: i32,
     pub auth: HostAuth,
 }
 
@@ -139,12 +145,13 @@ impl SshSession {
         SshSession {
             options: RuntimeOptions::default(),
             runtime: None,
-            store: known_hosts::initial_store(vault),
+            store: known_hosts::initial_store(vault.clone()),
             queue: VecDeque::new(),
             shown: None,
             key_file: None,
             autoreconnect: false,
             os_detected: Vec::new(),
+            vault,
         }
     }
 
@@ -152,15 +159,27 @@ impl SshSession {
         self.autoreconnect = on;
     }
 
-    fn send(&mut self, cmd: Cmd) -> Result<(), String> {
+    /// Starts the SSH runtime unless it already runs; a sender for its commands. Port forwards started without any
+    /// SSH tab go through this, so they share the pool with the tabs.
+    pub fn ensure_started(&mut self) -> Result<UnboundedSender<Cmd>, String> {
+        Ok(self.started()?.cmds.clone())
+    }
+
+    /// The SSH runtime's handle, starting the runtime first; sync runs its work on the same threads.
+    pub fn runtime_handle(&mut self) -> Result<tokio::runtime::Handle, String> {
+        Ok(self.started()?.handle.clone())
+    }
+
+    fn started(&mut self) -> Result<&Runtime, String> {
         if self.runtime.is_none() {
-            let (cmds, events) = ssh::spawn_runtime(self.options).map_err(|e| format!("SSH could not start: {e}"))?;
-            self.runtime = Some(Runtime { cmds, events });
+            let parts = ssh::spawn_runtime(self.options).map_err(|e| format!("SSH could not start: {e}"))?;
+            self.runtime = Some(Runtime { cmds: parts.cmds, events: parts.events, handle: parts.handle });
         }
-        match &self.runtime {
-            Some(runtime) => runtime.cmds.send(cmd).map_err(|_| "SSH stopped".to_string()),
-            None => Err("SSH stopped".to_string()),
-        }
+        self.runtime.as_ref().ok_or_else(|| "SSH stopped".to_string())
+    }
+
+    fn send(&mut self, cmd: Cmd) -> Result<(), String> {
+        self.started()?.cmds.send(cmd).map_err(|_| "SSH stopped".to_string())
     }
 
     /// Opens a tab for `qc` and starts connecting it; the tab shows as connecting until its shell opens.
@@ -275,7 +294,7 @@ impl SshSession {
             Event::AuthPrompt { key, kind, name, instructions, prompts, failed_attempts, reply } => {
                 let who = match &key {
                     ConnKey::Adhoc { user, host, .. } => format!("{user}@{host}"),
-                    ConnKey::Host(id) => id.clone(),
+                    ConnKey::Host(id) => self.host_label(id),
                 };
                 let name = server_text(&name);
                 let title = match kind {
@@ -493,6 +512,18 @@ impl SshSession {
         }
     }
 
+    /// A saved host as prompts name it: its label, or its address when it has none. A forward connects without a
+    /// tab, so the vault is the only place that knows the name.
+    fn host_label(&self, id: &str) -> String {
+        let vault = self.vault.try_borrow().ok();
+        let host = vault.as_ref().and_then(|v| v.as_ref()).and_then(|v| v.get(id).ok().flatten()).and_then(|item| match &item.data {
+            ItemData::Host(h) if !h.label.trim().is_empty() => Some(h.label.clone()),
+            ItemData::Host(h) => Some(format!("{}@{}", h.user, h.address)),
+            _ => None,
+        });
+        host.unwrap_or_else(|| "a saved host".to_owned())
+    }
+
     /// The private key picked in the quick-connect dialog, read for one connection.
     fn read_key_file(&self) -> Result<Zeroizing<String>, String> {
         read_key_at(self.key_file.as_ref().ok_or("Choose a key file.")?)
@@ -590,7 +621,7 @@ pub fn connect_address(ui: &App, shared: &Shared, address: &str, auth: Auth) -> 
 /// Opens an SSH tab on the saved host `host_id` and shows it.
 #[allow(dead_code)]
 pub fn connect_host(ctx: &Rc<AppCtx>, host_id: HostId, spec: ConnectSpec) -> Result<(), String> {
-    let ConnectSpec { target, title, avatar, auth } = spec;
+    let ConnectSpec { target, title, avatar, tint, auth } = spec;
     let (signin, auth) = match auth {
         HostAuth::Password(password) => (Signin::Password, Auth::Password(password)),
         HostAuth::Interactive => (Signin::KeyboardInteractive, Auth::KeyboardInteractive),
@@ -599,7 +630,7 @@ pub fn connect_host(ctx: &Rc<AppCtx>, host_id: HostId, spec: ConnectSpec) -> Res
     {
         let mut session = ctx.ssh.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
         let mut tabs = ctx.tabs.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
-        let id = tabs.open_ssh(key.clone(), target.clone(), &title, Some(avatar), signin);
+        let id = tabs.open_ssh(key.clone(), target.clone(), &title, Some((avatar, tint)), signin);
         session.start(&mut tabs, id, key, target, auth);
     }
     if let Some(ui) = ctx.app.upgrade() {

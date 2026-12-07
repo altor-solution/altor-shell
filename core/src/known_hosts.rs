@@ -5,8 +5,8 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,80 +104,6 @@ pub trait HostKeyStore {
     fn trust(&mut self, entry: KnownHostEntry) -> io::Result<()>;
     /// Replaces every key stored for `host:port` with `entry`.
     fn replace(&mut self, host: &str, port: u16, entry: KnownHostEntry) -> io::Result<()>;
-}
-
-
-/// Host keys in a JSON file. Remains only for the legacy JSON file migration and tests; removed once the ssh tests move to another store.
-#[derive(Debug)]
-pub struct JsonHostKeyStore {
-    path: PathBuf,
-    entries: Vec<KnownHostEntry>,
-}
-
-impl JsonHostKeyStore {
-    /// Loads the store at `path`; a missing file is an empty store, an unreadable one an error.
-    pub fn open(path: impl Into<PathBuf>) -> io::Result<JsonHostKeyStore> {
-        let path = path.into();
-        let entries = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
-        Ok(JsonHostKeyStore { path, entries })
-    }
-
-    /// Writes `entries` to disk, then adopts them; on failure the store and the file are unchanged.
-    fn commit(&mut self, entries: Vec<KnownHostEntry>) -> io::Result<()> {
-        write_atomic(&self.path, &serde_json::to_vec_pretty(&entries).map_err(io::Error::other)?)?;
-        self.entries = entries;
-        Ok(())
-    }
-}
-
-impl HostKeyStore for JsonHostKeyStore {
-    fn entries_for(&self, host: &str, port: u16) -> Vec<KnownHostEntry> {
-        self.entries.iter().filter(|e| e.is_for(host, port)).cloned().collect()
-    }
-
-    fn trust(&mut self, entry: KnownHostEntry) -> io::Result<()> {
-        let duplicate = self
-            .entries
-            .iter()
-            .any(|e| e.is_for(&entry.host, entry.port) && e.key_openssh == entry.key_openssh);
-        if duplicate {
-            return Ok(());
-        }
-        let mut entries = self.entries.clone();
-        entries.push(entry);
-        self.commit(entries)
-    }
-
-    fn replace(&mut self, host: &str, port: u16, entry: KnownHostEntry) -> io::Result<()> {
-        let mut entries: Vec<KnownHostEntry> = self.entries.iter().filter(|e| !e.is_for(host, port)).cloned().collect();
-        entries.push(entry);
-        self.commit(entries)
-    }
-}
-
-/// Writes to a sibling temporary file and renames it over `path`, so a crash never leaves a half-written file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 /// The name a known_hosts line gives a host: `host`, or `[host]:port` for any port but 22.
@@ -779,49 +705,6 @@ plain.example {k}
         assert!(matches_query(on_2222, "example.com:2222") && matches_query(on_2222, "[example.com]:2222"));
         assert!(!matches_query(on_2222, "example.com"));
         assert!(matches_query(plain, "PLAIN") && matches_query(plain, ""));
-    }
-
-
-    #[test]
-    fn json_store_persists_trusted_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("known_hosts.json");
-        let mut store = JsonHostKeyStore::open(&path).unwrap();
-        assert!(store.entries_for("srv", 22).is_empty());
-        store.trust(KnownHostEntry::new("srv", 22, &key(1))).unwrap();
-        store.trust(KnownHostEntry::new("srv", 22, &key(1))).unwrap();
-
-        let reopened = JsonHostKeyStore::open(&path).unwrap();
-        let entries = reopened.entries_for("srv", 22);
-        assert_eq!(entries.len(), 1, "trusting the same key twice stores it once");
-        assert_eq!(match_known_host(&entries, "srv", 22, &key(1)), HostKeyMatch::Trusted);
-        assert!(reopened.entries_for("srv", 2222).is_empty());
-    }
-
-    #[test]
-    fn json_store_replace_drops_old_keys_of_that_host_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("known_hosts.json");
-        let mut store = JsonHostKeyStore::open(&path).unwrap();
-        store.trust(KnownHostEntry::new("srv", 22, &key(1))).unwrap();
-        store.trust(KnownHostEntry::new("srv", 2222, &key(1))).unwrap();
-        store.replace("srv", 22, KnownHostEntry::new("srv", 22, &key(2))).unwrap();
-
-        let reopened = JsonHostKeyStore::open(&path).unwrap();
-        assert_eq!(match_known_host(&reopened.entries_for("srv", 22), "srv", 22, &key(2)), HostKeyMatch::Trusted);
-        assert!(matches!(
-            match_known_host(&reopened.entries_for("srv", 22), "srv", 22, &key(1)),
-            HostKeyMatch::Mismatch(_)
-        ));
-        assert_eq!(match_known_host(&reopened.entries_for("srv", 2222), "srv", 2222, &key(1)), HostKeyMatch::Trusted);
-    }
-
-    #[test]
-    fn unreadable_store_is_an_error_not_an_empty_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("known_hosts.json");
-        fs::write(&path, b"{not json").unwrap();
-        assert!(JsonHostKeyStore::open(&path).is_err());
     }
 
     #[test]

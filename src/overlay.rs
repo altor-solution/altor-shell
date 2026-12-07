@@ -22,7 +22,12 @@ pub struct Anchor {
     pub right: bool,
 }
 
+type SelHandler = Rc<dyn Fn(&str)>;
+
 thread_local! {
+    /// What each select list (by its `sid`) does with a picked value, and with its search text.
+    static SEL_PICK: RefCell<HashMap<String, SelHandler>> = RefCell::new(HashMap::new());
+    static SEL_FILTER: RefCell<HashMap<String, SelHandler>> = RefCell::new(HashMap::new());
     static ON_PICK: RefCell<Option<Box<dyn Fn(String)>>> = const { RefCell::new(None) };
     static ON_ACCEPT: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static TOASTS: Rc<VecModel<ToastRow>> = Rc::default();
@@ -44,6 +49,15 @@ pub fn install(ui: &App) {
         let handler = ON_PICK.with(|h| h.borrow_mut().take());
         if let Some(handler) = handler {
             handler(id.to_string());
+        }
+    });
+    ov.on_sel_pick(|id, value| run_select(&SEL_PICK, &id, &value));
+    ov.on_sel_filter({
+        let weak = ui.as_weak();
+        move |query| {
+            let Some(ui) = weak.upgrade() else { return };
+            let id = ui.global::<Ov>().get_sel_id();
+            run_select(&SEL_FILTER, &id, &query);
         }
     });
     ov.on_modal_accept(|| {
@@ -72,6 +86,26 @@ pub fn show_menu(ui: &App, anchor: Anchor, rows: Vec<MenuRow>, on_pick: impl Fn(
     ov.set_pop_y(anchor.y);
     ov.set_pop_right(anchor.right);
     ov.set_pop_open(true);
+}
+
+/// Makes the select list `sid` (a `Sel` trigger) run `on_pick` with the value picked from it. Each page registers
+/// its own lists; a pick reaches only the list it came from.
+pub fn on_sel_pick(sid: &str, on_pick: impl Fn(&str) + 'static) {
+    SEL_PICK.with(|h| h.borrow_mut().insert(sid.to_owned(), Rc::new(on_pick)));
+}
+
+/// Makes the select list `sid` run `on_filter` with its search text as the user types.
+pub fn on_sel_filter(sid: &str, on_filter: impl Fn(&str) + 'static) {
+    SEL_FILTER.with(|h| h.borrow_mut().insert(sid.to_owned(), Rc::new(on_filter)));
+}
+
+/// Hands `text` (a picked value, or the search text) to the handler the select list `sid` registered.
+fn run_select(handlers: &'static std::thread::LocalKey<RefCell<HashMap<String, SelHandler>>>, sid: &str, text: &str) {
+    // Taken out before the call so the handler may register or open another list.
+    let handler = handlers.with(|h| h.borrow().get(sid).cloned());
+    if let Some(handler) = handler {
+        handler(text);
+    }
 }
 
 /// Shows the modal dialog with this id; the dialogs are children of `ModalHost`.
@@ -149,4 +183,21 @@ fn dismiss_toast(id: i32) {
         });
         TOAST_ACTIONS.with(|a| a.borrow_mut().remove(&id));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pick_reaches_only_the_select_list_it_came_from() {
+        let picked: Rc<RefCell<Vec<String>>> = Rc::default();
+        for sid in ["font", "host-key"] {
+            let picked = picked.clone();
+            on_sel_pick(sid, move |value| picked.borrow_mut().push(format!("{sid}={value}")));
+        }
+        run_select(&SEL_PICK, "host-key", "id_ed25519");
+        run_select(&SEL_PICK, "unknown", "ignored");
+        assert_eq!(*picked.borrow(), ["host-key=id_ed25519"]);
+    }
 }

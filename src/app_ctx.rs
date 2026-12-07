@@ -70,6 +70,11 @@ impl AppCtx {
         known_hosts::refresh(self, ids);
     }
 
+    /// A saved host's tab changed state, or one opened or closed: the Hosts page redraws its status.
+    pub fn notify_tabs_changed(self: &Rc<Self>) {
+        hosts::on_tabs_changed(self);
+    }
+
     /// A forward started, stopped or failed: the Hosts page redraws its badges.
     pub fn notify_forwards_changed(self: &Rc<Self>) {
         hosts::on_forwards_changed(self);

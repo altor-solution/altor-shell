@@ -10,6 +10,8 @@ export struct TabItem {
     // Sidebar sub-line: "Local · pwsh", later "user@host · uptime".
     sub: string,
     monogram: string,
+    // Badge tint of an SSH tab, numbered as `HostsStyle` in hosts.slint maps them (the host's system).
+    tint: int,
     local: bool,
     running: bool,
     // Connecting warn, connected ok, failed danger, exited neutral.

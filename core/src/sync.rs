@@ -521,8 +521,14 @@ impl SyncClient {
             None => {
                 match self.put_vault(&doc_from_row(local)).await? {
                     PutVault::Stored => {
+                        // A server without a vault holds none of the rows either (a new server, or one that was
+                        // reset after this device last synced): everything goes up again.
                         let (s, at) = (store.clone(), local.updated_at);
-                        blocking(move || Ok(s.clear_vault_dirty(at)?)).await?;
+                        blocking(move || {
+                            s.clear_vault_dirty(at)?;
+                            Ok(s.mark_all_for_upload()?)
+                        })
+                        .await?;
                         return Ok(());
                     }
                     PutVault::Stale(remote) => remote,

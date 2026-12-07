@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -876,4 +877,82 @@ async fn stopping_the_engine_still_pushes_an_edit_made_just_before() {
     assert_eq!(a.dirty_count(), 0);
     b.sync_ok().await;
     assert_eq!(b.get(&late.id), Some(late));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_after_a_push_builds_on_the_pushed_revision_without_a_conflict_round() {
+    let server = Server::start().await;
+    let (a, _b, x) = pair_with_item(&server).await;
+    let pushed_rev = a.row(&x.id).rev;
+    assert!(pushed_rev > 0);
+    a.put(&relabel(&x, "edited"));
+    assert_eq!(a.row(&x.id).rev, pushed_rev, "the edit names the revision the server holds");
+
+    let proxy = Proxy::start(server.port).await;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = posts.clone();
+    let hook: Hook = Arc::new(move |line: String| -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        if line.starts_with("POST /v1/items") {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async { true })
+    });
+    proxy.set_hook(Some(hook));
+    let a = Device { client: SyncClient::new(&server.cfg_via(proxy.port)).unwrap(), ..a };
+    a.sync_ok().await;
+    assert_eq!(posts.load(Ordering::SeqCst), 1, "one push, no conflict to settle");
+    assert_eq!(a.dirty_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_lost_its_vault_gets_every_item_again() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    let (x, y) = (host("x"), host("y"));
+    a.put(&x);
+    a.put(&y);
+    a.sync_ok().await;
+    assert_eq!(a.dirty_count(), 0);
+
+    // The server is reset: its vault and items are gone.
+    server
+        .sql()
+        .execute_batch("DELETE FROM vault; DELETE FROM items; UPDATE meta SET value = '0' WHERE key = 'rev';")
+        .unwrap();
+    a.sync_ok().await;
+    assert_eq!(server.item_count(), 2);
+    assert_eq!(a.dirty_count(), 0);
+
+    let b = Device::join(&server.cfg()).await;
+    assert_eq!(b.get(&x.id), Some(x));
+    assert_eq!(b.get(&y.id), Some(y));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn password_changed_on_both_devices_settles_on_the_later_change() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    a.set_clock(|| 4_000_000_000_000);
+    b.set_clock(|| 4_000_000_000_500);
+    a.vault.lock().unwrap().change_password(PW, "from a").unwrap();
+    b.vault.lock().unwrap().change_password(PW, "from b").unwrap();
+    b.sync_ok().await;
+    let report = a.sync_ok().await;
+    assert!(report.vault_pending, "the later change waits for the next unlock on the device whose change was older");
+
+    let a_path = a.path();
+    drop(a);
+    let v = Vault::unlock(Store::open(&a_path).unwrap(), "from b").unwrap();
+    assert_eq!(v.get(&x.id).unwrap(), Some(&x));
+    let key = Arc::new(v.export_key());
+    drop(v);
+    let err = Vault::unlock(Store::open(&a_path).unwrap(), "from a").unwrap_err();
+    assert!(matches!(err, VaultError::WrongPassword), "{err:?}");
+
+    // Settled: nothing left to push or adopt.
+    let store = Store::open(&a_path).unwrap();
+    assert!(!store.vault_row().unwrap().unwrap().dirty);
+    let report = SyncClient::new(&server.cfg()).unwrap().sync(&store, &key).await.unwrap();
+    assert!(!report.vault_pending && !report.vault_doc_rejected, "{report:?}");
+    assert!(store.pending_vault().unwrap().is_none());
 }

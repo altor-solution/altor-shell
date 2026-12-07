@@ -2,6 +2,7 @@
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "primitives.slint";
 import { Btn, Badge, Card, Panel, Note, Sw, Seg, Spinner, Tone } from "controls.slint";
+import { DialogInput } from "ssh-dialogs.slint";
 
 // One key card.
 export struct KeyRow { label: string, sub: string, fingerprint: string }
@@ -51,56 +52,6 @@ export global KeysBridge {
     in property <bool> busy;
     in property <string> gen-error;
     callback generate-submit();
-}
-
-// Single-line input that a dialog can focus; `committed` fires on Enter and when focus leaves.
-component KeyInput inherits VerticalLayout {
-    in property <string> label;
-    in property <string> placeholder;
-    in property <bool> secret;
-    in property <bool> invalid;
-    in-out property <string> text <=> input.text;
-    callback accepted();
-    callback committed(string);
-    public function focus-input() {
-        input.focus();
-    }
-    spacing: 5px;
-    if root.label != "": Text { text: root.label; color: Theme.muted; font-size: 12px; }
-    Rectangle {
-        height: Theme.control-height;
-        border-radius: Theme.radius-field;
-        background: Theme.field;
-        border-width: 1px;
-        border-color: root.invalid ? Theme.danger-tint-border : input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
-        input := TextInput {
-            x: 10px;
-            width: parent.width - 20px;
-            height: parent.height;
-            vertical-alignment: center;
-            single-line: true;
-            input-type: root.secret ? InputType.password : InputType.text;
-            color: Theme.text;
-            font-size: Theme.font-md;
-            selection-background-color: Theme.selection;
-            accepted => {
-                root.accepted();
-                root.committed(self.text);
-            }
-            changed has-focus => {
-                if !self.has-focus { root.committed(self.text); }
-            }
-        }
-        if input.text == "": Text {
-            x: 10px;
-            width: parent.width - 20px;
-            text: root.placeholder;
-            color: Theme.faint;
-            font-size: Theme.font-md;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-    }
 }
 
 component KeyCard inherits Card {
@@ -220,7 +171,7 @@ export component KeychainPage inherits Rectangle {
         if KeysBridge.selected >= 0: Panel {
             title: KeysBridge.sel-title;
             close => { KeysBridge.close-panel(); }
-            KeyInput {
+            DialogInput {
                 label: "Label";
                 text <=> KeysBridge.sel-label;
                 committed(text) => { KeysBridge.rename(text); }
@@ -287,13 +238,13 @@ component ImportKeyDialog inherits FocusScope {
             Text { text: "Import private key"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
             Text { text: KeysBridge.import-summary; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
         }
-        KeyInput {
+        DialogInput {
             label: "Label";
             text <=> KeysBridge.import-label;
             accepted => { if !KeysBridge.import-needs-pass { KeysBridge.import-submit(); } }
             init => { if !KeysBridge.import-needs-pass { self.focus-input(); } }
         }
-        if KeysBridge.import-needs-pass: KeyInput {
+        if KeysBridge.import-needs-pass: DialogInput {
             label: "Passphrase";
             secret: true;
             invalid: KeysBridge.import-error != "";
@@ -307,11 +258,16 @@ component ImportKeyDialog inherits FocusScope {
             Text { text: "Save passphrase in vault"; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
         }
         if KeysBridge.import-error != "": Text { text: KeysBridge.import-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+        if KeysBridge.busy: HorizontalLayout {
+            spacing: 8px;
+            Spinner { y: 2px; }
+            Text { text: "Checking the passphrase…"; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
+        }
         HorizontalLayout {
             spacing: 8px;
             alignment: end;
             Btn { label: "Cancel"; clicked => { KeysBridge.dialog-cancel(); } }
-            Btn { label: "Import"; kind: 1; clicked => { KeysBridge.import-submit(); } }
+            Btn { label: "Import"; kind: 1; enabled: !KeysBridge.busy; clicked => { KeysBridge.import-submit(); } }
         }
     }
 }
@@ -333,7 +289,7 @@ component GenerateKeyDialog inherits FocusScope {
             Text { text: "Generate key"; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; }
             Text { text: "Creates a new key pair kept in your vault. Add the public key to the server's authorized_keys."; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
         }
-        KeyInput {
+        DialogInput {
             label: "Label";
             placeholder: "laptop-2026";
             invalid: KeysBridge.gen-error != "";
@@ -349,7 +305,7 @@ component GenerateKeyDialog inherits FocusScope {
                 Seg { items: ["Ed25519 (recommended)", "RSA 4096"]; current <=> KeysBridge.gen-kind; }
             }
         }
-        KeyInput {
+        DialogInput {
             label: "Passphrase (optional)";
             secret: true;
             text <=> KeysBridge.gen-pass;

@@ -1,6 +1,7 @@
 //! Open terminals: their order, which one is shown (or the vault), drag reordering, and the one Slint model that both
 //! tab views render (pills in the title bar, rows in the sidebar), so the two can never disagree.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -45,8 +46,9 @@ pub struct SshTab {
     pub target: Target,
     /// The host's name as the user knows it (the host typed into quick connect).
     pub label: String,
-    /// Letters shown on the tab's badge; derived from `label` when `None`.
-    pub avatar: Option<String>,
+    /// Letters and tint of the tab's badge (a saved host's system); the tint is the number `HostsStyle` in
+    /// `ui/hosts.slint` maps to a colour. Letters derived from `label`, slate, when `None`.
+    pub avatar: Option<(String, i32)>,
     /// The host key's type as the status strip shows it ("ED25519"), once the host presented it.
     pub key_type: Option<String>,
     /// When the shell opened.
@@ -164,6 +166,9 @@ pub struct Tabs {
     /// Leases of closed SSH tabs, `(connection, tab, generation)`, until the SSH session releases them.
     released: Vec<(ConnKey, TabId, Option<u64>)>,
     last_uptime: Instant,
+    /// `host_states` as last published, and whether it changed since `take_hosts_changed` was last called.
+    host_states: RefCell<Vec<(HostId, TabStatus, usize)>>,
+    hosts_changed: Cell<bool>,
 }
 
 impl Tabs {
@@ -184,6 +189,8 @@ impl Tabs {
             model: Rc::new(VecModel::default()),
             released: Vec::new(),
             last_uptime: Instant::now(),
+            host_states: RefCell::default(),
+            hosts_changed: Cell::new(false),
         }
     }
 
@@ -241,6 +248,37 @@ impl Tabs {
         out
     }
 
+    /// Per saved host with a tab open: its state and how many tabs are open on it, ordered by host id.
+    pub fn host_states(&self) -> Vec<(HostId, TabStatus, usize)> {
+        let mut states: Vec<(HostId, TabStatus, usize)> = self
+            .status_by_host()
+            .into_iter()
+            .map(|(id, status)| {
+                let n = self.count_open(&ConnKey::Host(id.clone()));
+                (id, status, n)
+            })
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        states
+    }
+
+    /// A saved host's system became known: its tabs' badges show the letters and tint that go with it.
+    pub fn set_host_avatar(&mut self, host: &HostId, monogram: &str, tint: i32) {
+        for tab in &mut self.list {
+            if let Kind::Ssh(ssh) = &mut tab.kind
+                && matches!(&ssh.conn_key, ConnKey::Host(id) if id == host)
+            {
+                ssh.avatar = Some((monogram.to_owned(), tint));
+            }
+        }
+        self.sync();
+    }
+
+    /// Whether a saved host's tab state or tab count changed since the last call.
+    pub fn take_hosts_changed(&self) -> bool {
+        self.hosts_changed.replace(false)
+    }
+
     fn ssh_tabs<'a>(&'a self, key: &'a ConnKey) -> impl Iterator<Item = &'a Tab> {
         self.list.iter().filter(move |t| matches!(&t.kind, Kind::Ssh(s) if s.conn_key == *key))
     }
@@ -278,8 +316,8 @@ impl Tabs {
         self.open_ssh(conn_key, target, label, None, signin)
     }
 
-    /// Like `new_ssh`, with the badge letters the tab shows instead of the ones derived from `label`.
-    pub fn open_ssh(&mut self, conn_key: ConnKey, target: Target, label: &str, avatar: Option<String>, signin: Signin) -> TabId {
+    /// Like `new_ssh`, with the badge letters and tint the tab shows instead of the ones derived from `label`.
+    pub fn open_ssh(&mut self, conn_key: ConnKey, target: Target, label: &str, avatar: Option<(String, i32)>, signin: Signin) -> TabId {
         let view = TermView::new(self.fonts.clone());
         // A tab joining a connection that is already up sees no host-key check of its own.
         let key_type = self.list.iter().find_map(|t| match &t.kind {
@@ -706,6 +744,12 @@ impl Tabs {
         while self.model.row_count() > self.list.len() {
             self.model.remove(self.model.row_count() - 1);
         }
+        // Every change of a tab's state or of the tab list passes through here.
+        let states = self.host_states();
+        if *self.host_states.borrow() != states {
+            *self.host_states.borrow_mut() = states;
+            self.hosts_changed.set(true);
+        }
     }
 
     fn item(&self, index: usize, tab: &Tab) -> TabItem {
@@ -714,9 +758,9 @@ impl Tabs {
             (0..9, false) => format!("Ctrl+{}", index + 1),
             _ => String::new(),
         };
-        let (sub, monogram) = match &tab.kind {
-            Kind::Local => (format!("Local · {}", self.shell), monogram(&self.shell).to_string()),
-            Kind::Ssh(ssh) => (ssh_sub(ssh, tab.status), ssh.avatar.clone().unwrap_or_else(|| host_monogram(&ssh.label))),
+        let (sub, (monogram, tint)) = match &tab.kind {
+            Kind::Local => (format!("Local · {}", self.shell), (monogram(&self.shell).to_string(), 0)),
+            Kind::Ssh(ssh) => (ssh_sub(ssh, tab.status), ssh.avatar.clone().unwrap_or_else(|| (host_monogram(&ssh.label), 0))),
         };
         let status = tone(tab.status);
         TabItem {
@@ -724,6 +768,7 @@ impl Tabs {
             title: tab.label().into(),
             sub: sub.into(),
             monogram: monogram.into(),
+            tint,
             local: tab.kind == Kind::Local,
             running: tab.status == Status::Running,
             status,
@@ -960,6 +1005,39 @@ mod tests {
 
     fn sub(tabs: &Tabs, id: TabId) -> String {
         tabs.model().iter().find(|r| r.id == id).unwrap().sub.to_string()
+    }
+
+    #[test]
+    fn the_hosts_page_hears_of_a_saved_hosts_tab_state_changes_and_nothing_else() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let target = Target { host: "h".into(), port: 22, user: "u".into() };
+        let id = tabs.open_ssh(ConnKey::Host("web".into()), target, "web", None, Signin::Password);
+        assert!(tabs.take_hosts_changed(), "a host got a connecting tab");
+        assert!(!tabs.take_hosts_changed(), "reported once");
+
+        tabs.rename(id, "renamed");
+        tabs.open(view_on_wire().0);
+        assert!(!tabs.take_hosts_changed(), "a title or a local tab says nothing about hosts");
+
+        tabs.ssh_failed(id);
+        assert!(tabs.take_hosts_changed(), "the host's tab failed");
+        assert_eq!(tabs.host_states(), [("web".to_owned(), Status::Failed, 1)]);
+
+        tabs.close(id);
+        assert!(tabs.take_hosts_changed(), "the host has no tab left");
+        assert!(tabs.host_states().is_empty());
+    }
+
+    #[test]
+    fn a_saved_hosts_tabs_take_the_badge_of_the_system_detected_later() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let target = Target { host: "h".into(), port: 22, user: "u".into() };
+        let web = tabs.open_ssh(ConnKey::Host("web".into()), target.clone(), "web", Some(("W".into(), 0)), Signin::Password);
+        let other = tabs.open_ssh(ConnKey::Host("db".into()), target, "db", Some(("D".into(), 0)), Signin::Password);
+        tabs.set_host_avatar(&"web".to_owned(), "U", 1);
+        let badge = |id: TabId| tabs.model().iter().find(|r| r.id == id).map(|r| (r.monogram.to_string(), r.tint)).unwrap();
+        assert_eq!(badge(web), ("U".to_owned(), 1));
+        assert_eq!(badge(other), ("D".to_owned(), 0), "another host keeps its badge");
     }
 
     #[test]

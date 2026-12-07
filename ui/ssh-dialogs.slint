@@ -43,8 +43,8 @@ export global SshUi {
     callback hk-replace();
 }
 
-// Labelled single-line input that a dialog can focus.
-component DialogInput inherits VerticalLayout {
+// Labelled single-line input that a dialog can focus; `committed` fires on Enter and when focus leaves.
+export component DialogInput inherits VerticalLayout {
     in property <string> label;
     in property <string> placeholder;
     in property <bool> secret;
@@ -53,6 +53,7 @@ component DialogInput inherits VerticalLayout {
     in-out property <string> text <=> input.text;
     callback edited(string);
     callback accepted();
+    callback committed(string);
     public function focus-input() {
         input.focus();
     }
@@ -76,7 +77,13 @@ component DialogInput inherits VerticalLayout {
             font-family: root.mono ? Theme.mono : Theme.sans;
             selection-background-color: Theme.selection;
             edited => { root.edited(self.text); }
-            accepted => { root.accepted(); }
+            accepted => {
+                root.accepted();
+                root.committed(self.text);
+            }
+            changed has-focus => {
+                if !self.has-focus { root.committed(self.text); }
+            }
         }
         if input.text == "": Text {
             x: 10px;

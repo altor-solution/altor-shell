@@ -422,24 +422,17 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
             fill_fonts(&ui, &families.borrow(), &current, "");
         }
     });
-    let ov = ui.global::<Ov>();
-    ov.on_sel_filter({
+    overlay::on_sel_filter(FONT_SELECT, {
         let (store, families, weak) = (store.clone(), families, ui.as_weak());
         move |query| {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.global::<Ov>().get_sel_id() != FONT_SELECT {
-                return;
-            }
             let current = font_label(store.snapshot().font_family.as_deref());
-            fill_fonts(&ui, &families.borrow(), &current, &query);
+            fill_fonts(&ui, &families.borrow(), &current, query);
         }
     });
-    ov.on_sel_pick({
+    overlay::on_sel_pick(FONT_SELECT, {
         let (store, weak) = (store.clone(), ui.as_weak());
-        move |id, value| {
-            if id != FONT_SELECT {
-                return;
-            }
+        move |value| {
             let family: Option<String> = (value != font::MONO).then(|| value.to_string());
             store.update(|s| s.font_family = family.clone());
             if let Some(ui) = weak.upgrade() {

@@ -11,9 +11,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 use altor_shell_core::forward::{self, AutoStart, DEFAULT_BIND, ForwardSpec, ForwardStatus, ForwardUpdate};
-use altor_shell_core::ssh::{self, Auth, Cmd, ConnKey, HostId, RuleId, Target};
+use altor_shell_core::ssh::{Auth, Cmd, ConnKey, HostId, RuleId, Target};
 use altor_shell_core::vault::{AuthMethod, Forward, ForwardKind, Host, Item, ItemData};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app_ctx::{AppCtx, ForwardBadge};
 use crate::overlay::{self, Anchor};
@@ -57,8 +58,10 @@ struct PageState {
     runs: HashMap<RuleId, Run>,
     /// Stopped rules with a reason worth showing (an auto-start that was refused).
     held: HashMap<RuleId, &'static str>,
-    /// Starts sent once the SSH runtime is up.
+    /// Starts not sent yet: the SSH runtime could not be reached at the time.
     waiting: Vec<Cmd>,
+    /// The SSH runtime once a start has gone to it; stops go here, and a runtime never started runs nothing to stop.
+    cmds: Option<UnboundedSender<Cmd>>,
     editor: Option<Editor>,
     updates_tx: Sender<ForwardUpdate>,
     updates: Receiver<ForwardUpdate>,
@@ -154,10 +157,14 @@ fn to_status(run: Option<&Run>) -> ForwardStatus {
     }
 }
 
-/// Sends `cmd` to the SSH runtime; gives it back when the runtime is not up.
-fn send(cmd: Cmd) -> Option<Cmd> {
-    match ssh::runtime_commands() {
-        Some(cmds) => cmds.send(cmd).err().map(|e| e.0),
+/// Sends `cmd` to the SSH runtime, starting it when no SSH tab has yet; gives it back when the runtime cannot be
+/// reached right now (the session is busy, or it could not start).
+fn send(ctx: &AppCtx, cmds: &mut Option<UnboundedSender<Cmd>>, cmd: Cmd) -> Option<Cmd> {
+    if cmds.is_none() {
+        *cmds = ctx.ssh.try_borrow_mut().ok().and_then(|mut session| session.ensure_started().ok());
+    }
+    match cmds {
+        Some(sender) => sender.send(cmd).err().map(|e| e.0),
         None => Some(cmd),
     }
 }
@@ -174,6 +181,7 @@ pub fn install(ctx: &Rc<AppCtx>) {
             runs: HashMap::new(),
             held: HashMap::new(),
             waiting: Vec::new(),
+            cmds: None,
             editor: None,
             updates_tx,
             updates,
@@ -286,7 +294,7 @@ fn tick(ctx: &Rc<AppCtx>) {
                 Cmd::StartForward { spec, .. } => spec.rule.clone(),
                 _ => continue,
             };
-            match send(cmd) {
+            match send(ctx, &mut page.cmds, cmd) {
                 None => {
                     if let Some(run) = page.runs.get_mut(&rule) {
                         run.status = RunStatus::Starting;
@@ -416,8 +424,8 @@ fn start_now(ctx: &Rc<AppCtx>, id: &RuleId) {
             return;
         }
     };
-    let queued = send(cmd);
     with_page(|page| {
+        let queued = send(ctx, &mut page.cmds, cmd);
         page.held.remove(id);
         page.waiting.retain(|c| !matches!(c, Cmd::StartForward { spec, .. } if &spec.rule == id));
         let status = if queued.is_some() { RunStatus::Waiting } else { RunStatus::Starting };
@@ -482,9 +490,11 @@ fn stop(ctx: &Rc<AppCtx>, id: &RuleId) {
     with_page(|page| {
         page.runs.remove(id);
         page.waiting.retain(|c| !matches!(c, Cmd::StartForward { spec, .. } if &spec.rule == id));
+        // A runtime no start was sent to runs nothing to stop.
+        if let Some(cmds) = &page.cmds {
+            let _ = cmds.send(Cmd::StopForward { rule: id.clone() });
+        }
     });
-    // A runtime that is not up runs nothing to stop.
-    let _ = send(Cmd::StopForward { rule: id.clone() });
     publish(ctx);
 }
 

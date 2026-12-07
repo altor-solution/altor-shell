@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use altor_shell_core::ssh::{ConnKey, HostId, OsId, Target, parse_quick_connect};
 use altor_shell_core::vault::{AuthMethod, Group, Host, Item, ItemData, VaultError};
-use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
@@ -17,8 +17,8 @@ use crate::ssh_session::{self, ConnectSpec, HostAuth};
 use crate::tabs::Status;
 use crate::{GroupChoice, HostCard, HostSection, HostsBridge, MenuRow, Nav, Ov, Page, SideRow, StatItem, Tone};
 
-/// How often tab states are compared with what the lists show.
-const POLL: Duration = Duration::from_millis(500);
+/// How long a rebuild skipped because the vault or the tabs were busy waits before trying again.
+const RETRY: Duration = Duration::from_millis(500);
 /// Group icon tints cycle through this many colours.
 const GROUP_TINTS: usize = 4;
 const DEFAULT_PORT: u16 = 22;
@@ -261,7 +261,6 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
-    static POLL_TIMER: Timer = Timer::default();
 }
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -293,11 +292,7 @@ fn read_vault(ctx: &AppCtx) -> Result<Option<(Vec<GroupRec>, Vec<HostRec>)>, ()>
 
 /// Tab state and open-tab count of every saved host that has a tab; `None` while the tabs are busy.
 fn read_live(ctx: &AppCtx) -> Option<Vec<(String, Status, usize)>> {
-    let tabs = ctx.tabs.try_borrow().ok()?;
-    let mut live: Vec<(String, Status, usize)> =
-        tabs.status_by_host().into_iter().map(|(id, status)| { let n = tabs.count_open(&ConnKey::Host(id.clone())); (id, status, n) }).collect();
-    live.sort_by(|a, b| a.0.cmp(&b.0));
-    Some(live)
+    Some(ctx.tabs.try_borrow().ok()?.host_states())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -308,7 +303,15 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     let vault = read_vault(ctx);
     let live = read_live(ctx);
     let (Ok(vault), Some(live)) = (vault, live) else {
-        with_state(|s| s.dirty = true);
+        // One retry pending at a time; a rebuild that succeeds meanwhile makes it a no-op.
+        if !with_state(|s| std::mem::replace(&mut s.dirty, true)) {
+            let ctx = ctx.clone();
+            Timer::single_shot(RETRY, move || {
+                if with_state(|s| s.dirty) {
+                    rebuild(&ctx);
+                }
+            });
+        }
         return;
     };
     let bridge = ui.global::<HostsBridge>();
@@ -489,8 +492,9 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     });
 }
 
-/// Rebuilds the lists when a tab changed state or opened/closed since they were built.
-fn poll(ctx: &Rc<AppCtx>) {
+/// A saved host's tab changed state, or a tab on one opened or closed: the lists follow when it differs from what
+/// they were built from.
+pub fn on_tabs_changed(ctx: &Rc<AppCtx>) {
     let Some(live) = read_live(ctx) else { return };
     if with_state(|s| s.dirty || s.live != live) {
         rebuild(ctx);
@@ -690,10 +694,12 @@ fn connect(ctx: &Rc<AppCtx>, id: &str) {
             AuthMethod::KeyboardInteractive => HostAuth::Interactive,
             AuthMethod::Key => return overlay::toast_error("Signing in with a saved key is not available yet."),
         };
+        let (monogram, tint) = avatar(&h.os, &h.label);
         ConnectSpec {
             target: Target { host: h.address.clone(), port: h.port, user: h.user.clone() },
             title: h.label.clone(),
-            avatar: avatar(&h.os, &h.label).0,
+            avatar: monogram,
+            tint,
             auth,
         }
     };
@@ -958,11 +964,6 @@ pub fn install(ctx: &Rc<AppCtx>) {
             }
         }
     });
-
-    POLL_TIMER.with(|t| {
-        let ctx = ctx.clone();
-        t.start(TimerMode::Repeated, POLL, move || poll(&ctx));
-    });
 }
 
 /// Vault items changed; `ids` lists them (empty: any).
@@ -998,10 +999,21 @@ pub fn on_os_detected(ctx: &Rc<AppCtx>, host: HostId, os: OsId) {
         return;
     }
     let changed = match ctx.vault.try_borrow_mut() {
-        Ok(mut guard) => guard.as_mut().is_some_and(|v| v.set_host_os(&host, &key).unwrap_or(false)),
-        Err(_) => false,
+        Ok(mut guard) => guard.as_mut().and_then(|v| {
+            let label = match v.get(&host).ok().flatten() {
+                Some(Item { data: ItemData::Host(h), .. }) => h.label.clone(),
+                _ => return None,
+            };
+            v.set_host_os(&host, &key).unwrap_or(false).then_some(label)
+        }),
+        Err(_) => None,
     };
-    if changed {
+    if let Some(label) = changed {
+        // The host's open tabs take the badge of the system just detected.
+        if let Ok(mut tabs) = ctx.tabs.try_borrow_mut() {
+            let (monogram, tint) = avatar(&key, &label);
+            tabs.set_host_avatar(&host, &monogram, tint);
+        }
         ctx.notify_items_changed(std::slice::from_ref(&host));
     }
 }
@@ -1011,7 +1023,6 @@ pub fn on_forwards_changed(ctx: &Rc<AppCtx>) {
     rebuild(ctx);
 }
 
-#[allow(dead_code, reason = "part of the page hook set; no caller yet")]
 pub fn select_host(ctx: &Rc<AppCtx>, host: HostId) {
     open_editor(ctx, &host);
 }

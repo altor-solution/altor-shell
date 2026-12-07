@@ -319,6 +319,7 @@ export component SessionRow inherits Rectangle {
     in property <image> meta-icon;
     in property <bool> active;
     callback clicked;
+    callback double-clicked;
     // Opaque colour of the row's own background, for the avatar badge ring.
     property <color> ring: active ? Theme.app-bg.mix(Theme.text, 0.075) : Theme.app-bg;
     height: max(42px, body.preferred-height);
@@ -375,7 +376,7 @@ export component SessionRow inherits Rectangle {
             if meta == "" && meta-icon.width > 0: IconSlot { source: root.meta-icon; size: 13px; tint: Theme.dim; }
         }
     }
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } double-clicked => { root.double-clicked(); } }
 }
 
 // Vault bucket header: `#` icon box, name, collapse chevron, count, add button.

@@ -408,6 +408,17 @@ impl Store {
         Ok(())
     }
 
+    /// The server holds none of this device's rows any more (it lost its vault): every row, tombstones included, is
+    /// pushed again as new, and the next pull starts from the beginning. Timestamps and ciphertexts are kept.
+    pub fn mark_all_for_upload(&self) -> StoreResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE items SET dirty = 1, rev = 0", [])?;
+        tx.execute("DELETE FROM meta WHERE key = ?1", params![META_LAST_PULLED_REV])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Points a row at the server revision its next push must replace.
     pub fn set_base_rev(&self, id: &str, rev: i64) -> StoreResult<()> {
         self.conn().execute(
@@ -436,14 +447,15 @@ impl Store {
             .and_then(|json| serde_json::from_str(&json).ok()))
     }
 
-    /// Queues `pending`, but only while the local vault row is still the clean one stamped
-    /// `snapshot_updated_at`. Otherwise a local password change won the race and any queued row
-    /// is dropped. Returns whether it was queued.
+    /// Queues `pending`, but only while the local vault row is still the one stamped
+    /// `snapshot_updated_at` and older than `pending`. A local row not pushed yet is no exception:
+    /// when both devices changed the password, the later change wins. Otherwise a local password
+    /// change won the race and any queued row is dropped. Returns whether it was queued.
     pub fn set_pending_vault(&self, pending: &VaultRow, snapshot_updated_at: i64) -> StoreResult<bool> {
         let json = serde_json::to_string(pending).expect("VaultRow serializes");
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let queued = vault_unchanged_since(&tx, snapshot_updated_at)?;
+        let queued = vault_superseded(&tx, snapshot_updated_at, pending.updated_at)?;
         if queued {
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2) \
@@ -471,7 +483,7 @@ impl Store {
             )
             .optional()?
             .and_then(|json| serde_json::from_str(&json).ok());
-        if queued.as_ref() != Some(pending) || !vault_unchanged_since(&tx, snapshot_updated_at)? {
+        if queued.as_ref() != Some(pending) || !vault_superseded(&tx, snapshot_updated_at, pending.updated_at)? {
             return Ok(false);
         }
         tx.execute("DELETE FROM vault", [])?;
@@ -499,11 +511,12 @@ impl Store {
     }
 }
 
-/// Whether the vault row is still the clean one stamped `updated_at`.
-fn vault_unchanged_since(conn: &Connection, updated_at: i64) -> rusqlite::Result<bool> {
+/// Whether the vault row is still the one stamped `updated_at` (pushed or not) and older than a row
+/// stamped `newer_updated_at`.
+fn vault_superseded(conn: &Connection, updated_at: i64, newer_updated_at: i64) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM vault WHERE updated_at = ?1 AND dirty = 0)",
-        params![updated_at],
+        "SELECT EXISTS (SELECT 1 FROM vault WHERE updated_at = ?1 AND updated_at < ?2)",
+        params![updated_at, newer_updated_at],
         |r| r.get(0),
     )
 }

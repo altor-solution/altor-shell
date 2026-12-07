@@ -19,7 +19,7 @@ use crate::{KeyRow, KeysBridge, Nav, Ov, Page, hosts, overlay};
 
 pub type KeyId = String;
 
-/// How often a running key generation is checked for its result.
+/// How often a running key generation or decryption is checked for its result.
 const POLL: Duration = Duration::from_millis(50);
 
 /// A key as the page shows it, read from the vault.
@@ -46,12 +46,22 @@ struct Generating {
     saved_passphrase: Zeroizing<String>,
 }
 
+/// A passphrase-protected key being opened on a worker thread.
+struct Decrypting {
+    rx: Receiver<KeyParse>,
+    label: String,
+    /// The passphrase to keep in the vault with the key; empty when it is not saved.
+    saved_passphrase: Zeroizing<String>,
+}
+
 #[derive(Default)]
 struct State {
     entries: Vec<KeyEntry>,
     selected: Option<KeyId>,
     pending: Option<Pending>,
     generating: Option<Generating>,
+    decrypting: Option<Decrypting>,
+    /// Polls the running generation or decryption for its result.
     poll: Timer,
 }
 
@@ -423,8 +433,11 @@ fn begin_import(ctx: &Rc<AppCtx>, text: Zeroizing<String>, source: &str) {
         }
     };
     let label = if label.is_empty() { "imported-key".to_owned() } else { label };
+    // A decryption still running for an earlier import must not land on this key.
+    discard_work();
     STATE.with(|s| s.borrow_mut().pending = Some(Pending { text }));
     let b = ui.global::<KeysBridge>();
+    b.set_busy(false);
     b.set_dialog("import".into());
     b.set_import_summary(summary.into());
     b.set_import_needs_pass(needs_pass);
@@ -435,9 +448,14 @@ fn begin_import(ctx: &Rc<AppCtx>, text: Zeroizing<String>, source: &str) {
     overlay::show_modal(&ui, "keys");
 }
 
+/// Imports the pending key. A key with a passphrase is opened on a worker thread (its key derivation takes seconds),
+/// then polled for, so the window stays responsive.
 fn submit_import(ctx: &Rc<AppCtx>) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let b = ui.global::<KeysBridge>();
+    if b.get_busy() {
+        return;
+    }
     let label = b.get_import_label().trim().to_owned();
     let needs_pass = b.get_import_needs_pass();
     let passphrase = Zeroizing::new(b.get_import_pass().to_string());
@@ -447,7 +465,66 @@ fn submit_import(ctx: &Rc<AppCtx>) {
         return;
     }
     let Some(text) = STATE.with(|s| s.borrow().pending.as_ref().map(|p| p.text.clone())) else { return };
-    let info = match keys::parse_private_key(&text, needs_pass.then_some(passphrase.as_str())) {
+    if !needs_pass {
+        let parsed = keys::parse_private_key(&text, None);
+        finish_import(ctx, &b, label, text, parsed, Zeroizing::new(String::new()));
+        return;
+    }
+    let saved_passphrase = if save { passphrase.clone() } else { Zeroizing::new(String::new()) };
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("key-decryption".into()).spawn(move || {
+        let _ = tx.send(keys::parse_private_key(&text, Some(passphrase.as_str())));
+    });
+    if let Err(e) = spawned {
+        b.set_import_error(format!("Could not open the key: {e}").into());
+        return;
+    }
+    b.set_import_error("".into());
+    b.set_busy(true);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.decrypting = Some(Decrypting { rx, label, saved_passphrase });
+        let ctx = ctx.clone();
+        s.poll.start(TimerMode::Repeated, POLL, move || poll_decryption(&ctx));
+    });
+}
+
+fn poll_decryption(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let b = ui.global::<KeysBridge>();
+    // The dialog was dismissed (Esc, click outside): the result is no longer wanted.
+    if ui.global::<Ov>().get_modal() != "keys" || b.get_dialog() != "import" {
+        discard_work();
+        b.set_busy(false);
+        return;
+    }
+    let received = STATE.with(|s| s.borrow().decrypting.as_ref().map(|d| d.rx.try_recv()));
+    let parsed = match received {
+        None | Some(Err(TryRecvError::Empty)) => return,
+        Some(Err(TryRecvError::Disconnected)) => KeyParse::Unsupported("Opening the key stopped unexpectedly.".to_owned()),
+        Some(Ok(parsed)) => parsed,
+    };
+    let job = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.poll.stop();
+        let text = s.pending.as_ref().map(|p| p.text.clone());
+        s.decrypting.take().zip(text)
+    });
+    b.set_busy(false);
+    let Some((job, text)) = job else { return };
+    finish_import(ctx, &b, job.label, text, parsed, job.saved_passphrase);
+}
+
+/// Stores the key `parsed` from `text`, or shows in the import dialog why it cannot be.
+fn finish_import(
+    ctx: &Rc<AppCtx>,
+    b: &KeysBridge<'_>,
+    label: String,
+    text: Zeroizing<String>,
+    parsed: KeyParse,
+    saved_passphrase: Zeroizing<String>,
+) {
+    let info = match parsed {
         KeyParse::Ok(info) => info,
         KeyParse::NeedsPassphrase => {
             b.set_import_error("Enter the passphrase.".into());
@@ -467,7 +544,7 @@ fn submit_import(ctx: &Rc<AppCtx>) {
         kind: info.kind,
         private: text,
         public: info.public,
-        passphrase: if needs_pass && save { passphrase } else { Zeroizing::new(String::new()) },
+        passphrase: saved_passphrase,
     };
     match store_key(ctx, key) {
         Ok(()) => {
@@ -603,12 +680,13 @@ fn close_dialog(ctx: &Rc<AppCtx>) {
     overlay::close_modal(&ui);
 }
 
-/// Drops a pending import and any running generation's result.
+/// Drops a pending import and any running generation's or decryption's result.
 fn discard_work() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.pending = None;
         s.generating = None;
+        s.decrypting = None;
         s.poll.stop();
     });
 }
