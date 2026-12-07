@@ -39,6 +39,12 @@ export global Icons {
     out property <image> chevron-right: @image-url("icons/chevron-right.svg");
     out property <image> chevron-left: @image-url("icons/chevron-left.svg");
     out property <image> chevron-down: @image-url("icons/chevron-down.svg");
+    out property <image> more: @image-url("icons/more.svg");
+    out property <image> play: @image-url("icons/play.svg");
+    out property <image> eye: @image-url("icons/eye.svg");
+    out property <image> eye-off: @image-url("icons/eye-off.svg");
+    out property <image> trash: @image-url("icons/trash.svg");
+    out property <image> chat: @image-url("icons/chat.svg");
 }
 
 // Scrollbar thumb with no track, shown only when the content overflows.
@@ -61,14 +67,15 @@ export component IconButton inherits Rectangle {
     in property <bool> pressed-look;
     in property <length> size: 28px;
     in property <length> icon-size: 15px;
-    in property <length> radius: Theme.radius-control;
+    in property <length> radius: Theme.radius-btn;
     // Icon colour at rest; hover shows it in the text colour.
     in property <brush> tint: Theme.text-secondary;
     callback clicked;
     width: size;
     height: size;
     border-radius: radius;
-    background: ta.has-hover || pressed-look ? Theme.hover : transparent;
+    // Flat ghost button: a fill only while hovered or pressed.
+    background: ta.pressed ? Theme.btn-ghost-pressed : ta.has-hover || pressed-look ? Theme.btn-ghost-hover : transparent;
     animate background { duration: Theme.d-hover; }
     Icon {
         source: icon;

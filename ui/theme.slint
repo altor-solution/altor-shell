@@ -16,8 +16,9 @@ export global Theme {
     out property <color> field-border: dark ? rgba(255, 255, 255, 0.10) : rgba(0, 0, 0, 0.09);
     out property <color> hover: dark ? rgba(255, 255, 255, 0.06) : rgba(30, 50, 100, 0.05);
     out property <color> selected: dark ? rgba(255, 255, 255, 0.075) : rgba(30, 50, 100, 0.063);
-    out property <color> seg-track: dark ? rgba(255, 255, 255, 0.06) : rgba(30, 50, 100, 0.05);
-    out property <color> seg-on: dark ? rgba(255, 255, 255, 0.14) : rgba(255, 255, 255, 0.85);
+    out property <color> seg-track: dark ? rgba(255, 255, 255, 0.04) : rgba(0, 0, 0, 0.03);
+    out property <color> seg-hover: dark ? rgba(255, 255, 255, 0.04) : rgba(0, 0, 0, 0.03);
+    out property <color> seg-on: dark ? rgba(255, 255, 255, 0.084) : rgba(255, 255, 255, 0.85);
     out property <color> accent: dark ? #60cdff : #005fb8;
     out property <color> accent-border: dark ? #4fb3e0 : #005fb8;
     out property <color> on-accent: dark ? #003d5c : #ffffff;
@@ -36,6 +37,45 @@ export global Theme {
     out property <color> overlay-border: dark ? rgba(255, 255, 255, 0.12) : rgba(0, 0, 0, 0.10);
     out property <color> scrim: dark ? rgba(0, 0, 0, 0.62) : rgba(0, 0, 0, 0.32);
     out property <color> sunken: dark ? #262c34 : #f7f9fd;
+    // Flat Fluent (WinUI 3) buttons: no gradient, shadow or inner highlight; hover and press only change the fill.
+    out property <color> btn-primary: dark ? #60cdff : #005fb8;
+    out property <color> btn-primary-hover: dark ? #5ab9e6 : #196ebf;
+    out property <color> btn-primary-pressed: dark ? #52a6cc : #317ec5;
+    out property <color> btn-on-primary: dark ? #000000 : #ffffff;
+    out property <color> btn-on-primary-pressed: dark ? rgba(0, 0, 0, 0.75) : rgba(255, 255, 255, 0.78);
+    out property <color> btn-secondary: dark ? rgba(255, 255, 255, 0.061) : rgba(255, 255, 255, 0.70);
+    out property <color> btn-secondary-hover: dark ? rgba(255, 255, 255, 0.084) : rgba(249, 249, 249, 0.50);
+    out property <color> btn-secondary-pressed: dark ? rgba(255, 255, 255, 0.033) : rgba(249, 249, 249, 0.30);
+    out property <color> btn-border: dark ? rgba(255, 255, 255, 0.07) : rgba(0, 0, 0, 0.058);
+    out property <color> btn-ghost-hover: dark ? rgba(255, 255, 255, 0.061) : rgba(0, 0, 0, 0.037);
+    out property <color> btn-ghost-pressed: dark ? rgba(255, 255, 255, 0.042) : rgba(0, 0, 0, 0.024);
+    out property <color> btn-text-pressed: dark ? rgba(255, 255, 255, 0.79) : rgba(0, 0, 0, 0.62);
+    out property <color> btn-danger-hover: dark ? rgba(255, 153, 164, 0.09) : rgba(196, 43, 28, 0.08);
+    out property <color> btn-danger-solid: #c42b1c;
+    out property <color> btn-danger-solid-hover: #b0271a;
+    out property <color> btn-on-danger-solid: #ffffff;
+    out property <color> btn-disabled: dark ? rgba(255, 255, 255, 0.042) : rgba(0, 0, 0, 0.022);
+    out property <color> btn-disabled-text: dark ? rgba(255, 255, 255, 0.36) : rgba(0, 0, 0, 0.36);
+    out property <color> btn-primary-disabled: dark ? rgba(255, 255, 255, 0.158) : rgba(0, 0, 0, 0.217);
+    out property <color> btn-primary-disabled-text: dark ? rgba(255, 255, 255, 0.53) : #ffffff;
+    // Keyboard focus ring, drawn 1 px outside the control.
+    out property <color> focus-stroke: dark ? #ffffff : #000000;
+    // Key-cap hint inside a button ("Ctrl+S").
+    out property <color> keycap: dark ? rgba(255, 255, 255, 0.07) : rgba(0, 0, 0, 0.06);
+    out property <color> keycap-on-primary: dark ? rgba(0, 0, 0, 0.12) : rgba(255, 255, 255, 0.20);
+    out property <color> keycap-on-primary-text: dark ? rgba(0, 0, 0, 0.70) : rgba(255, 255, 255, 0.85);
+    // Flat Fluent text inputs: a soft fill with a stronger bottom stroke that turns accent and 2 px on focus.
+    out property <color> input: dark ? rgba(255, 255, 255, 0.061) : rgba(255, 255, 255, 0.70);
+    out property <color> input-focus: dark ? rgba(0, 0, 0, 0.30) : #ffffff;
+    out property <color> input-border: dark ? rgba(255, 255, 255, 0.07) : rgba(0, 0, 0, 0.058);
+    out property <color> input-stroke: dark ? rgba(255, 255, 255, 0.54) : rgba(0, 0, 0, 0.45);
+    out property <color> input-divider: dark ? rgba(255, 255, 255, 0.09) : rgba(0, 0, 0, 0.08);
+    // Host drawer: its panel, the footer band, inset rows and the placeholder avatar of a new host.
+    out property <color> drawer-bg: dark ? #232830 : #f7f9fd;
+    out property <color> drawer-footer: dark ? rgba(0, 0, 0, 0.14) : rgba(0, 0, 0, 0.03);
+    out property <color> inset: dark ? rgba(255, 255, 255, 0.03) : rgba(0, 0, 0, 0.02);
+    out property <color> placeholder-fill: dark ? rgba(255, 255, 255, 0.05) : rgba(0, 0, 0, 0.03);
+    out property <color> placeholder-border: dark ? rgba(255, 255, 255, 0.18) : rgba(0, 0, 0, 0.18);
     // Terminal background and selection.
     out property <color> code-bg: dark ? #181c22 : #ffffff;
     out property <color> selection: dark ? #264f78 : #add6ff;
@@ -60,6 +100,9 @@ export global Theme {
 
     out property <length> radius-control: 6px;
     out property <length> radius-field: 6px;
+    // Buttons and text inputs, as Windows 11 draws its controls.
+    out property <length> radius-btn: 4px;
+    out property <length> radius-input: 4px;
     out property <length> radius-card: 8px;
     out property <length> radius-dialog: 8px;
     out property <length> radius-group: 12px;
@@ -69,7 +112,9 @@ export global Theme {
 
     out property <length> avatar-sm: 24px;
     out property <length> avatar-lg: 34px;
-    out property <length> control-height: 30px;
+    out property <length> avatar-xl: 44px;
+    out property <length> drawer-width: 400px;
+    out property <length> control-height: 32px;
     out property <length> titlebar-height: 40px;
     // The boards size boxes by their content: 248 px of links, 8 px padding each side and the hairline.
     out property <length> sidebar-width: 248px + 2 * 8px + 1px;
@@ -93,6 +138,7 @@ export global Theme {
     out property <duration> d-bar: reduced-motion ? 0ms : 300ms;
     out property <duration> d-pop: reduced-motion ? 0ms : 150ms;
     out property <duration> d-overlay: reduced-motion ? 0ms : 200ms;
+    out property <duration> d-drawer: reduced-motion ? 0ms : 260ms;
     // Time that looping animations (shimmer, pulse, spinner) read.
     out property <duration> clock: animation-tick();
 }

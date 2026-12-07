@@ -336,16 +336,51 @@ export component ModalHost inherits OverlayFrame {
     dismiss => { Ov.modal = ""; }
 }
 
-// Text confirm: title, body and a cancel / confirm pair, all set through Ov.modal-*.
-export component ConfirmModal inherits VerticalLayout {
-    spacing: 14px;
-    Text { text: Ov.modal-title; color: Theme.text; font-size: Theme.font-lg + 2px; font-weight: 600; overflow: elide; }
-    Text { text: Ov.modal-body; color: Theme.text-secondary; font-size: Theme.font-md; wrap: word-wrap; }
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: end;
-        Btn { label: Ov.modal-cancel; clicked => { Ov.modal = ""; } }
-        Btn { label: Ov.modal-confirm; kind: Ov.modal-danger ? 2 : 1; clicked => { Ov.modal = ""; Ov.modal-accept(); } }
+// Text confirm: title, body and a cancel / confirm pair, all set through Ov.modal-*. A dangerous confirm gets an icon
+// tile and the solid red button. The confirm button holds the focus, so Enter confirms; Esc cancels.
+export component ConfirmModal inherits FocusScope {
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            Ov.modal = "";
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 12px;
+            if Ov.modal-danger: VerticalLayout {
+                alignment: start;
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 9px;
+                    background: Theme.danger-tint;
+                    Icon { source: Icons.trash; width: 17px; height: 17px; tint: Theme.danger; }
+                }
+            }
+            VerticalLayout {
+                spacing: 4px;
+                alignment: start;
+                horizontal-stretch: 1;
+                Text { text: Ov.modal-title; color: Theme.text; font-size: Theme.font-lg; font-weight: 600; wrap: word-wrap; }
+                Text { text: Ov.modal-body; color: Theme.muted; font-size: 12.5px; wrap: word-wrap; }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn { label: Ov.modal-cancel; kind: 4; clicked => { Ov.modal = ""; } }
+            Btn {
+                label: Ov.modal-confirm;
+                kind: Ov.modal-danger ? 5 : 1;
+                init => { self.grab-focus(); }
+                clicked => { Ov.modal = ""; Ov.modal-accept(); }
+            }
+        }
     }
 }
 
