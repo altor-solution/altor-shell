@@ -70,8 +70,8 @@ export component ScrollThumb inherits Rectangle {
     Rectangle {
         height: max(20px, root.viewport * (root.viewport / max(1px, root.content)));
         y: (root.viewport - self.height) * clamp(root.offset / max(1px, root.content - root.viewport), 0.0, 1.0);
-        border-radius: 4px;
-        background: Theme.faint.with-alpha(0.5);
+        border-radius: Theme.dark ? 0px : 4px;
+        background: Theme.scrollbar-thumb;
     }
 }
 
@@ -80,7 +80,7 @@ export component IconButton inherits Rectangle {
     in property <bool> pressed-look;
     in property <length> size: 28px;
     in property <length> icon-size: 15px;
-    in property <length> radius: Theme.radius-btn;
+    in property <length> radius: Theme.radius-control;
     // Icon colour at rest; hover shows it in the text colour.
     in property <brush> tint: Theme.text-secondary;
     callback clicked;

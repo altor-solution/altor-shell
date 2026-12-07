@@ -15,7 +15,7 @@ export global ToneColor {
 }
 
 // Flat Fluent button. kind: 0 secondary, 1 primary (accent, one per area), 2 and 3 danger (red text, no box),
-// 4 ghost (a fill only on hover), 5 danger-solid (the confirm of a destructive dialog). Sizes: small 28, default 32,
+// 4 ghost (a fill only on hover), 5 danger-solid (the confirm of a destructive dialog). Sizes: small 26, default 30,
 // large 36. With no label it is a square icon button.
 export component Btn inherits Rectangle {
     in property <string> label;
@@ -41,7 +41,7 @@ export component Btn inherits Rectangle {
         : kind == 5 ? Theme.btn-on-danger-solid
         : kind == 2 || kind == 3 ? Theme.danger
         : down ? Theme.btn-text-pressed : Theme.text;
-    height: small ? 28px : large ? 36px : Theme.control-height;
+    height: small ? 26px : large ? 36px : Theme.control-height;
     width: label == "" && hint == "" ? self.height : row.preferred-width;
     border-top-left-radius: square-left ? 0px : r;
     border-bottom-left-radius: square-left ? 0px : r;
@@ -68,6 +68,13 @@ export component Btn inherits Rectangle {
         border-width: 2px;
         border-color: Theme.focus-stroke;
     }
+    if kind == 1 && enabled && !down: Rectangle {
+        x: 1px;
+        y: parent.height - 2px;
+        width: parent.width - 2px;
+        height: 1px;
+        background: Theme.btn-primary-edge;
+    }
     row := HorizontalLayout {
         padding-left: label == "" ? 0px : small ? 10px : large ? 16px : 12px;
         padding-right: label == "" && hint == "" ? 0px : small ? 10px : large ? 16px : 12px;
@@ -77,7 +84,7 @@ export component Btn inherits Rectangle {
         if label != "": Text {
             text: root.label;
             color: root.ink;
-            font-size: small ? 12px : large ? 14px : 13px;
+            font-size: small ? 12px : large ? 14px : 12.5px;
             font-weight: kind == 1 || kind == 5 ? 600 : 400;
             vertical-alignment: center;
         }
@@ -164,20 +171,20 @@ export component Spinner inherits Rectangle {
 export component Sw inherits Rectangle {
     in-out property <bool> on;
     callback toggled(bool);
-    width: 32px;
-    height: 17px;
-    border-radius: 9px;
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
     border-width: 1px;
     background: on ? Theme.accent : Theme.text.with-alpha(0.16);
     border-color: on ? Theme.accent : Theme.text.with-alpha(0.30);
     animate background { duration: Theme.d-hover; }
     Rectangle {
         y: (root.height - self.height) / 2 - 1px;
-        x: root.on ? 17px : 2px;
-        width: 11px;
-        height: 11px;
-        border-radius: 6px;
-        background: root.on ? Theme.on-accent : Theme.text-secondary;
+        x: root.on ? 19px : 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: root.on ? Theme.on-accent : Theme.text;
         animate x { duration: Theme.d-hover + 40ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     }
     TouchArea { mouse-cursor: pointer; clicked => { root.on = !root.on; root.toggled(root.on); } }
@@ -374,7 +381,7 @@ export component NavLink inherits Rectangle {
         padding-top: 7px;
         padding-bottom: 7px;
         spacing: 10px;
-        IconSlot { source: root.icon; size: 15px; tint: root.icon-tint; }
+        IconSlot { source: root.icon; size: 17px; tint: root.icon-tint; }
         Text { text: root.text; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
         if count != "": Text { text: root.count; color: count-ok ? Theme.ok : Theme.faint; font-size: 11px; vertical-alignment: center; }
     }
@@ -444,9 +451,9 @@ export component SessionRow inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
-                Text { text: root.name; color: Theme.text; font-size: Theme.font-md; font-weight: root.active ? 600 : 400; overflow: elide; }
+                Text { text: root.name; color: root.active ? Theme.text : Theme.text-nav; font-size: Theme.font-md; font-weight: root.active ? 600 : 400; overflow: elide; }
                 if status-text != "": Text { text: root.status-text; color: root.status == Tone.neutral ? Theme.dim : ToneColor.ink(root.status); font-size: 11px; overflow: elide; }
-                if status-text == "" && sub != "": Text { text: root.sub; color: Theme.dim; font-size: 11px; font-family: Theme.mono; overflow: elide; }
+                if status-text == "" && sub != "": Text { text: root.sub; color: Theme.dim; font-size: 12px; font-family: Theme.mono; overflow: elide; }
             }
             if meta != "": Text { text: root.meta; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
             if meta == "" && meta-icon.width > 0: IconSlot { source: root.meta-icon; size: 13px; tint: Theme.dim; }
@@ -485,7 +492,7 @@ export component BucketHead inherits Rectangle {
             height: 21px;
             Icon { source: Icons.hash; width: 14px; height: 14px; tint: root.tint; }
         }
-        Text { text: root.name; color: Theme.bucket; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
+        Text { text: root.name; color: Theme.bucket; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
         Rectangle {
             width: 12px;
             Chev { open: root.open; y: (parent.height - self.height) / 2; }
@@ -511,7 +518,7 @@ export component SectionHead inherits Rectangle {
         padding-bottom: 4px;
         spacing: 6px;
         if root.icon.width > 0: IconSlot { source: root.icon; size: 14px; tint: root.icon-tint; }
-        Text { text: root.title; color: Theme.muted; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
+        Text { text: root.title; color: Theme.muted; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
         Text { text: root.summary; color: Theme.faint; font-size: 11.5px; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
         if show-add: IconButton { size: 22px; icon-size: 13px; icon: Icons.plus; radius: 5px; clicked => { root.add(); } }
     }
@@ -537,7 +544,7 @@ export component StatCard inherits Rectangle {
     }
 }
 
-// Segmented control. `current` follows the user's pick. Flat: the picked item gets a soft fill and a short accent bar.
+// Segmented control. `current` follows the user's pick: the picked item gets an accent tint, border and text.
 export component Seg inherits Rectangle {
     in property <[string]> items;
     // Optional icon before each item's text, by index.
@@ -545,14 +552,14 @@ export component Seg inherits Rectangle {
     in-out property <int> current;
     in property <bool> compact;
     callback selected(int);
-    height: (compact ? 24px : 28px) + 4px + 2px;
+    height: compact ? 28px : 32px;
     // Spans the width it is given, items sharing it equally (editor panels); otherwise as wide as its items.
     in property <bool> fill;
     min-width: row.min-width;
     preferred-width: row.preferred-width;
     max-width: fill ? 100000px : row.preferred-width;
     horizontal-stretch: fill ? 1 : 0;
-    border-radius: 5px;
+    border-radius: 8px;
     border-width: 1px;
     border-color: Theme.input-border;
     background: Theme.seg-track;
@@ -562,8 +569,10 @@ export component Seg inherits Rectangle {
         for item[i] in root.items: Rectangle {
             min-width: content.preferred-width + 20px;
             horizontal-stretch: root.fill ? 1 : 0;
-            border-radius: Theme.radius-btn;
-            background: i == root.current ? Theme.seg-on : ta.has-hover ? Theme.seg-hover : transparent;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: i == root.current ? Theme.accent.with-alpha(0.45) : transparent;
+            background: i == root.current ? Theme.accent.with-alpha(0.16) : ta.has-hover ? Theme.seg-hover : transparent;
             animate background { duration: Theme.d-hover; }
             content := HorizontalLayout {
                 alignment: center;
@@ -571,23 +580,15 @@ export component Seg inherits Rectangle {
                 if root.icons[i].width > 0: IconSlot {
                     source: root.icons[i];
                     size: 13px;
-                    tint: i == root.current || ta.has-hover ? Theme.text : Theme.muted;
+                    tint: i == root.current ? Theme.accent : ta.has-hover ? Theme.text : Theme.muted;
                 }
                 Text {
                     text: item;
-                    color: i == root.current || ta.has-hover ? Theme.text : Theme.muted;
-                    font-size: 12.5px;
+                    color: i == root.current ? Theme.accent : ta.has-hover ? Theme.text : Theme.muted;
+                    font-size: 12px;
                     font-weight: i == root.current ? 600 : 400;
                     vertical-alignment: center;
                 }
-            }
-            if i == root.current: Rectangle {
-                x: (parent.width - self.width) / 2;
-                y: parent.height - self.height - 3px;
-                width: 16px;
-                height: 3px;
-                border-radius: 1.5px;
-                background: Theme.accent;
             }
             ta := TouchArea { mouse-cursor: pointer; clicked => { root.current = i; root.selected(i); } }
         }

@@ -40,6 +40,10 @@ fn apply_theme(ui: &App, mode: ThemeMode) {
     let t = ui.global::<Theme>();
     t.set_dark(mode == ThemeMode::Dark);
     t.set_sans(font::SANS.into());
+    // Windows 11 ships Cascadia Mono; its heavier strokes read better at 12px than the bundled fallback.
+    if cfg!(windows) && std::path::Path::new(r"C:\Windows\Fonts\CascadiaMono.ttf").exists() {
+        t.set_mono("Cascadia Mono".into());
+    }
 }
 
 /// The colour scheme `choice` asks for; System reads the OS's (dark when it cannot tell).

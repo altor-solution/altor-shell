@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Btn, Badge, StatusDot, Tone, ToneColor, Seg, Panel, Note, Field, Sw } from "controls.slint";
-import { Icon, Icons } from "primitives.slint";
+import { Icon, Icons, ScrollThumb } from "primitives.slint";
 import { Ov } from "state.slint";
 
 // One rule of the table. `kind` is "L", "R" or "D"; `tone` colours the status dot and text.
@@ -293,7 +293,7 @@ export component ForwardsPage inherits Rectangle {
                 Text {
                     text: "Port Forwarding";
                     color: Theme.text;
-                    font-size: 22px;
+                    font-size: Theme.font-xl;
                     font-weight: 600;
                     vertical-alignment: center;
                 }
@@ -308,9 +308,18 @@ export component ForwardsPage inherits Rectangle {
                     clicked => { ForwardsBridge.new-rule(); }
                 }
             }
-            Flickable {
+            fl := Flickable {
                 vertical-stretch: 1;
                 content-height: max(self.height, card.preferred-height);
+                // Drawn at the visible top so it stays put while the content scrolls.
+                ScrollThumb {
+                    x: fl.width - 8px;
+                    y: -fl.content-y;
+                    height: fl.height;
+                    viewport: fl.height;
+                    content: fl.content-height;
+                    offset: -fl.content-y;
+                }
                 card := Rectangle {
                     y: 0px;
                     width: parent.width;
