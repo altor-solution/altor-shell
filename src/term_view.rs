@@ -19,6 +19,9 @@ const SCROLLBAR_W: f32 = 8.0;
 const TERM_BG: Rgb = [DARK.code_bg.r, DARK.code_bg.g, DARK.code_bg.b];
 const CURSOR: Rgb = [0xcc, 0xcc, 0xcc];
 const SELECTION: Rgb = [DARK.selection.r, DARK.selection.g, DARK.selection.b];
+/// Composition text: warn underline over a warn tint.
+const PREEDIT_LINE: Rgb = [DARK.warn.r, DARK.warn.g, DARK.warn.b];
+const PREEDIT_TINT: Rgb = [DARK.warn_tint.r, DARK.warn_tint.g, DARK.warn_tint.b];
 
 pub const SHIFT: i32 = 1;
 pub const CTRL: i32 = 2;
@@ -102,6 +105,32 @@ pub fn key_bytes(text: &str, mods: i32) -> Option<Vec<u8>> {
             out
         }
     })
+}
+
+/// True for a key press that types text by itself (no Ctrl, Alt or Cmd; not Enter, Backspace, Tab, Escape, arrows or
+/// function keys): what the hidden text field receives so the input method can compose it.
+pub fn is_plain_text(text: &str, mods: i32) -> bool {
+    let Some(c) = text.chars().next() else { return false };
+    mods & (CTRL | ALT | CMD) == 0 && !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c)
+}
+
+/// Cells one character of composition text takes: none for a combining mark, two for an East Asian wide character.
+fn cell_width(c: char) -> usize {
+    if c.combining_class() != 0 {
+        return 0;
+    }
+    let wide = matches!(c as u32,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD);
+    if wide { 2 } else { 1 }
+}
+
+/// Where composition text sits on the cursor's line: at the cursor, moved left as far as needed to stay on screen.
+/// Returns the first column and the width in cells.
+fn preedit_span(text: &str, cursor_col: usize, cols: usize) -> (usize, usize) {
+    let width: usize = text.chars().map(cell_width).sum();
+    (cursor_col.min(cols.saturating_sub(width)), width)
 }
 
 fn trim_lines(s: &str) -> String {
@@ -191,6 +220,11 @@ pub struct TermView {
     image: Image,
     image_dirty: bool,
     last_push: Instant,
+    /// Input-method composition not yet committed, and its caret (byte range; `None` hides the caret).
+    preedit: String,
+    preedit_caret: Option<(usize, usize)>,
+    /// Where composition is drawn: the last cursor position the grid showed (programs hide the cursor at times).
+    ime_at: CursorPos,
 }
 
 impl TermView {
@@ -220,6 +254,9 @@ impl TermView {
             image: Image::default(),
             image_dirty: false,
             last_push: Instant::now(),
+            preedit: String::new(),
+            preedit_caret: None,
+            ime_at: CursorPos { row: 0, col: 0 },
         };
         v.metrics();
         v
@@ -332,17 +369,33 @@ impl TermView {
             self.hashes = vec![0; grid.rows];
             self.canvas.fill_rect(0, 0, w, h, TERM_BG);
         }
+        if let Some(c) = grid.cursor {
+            self.ime_at = c;
+        }
+        // The row under the composition repaints whenever the composition changes.
+        let overlay = (!self.preedit.is_empty()).then_some(self.ime_at.row);
+        let mut preedit_hash = 0xcbf29ce484222325u64;
+        for ch in self.preedit.chars() {
+            fnv(&mut preedit_hash, ch as u64);
+        }
+        fnv(&mut preedit_hash, self.preedit_caret.map_or(u64::MAX, |(a, b)| (a as u64) << 32 | b as u64));
         for r in 0..grid.rows.min(self.rows) {
             let sel = grid.selection.and_then(|s| {
                 (r >= s.start.row && r <= s.end.row).then(|| (if r == s.start.row { s.start.col } else { 0 }, if r == s.end.row { s.end.col } else { grid.cols - 1 }))
             });
             let cur = grid.cursor.filter(|c| c.row == r).map(|c| c.col);
-            let hash = row_hash(&grid, r, sel, cur);
+            let mut hash = row_hash(&grid, r, sel, cur);
+            if overlay == Some(r) {
+                fnv(&mut hash, preedit_hash);
+            }
             if !self.force && self.hashes[r] == hash {
                 continue;
             }
             self.hashes[r] = hash;
             self.paint_row(&grid, r, sel, cur);
+            if overlay == Some(r) {
+                self.paint_preedit();
+            }
         }
         let (history, offset) = self.term.as_ref().map_or((0, 0), |t| (t.history_size(), t.display_offset()));
         if self.scrollbar != (history, offset) {
@@ -414,6 +467,82 @@ impl TermView {
                 self.canvas.fill_rect(x, y + base + 2, cw * span, (scale.round() as i32).max(1), fg);
             }
         }
+    }
+
+    /// The composition over the cells from the cursor on: warn-tinted and underlined, the active clause underlined
+    /// twice as thick, the caret where the input method puts it. Drawn on the canvas only; the grid never sees it.
+    fn paint_preedit(&mut self) {
+        let sb_w = (SCROLLBAR_W * self.scale).round() as i32;
+        let (cw, rh, base, scale) = (self.cw, self.rh, self.base, self.scale);
+        let (start, width) = preedit_span(&self.preedit, self.ime_at.col, self.cols);
+        let y = self.pad_y + self.ime_at.row as i32 * rh;
+        let x0 = self.pad_x + start as i32 * cw;
+        let span_w = width as i32 * cw;
+        let line = (scale.round() as i32).max(1);
+        let under = y + base + (3.0 * scale).round() as i32;
+        let fg = rgb(TermColors::default().fg);
+        self.canvas.set_clip(Some([0, y, self.canvas.w as i32 - sb_w, y + rh]));
+        self.canvas.fill_rect(x0, y, span_w, rh, TERM_BG);
+        self.canvas.blend_rect(x0, y, span_w, rh, PREEDIT_TINT, DARK.warn_tint.a);
+        self.canvas.fill_rect(x0, under, span_w, line, PREEDIT_LINE);
+        let (a, b) = self.preedit_caret.unwrap_or((usize::MAX, usize::MAX));
+        let text = std::mem::take(&mut self.preedit);
+        let (mut x, mut caret_x) = (x0, None);
+        for (i, ch) in text.char_indices() {
+            if i == a {
+                caret_x = Some(x);
+            }
+            let w = cell_width(ch) as i32 * cw;
+            if a < b && (a..b).contains(&i) {
+                self.canvas.fill_rect(x, under, w, 2 * line, PREEDIT_LINE);
+            }
+            if let Some(g) = self.font.glyph(ch, 0) {
+                self.canvas.draw_glyph(&g, x, y + base, fg);
+            }
+            x += w;
+        }
+        match caret_x {
+            Some(cx) => self.canvas.fill_rect(cx, y, line, rh, fg),
+            // A caret after the text shows as the terminal's own block cursor.
+            None if a == text.len() => self.canvas.fill_rect(x, y, cw, rh, CURSOR),
+            None => {}
+        }
+        self.preedit = text;
+        self.canvas.set_clip(None);
+    }
+
+    /// Composition text from the input method; `caret` is a byte range in it (an active clause when not empty),
+    /// `None` hides the caret. Only drawn: nothing reaches the shell until `ime_commit`.
+    pub fn ime_preedit(&mut self, text: &str, caret: Option<(usize, usize)>) {
+        if self.preedit == text && self.preedit_caret == caret {
+            return;
+        }
+        self.preedit.replace_range(.., text);
+        self.preedit_caret = caret;
+        if self.grid.is_some() {
+            self.paint();
+        }
+    }
+
+    /// Text the input method committed: the composition ends and the text goes to the shell as typed.
+    pub fn ime_commit(&mut self, text: &str) {
+        self.ime_preedit("", None);
+        if !text.is_empty() {
+            self.send(text.as_bytes());
+        }
+    }
+
+    /// Where the input method composes, in physical window pixels: the composition's cells (the cursor cell when
+    /// nothing is composed) offset by the surface's logical `origin` in the window. The OS places its candidate
+    /// window against this rectangle. Returns x, y, width, height.
+    pub fn ime_cursor_rect(&self, origin_x: f32, origin_y: f32) -> [f32; 4] {
+        let (start, width) = preedit_span(&self.preedit, self.ime_at.col, self.cols);
+        [
+            origin_x * self.scale + (self.pad_x + start as i32 * self.cw) as f32,
+            origin_y * self.scale + (self.pad_y + self.ime_at.row as i32 * self.rh) as f32,
+            (self.cw * width.max(1) as i32) as f32,
+            self.rh as f32,
+        ]
     }
 
     fn cell_at(&self, x: f32, y: f32) -> CursorPos {
@@ -551,10 +680,84 @@ fn read_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// A view whose terminal runs over an in-memory transport instead of a shell: the returned buffer collects every byte
+/// sent to the "shell", the sender feeds it output.
+#[cfg(test)]
+pub(crate) fn view_on_wire() -> (TermView, Rc<std::cell::RefCell<Vec<u8>>>, std::sync::mpsc::Sender<altor_shell_core::term::PtyEvent>) {
+    use altor_shell_core::term::Transport;
+
+    struct Wire(Rc<std::cell::RefCell<Vec<u8>>>);
+    impl Transport for Wire {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(())
+        }
+        fn resize(&mut self, _: u16, _: u16) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn close(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut v = TermView::new(Fonts::load());
+    v.resize(800.0, 400.0, 1.0);
+    let sent = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    v.term = Some(Terminal::with_transport(Box::new(Wire(sent.clone())), rx, v.cols as u16, v.rows as u16));
+    v.tick();
+    (v, sent, tx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use altor_shell_core::term::PtyEvent;
     use altor_shell_core::theme::Rgba;
+
+    #[test]
+    fn composing_sends_nothing_and_the_commit_reaches_the_shell_once() {
+        let (mut v, sent, _tx) = view_on_wire();
+        v.ime_preedit("Tiê", Some((4, 4)));
+        v.ime_preedit("Tiế", Some((5, 5)));
+        assert!(sent.borrow().is_empty(), "composition must not reach the shell");
+        v.ime_commit("Tiếng");
+        assert_eq!(String::from_utf8_lossy(&sent.borrow()), "Tiếng");
+        assert!(v.preedit.is_empty(), "the commit ends the composition");
+    }
+
+    #[test]
+    fn the_candidate_window_is_anchored_at_the_cursor_cell_in_window_pixels() {
+        let (mut v, _sent, tx) = view_on_wire();
+        v.resize(800.0, 400.0, 2.0);
+        tx.send(PtyEvent::Data(b"ab\r\ncd".to_vec())).unwrap();
+        v.tick();
+        let (cw, rh) = (v.cw as f32, v.rh as f32);
+        let (px, py) = (v.pad_x as f32, v.pad_y as f32);
+        // Cursor after "cd": row 1, column 2. The surface sits at (100, 40) logical in the window, scale 2.
+        assert_eq!(v.ime_cursor_rect(100.0, 40.0), [200.0 + px + 2.0 * cw, 80.0 + py + rh, cw, rh]);
+        // While composing, the rectangle covers the composition: three wide characters take six cells.
+        v.ime_preedit("日本語", None);
+        assert_eq!(v.ime_cursor_rect(0.0, 0.0)[2], 6.0 * cw);
+    }
+
+    #[test]
+    fn composition_stays_on_screen_and_counts_wide_and_combining_characters() {
+        assert_eq!(preedit_span("日本語", 2, 80), (2, 6));
+        assert_eq!(preedit_span("hoà", 78, 80), (77, 3), "shifted left so the last character stays visible");
+        assert_eq!(preedit_span("e\u{302}", 5, 80), (5, 1), "a combining mark takes no cell");
+    }
+
+    #[test]
+    fn the_hidden_text_field_gets_typed_text_and_the_shell_gets_editing_keys() {
+        assert!(is_plain_text("a", 0));
+        assert!(is_plain_text("ê", SHIFT));
+        assert!(!is_plain_text("\u{8}", 0), "Backspace goes straight to the shell");
+        assert!(!is_plain_text("\n", 0), "Enter goes straight to the shell");
+        assert!(!is_plain_text("\u{F700}", 0), "arrows go straight to the shell");
+        assert!(!is_plain_text("c", CTRL), "Ctrl chords go straight to the shell");
+        assert!(!is_plain_text("", 0));
+    }
 
     #[test]
     fn arrows_and_editing_keys_become_the_escape_sequences_a_shell_reads() {

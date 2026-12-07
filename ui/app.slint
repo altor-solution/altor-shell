@@ -1,6 +1,6 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { TerminalSurface } from "terminal.slint";
+import { TerminalSurface, ImeArea } from "terminal.slint";
 export { Theme }
 
 export component App inherits Window {
@@ -21,6 +21,15 @@ export component App inherits Window {
     callback term-pointer <=> term.pointer;
     callback term-wheel <=> term.wheel;
     callback term-resized <=> term.resized;
+    // Input method routing (see TerminalSurface.ime-textinput).
+    in property <bool> ime-textinput;
+    in property <ImeArea> term-ime-area;
+    out property <length> term-x: term.origin-x;
+    out property <length> term-y: term.origin-y;
+    callback term-focus-changed <=> term.focus-changed;
+    callback term-capture-key <=> term.capture-key;
+    callback term-ime-preedit <=> term.ime-preedit;
+    callback term-ime-commit <=> term.ime-commit;
 
     // Std widgets (scrollbars, list) follow the app's own light/dark switch.
     property <bool> dark: Theme.dark;
@@ -33,5 +42,7 @@ export component App inherits Window {
         height: parent.height;
         frame: root.term-frame;
         apple: root.apple;
+        ime-textinput: root.ime-textinput;
+        ime-area: root.term-ime-area;
     }
 }
