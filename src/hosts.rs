@@ -94,6 +94,81 @@ fn address_line(h: &HostRec) -> String {
     if h.user.is_empty() { format!("{}{port}", h.address) } else { format!("{}@{}{port}", h.user, h.address) }
 }
 
+/// The command that opens the same session from a shell.
+fn ssh_command(user: &str, address: &str, port: u16) -> String {
+    let target = if user.is_empty() { address.to_string() } else { format!("{user}@{address}") };
+    if port == DEFAULT_PORT { format!("ssh {target}") } else { format!("ssh -p {port} {target}") }
+}
+
+/// The parts of an SSH target pasted as one string.
+#[derive(Debug, PartialEq)]
+struct TargetParts {
+    user: Option<String>,
+    host: String,
+    port: u16,
+}
+
+/// Splits a pasted `[user@]host[:port]` (IPv6 in brackets when a port follows) into its parts, the port defaulting
+/// to 22. `None` when the text is not a target, or is a bare host with nothing to split out: it then stays in the
+/// part it was pasted into.
+fn split_target(text: &str) -> Option<TargetParts> {
+    let text = text.trim();
+    let (user, rest) = match text.rsplit_once('@') {
+        Some((user, rest)) => (Some(user).filter(|u| !u.is_empty()), rest),
+        None => (None, text),
+    };
+    let has_port = match rest.strip_prefix('[') {
+        Some(inner) => inner.contains("]:"),
+        None => rest.matches(':').count() == 1,
+    };
+    if !text.contains('@') && !has_port {
+        return None;
+    }
+    // Host and port follow quick connect's rules; it needs a user, so one stands in when the text has none.
+    let parsed = parse_quick_connect(&format!("{}@{rest}", user.unwrap_or("-"))).ok()?;
+    Some(TargetParts { user: user.map(str::to_string), host: parsed.host, port: parsed.port })
+}
+
+/// How the editor names a stored system id; empty while none was detected.
+fn os_name(os: &str) -> String {
+    match os.to_ascii_lowercase().as_str() {
+        "ubuntu" => "Ubuntu".into(),
+        "debian" => "Debian".into(),
+        "alpine" => "Alpine".into(),
+        "centos" => "CentOS".into(),
+        "fedora" => "Fedora".into(),
+        "arch" => "Arch Linux".into(),
+        "rhel" => "RHEL".into(),
+        "macos" => "macOS".into(),
+        "linux" => "Linux".into(),
+        // Any other os-release id, as detected.
+        _ => os.to_string(),
+    }
+}
+
+/// The editor header's sub-line after the status: the system and the open sessions, each left out when unknown or
+/// none.
+fn editor_detail(os: &str, sessions: usize) -> String {
+    let mut parts = Vec::new();
+    let name = os_name(os);
+    if !name.is_empty() {
+        parts.push(name);
+    }
+    if sessions > 0 {
+        parts.push(format!("{sessions} session{}", if sessions == 1 { "" } else { "s" }));
+    }
+    parts.join(" · ")
+}
+
+/// A host's tab state as the editor header words it.
+fn editor_status(status: Option<Status>) -> (Tone, &'static str) {
+    match status {
+        Some(Status::Running) => (Tone::Ok, "Connected"),
+        Some(Status::Exited) | None => (Tone::Neutral, "Not connected"),
+        other => status_look(other),
+    }
+}
+
 /// Case-insensitive match of a search text against label, address and user; an empty text matches everything.
 fn matches(h: &HostRec, query: &str) -> bool {
     let q = query.trim().to_lowercase();
@@ -331,7 +406,8 @@ fn rebuild(ctx: &Rc<AppCtx>) {
         return;
     };
 
-    let (query, selected, collapsed) = with_state(|s| (s.search.trim().to_string(), s.selected.clone(), s.collapsed.clone()));
+    let (query, selected, collapsed, editor_group) =
+        with_state(|s| (s.search.trim().to_string(), s.selected.clone(), s.collapsed.clone(), s.editor_group.clone()));
     let filtering = !query.is_empty();
     let editor_open = bridge.get_ed_open();
     let status: HashMap<&str, Status> = live.iter().map(|(id, st, _)| (id.as_str(), *st)).collect();
@@ -342,6 +418,21 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     let order = tree.order();
     let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
     let tint_of: HashMap<usize, usize> = order.iter().enumerate().map(|(pos, &(_, i))| (i, pos % GROUP_TINTS)).collect();
+
+    // Editor header and group icon, which follow the host's tabs and the group list.
+    if editor_open {
+        if let Some(h) = selected.as_deref().and_then(|id| hosts.iter().find(|h| h.id == id)) {
+            let (monogram, tint) = avatar(&h.os, &h.label);
+            let (tone, text) = editor_status(status.get(h.id.as_str()).copied());
+            bridge.set_ed_monogram(monogram.into());
+            bridge.set_ed_tint(tint);
+            bridge.set_ed_status(tone);
+            bridge.set_ed_status_text(text.into());
+            bridge.set_ed_detail(editor_detail(&h.os, tab_count.get(h.id.as_str()).copied().unwrap_or(0)).into());
+        }
+        let group_tint = editor_group.as_deref().and_then(|g| groups.iter().position(|x| x.id == g)).map_or(-1, |i| tint_of[&i] as i32);
+        bridge.set_ed_group_tint(group_tint);
+    }
 
     let card = |h: &HostRec| {
         let (monogram, tint) = avatar(&h.os, &h.label);
@@ -387,7 +478,7 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     bridge.set_sections(ModelRc::new(VecModel::from(sections)));
     bridge.set_empty_text(
         if hosts.is_empty() {
-            "No hosts yet. Add one with + New host.".to_string()
+            "No hosts yet. Add one with New host.".to_string()
         } else if shown == 0 {
             format!("No host matches \"{query}\".")
         } else {
@@ -531,13 +622,16 @@ fn open_editor_new(ctx: &Rc<AppCtx>, group: Option<String>) {
     b.set_ed_new(true);
     b.set_ed_label("".into());
     b.set_ed_address("".into());
-    b.set_ed_port(DEFAULT_PORT.to_string().into());
+    // Left empty so the SSH target shows its placeholder; an empty port saves as the default.
+    b.set_ed_port("".into());
     b.set_ed_user("".into());
     b.set_ed_password("".into());
+    b.set_ed_ask(false);
     b.set_ed_auth(0);
     b.set_ed_key_name("No key selected".into());
     b.set_ed_error("".into());
     b.set_ed_group_name(group_name(ctx, group.as_deref()).into());
+    mark_clean(&b);
     b.set_ed_open(true);
     reveal(ctx);
     rebuild(ctx);
@@ -577,12 +671,21 @@ fn open_editor(ctx: &Rc<AppCtx>, id: &str) {
         AuthMethod::Key => 1,
         AuthMethod::KeyboardInteractive => 2,
     });
+    // A password host with no stored password is asked for it on every connect.
+    b.set_ed_ask(h.auth == AuthMethod::Password && h.password.is_empty());
     b.set_ed_key_name(key_name.into());
     b.set_ed_error("".into());
     b.set_ed_group_name(group_name(ctx, h.group_id.as_deref()).into());
+    mark_clean(&b);
     b.set_ed_open(true);
     reveal(ctx);
     rebuild(ctx);
+}
+
+/// The fields as loaded are the saved state: the "Unsaved" mark and Discard work from here.
+fn mark_clean(b: &HostsBridge<'_>) {
+    b.set_ed_baseline(b.get_ed_sig());
+    b.set_ed_password_edited(false);
 }
 
 fn close_editor(ctx: &Rc<AppCtx>) {
@@ -598,7 +701,8 @@ fn close_editor(ctx: &Rc<AppCtx>) {
 fn save_editor(ctx: &Rc<AppCtx>) -> Result<String, String> {
     let ui = ctx.app.upgrade().ok_or("window closed")?;
     let b = ui.global::<HostsBridge>();
-    let address = b.get_ed_address().trim().to_string();
+    // An IPv6 address typed in brackets (as it is written before a port) is stored bare.
+    let address = b.get_ed_address().trim().trim_start_matches('[').trim_end_matches(']').to_string();
     let user = b.get_ed_user().trim().to_string();
     if address.is_empty() {
         return Err("Address is required.".into());
@@ -621,7 +725,7 @@ fn save_editor(ctx: &Rc<AppCtx>) -> Result<String, String> {
         2 => AuthMethod::KeyboardInteractive,
         _ => AuthMethod::Password,
     };
-    let password = if auth == AuthMethod::Password { b.get_ed_password().to_string() } else { String::new() };
+    let password = if auth == AuthMethod::Password && !b.get_ed_ask() { b.get_ed_password().to_string() } else { String::new() };
     let (selected, group, editor_key) = with_state(|s| (s.selected.clone(), s.editor_group.clone(), s.editor_key.clone()));
     let key_id = if auth == AuthMethod::Key { Some(editor_key.ok_or("Choose a key.")?) } else { None };
 
@@ -670,7 +774,9 @@ fn delete_host(ctx: &Rc<AppCtx>) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let Some(id) = with_state(|s| s.selected.clone()) else { return };
     let name = ui.global::<HostsBridge>().get_ed_label().to_string();
-    overlay::show_confirm(&ui, "Delete host", &format!("Delete \"{name}\"? This cannot be undone."), "Delete", "Cancel", true, {
+    let title = format!("Delete \u{201c}{name}\u{201d}?");
+    let body = "The host and its saved password are removed from the vault on every device. Open sessions stay connected.";
+    overlay::show_confirm(&ui, &title, body, "Delete host", "Cancel", true, {
         let ctx = ctx.clone();
         move || {
             let result = match ctx.vault.try_borrow_mut() {
@@ -719,6 +825,110 @@ fn connect(ctx: &Rc<AppCtx>, id: &str) {
     }
 }
 
+/// Fills the SSH target's parts from a whole target pasted into part `part` (0 user, 1 host, 2 port). A target without
+/// a user keeps the user already typed, unless it was pasted over the user part itself.
+fn paste_target(ctx: &Rc<AppCtx>, part: i32, text: &str) -> bool {
+    let Some(ui) = ctx.app.upgrade() else { return false };
+    let Some(target) = split_target(text) else { return false };
+    let b = ui.global::<HostsBridge>();
+    match target.user {
+        Some(user) => b.set_ed_user(user.into()),
+        None if part == 0 => b.set_ed_user("".into()),
+        None => {}
+    }
+    b.set_ed_address(target.host.into());
+    b.set_ed_port(target.port.to_string().into());
+    true
+}
+
+/// Menu row ids of the editor's ⋯ menu.
+const MENU_CONNECT: &str = "connect";
+const MENU_COPY: &str = "copy";
+const MENU_DUPLICATE: &str = "duplicate";
+const MENU_DELETE: &str = "delete";
+
+fn menu_row(id: &str, label: &str, danger: bool) -> MenuRow {
+    MenuRow { id: id.into(), label: label.into(), hint: "".into(), check: false, sep: false, danger, head: false }
+}
+
+fn menu_sep() -> MenuRow {
+    MenuRow { id: "".into(), label: "".into(), hint: "".into(), check: false, sep: true, danger: false, head: false }
+}
+
+/// The editor header's ⋯ menu; its actions work on the saved host.
+fn editor_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let rows = vec![
+        menu_row(MENU_CONNECT, "Connect in new tab", false),
+        menu_row(MENU_COPY, "Copy SSH command", false),
+        menu_row(MENU_DUPLICATE, "Duplicate host", false),
+        menu_sep(),
+        menu_row(MENU_DELETE, "Delete host…", true),
+    ];
+    ui.global::<Ov>().set_pop_w(240.0);
+    overlay::show_menu(&ui, Anchor { x, y, right: true }, rows, {
+        let ctx = ctx.clone();
+        move |id| {
+            let Some(host) = with_state(|s| s.selected.clone()) else { return };
+            match id.as_str() {
+                MENU_CONNECT => connect(&ctx, &host),
+                MENU_COPY => copy_ssh_command(&ctx, &host),
+                MENU_DUPLICATE => duplicate_host(&ctx, &host),
+                MENU_DELETE => delete_host(&ctx),
+                _ => {}
+            }
+        }
+    });
+}
+
+fn copy_ssh_command(ctx: &Rc<AppCtx>, id: &str) {
+    let Ok(Some((_, hosts))) = read_vault(ctx) else { return overlay::toast_error("Busy, try again.") };
+    let Some(h) = hosts.into_iter().find(|h| h.id == id) else { return };
+    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(ssh_command(&h.user, &h.address, h.port))) {
+        Ok(()) => overlay::toast("SSH command copied", None),
+        Err(_) => overlay::toast_error("Could not copy to the clipboard"),
+    }
+}
+
+/// Saves a copy of the host under "<label> copy" and opens it in the editor.
+fn duplicate_host(ctx: &Rc<AppCtx>, id: &str) {
+    let result: Result<String, String> = (|| {
+        let mut guard = ctx.vault.try_borrow_mut().map_err(|_| "Busy, try again.".to_string())?;
+        let vault = guard.as_mut().ok_or("The vault is locked.")?;
+        let Some(Item { data: ItemData::Host(h), .. }) = vault.get(id).map_err(|e| e.to_string())?.cloned() else {
+            return Err("The host no longer exists.".into());
+        };
+        let item = Item::new(ItemData::Host(Host { label: format!("{} copy", h.label), ..h }));
+        let new_id = item.id.clone();
+        vault.put(item).map_err(|e| e.to_string())?;
+        Ok(new_id)
+    })();
+    match result {
+        Ok(new_id) => {
+            ctx.notify_items_changed(std::slice::from_ref(&new_id));
+            open_editor(ctx, &new_id);
+        }
+        Err(e) => overlay::toast_error(&format!("Could not duplicate the host: {e}")),
+    }
+}
+
+/// Menu row ids of the New host split button's arrow.
+const NEW_HOST: &str = "host";
+const NEW_GROUP: &str = "group";
+
+fn new_host_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    ui.global::<Ov>().set_pop_w(220.0);
+    overlay::show_menu(&ui, Anchor { x, y, right: true }, vec![menu_row(NEW_HOST, "New host", false), menu_row(NEW_GROUP, "New group", false)], {
+        let ctx = ctx.clone();
+        move |id| match id.as_str() {
+            NEW_HOST => open_editor_new(&ctx, None),
+            NEW_GROUP => open_group_dialog(&ctx, None),
+            _ => {}
+        }
+    });
+}
+
 fn pick_group_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let Ok(Some((groups, _))) = read_vault(ctx) else { return };
@@ -739,6 +949,8 @@ fn pick_group_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
                 ui.global::<HostsBridge>().set_ed_group_name(group_name(&ctx, group.as_deref()).into());
             }
             with_state(|s| s.editor_group = group);
+            // The group icon takes the new group's tint.
+            rebuild(&ctx);
         }
     });
 }
@@ -948,28 +1160,49 @@ pub fn install(ctx: &Rc<AppCtx>) {
         }
     });
 
+    b.set_save_hint(if cfg!(target_os = "macos") { "\u{2318}S" } else { "Ctrl+S" }.into());
+    b.on_new_host_menu({
+        let ctx = ctx.clone();
+        move |x, y| new_host_menu(&ctx, x, y)
+    });
     b.on_ed_close({
         let ctx = ctx.clone();
         move || close_editor(&ctx)
     });
+    // After a save the fields are read back, so they show what was stored (a label filled in from the address, the
+    // default port) and count as unchanged.
     b.on_ed_save({
         let ctx = ctx.clone();
-        move || {
-            if let Err(e) = save_editor(&ctx) {
-                report_editor_error(&ctx, &e);
-            }
+        move || match save_editor(&ctx) {
+            Ok(id) => open_editor(&ctx, &id),
+            Err(e) => report_editor_error(&ctx, &e),
         }
     });
     b.on_ed_connect({
         let ctx = ctx.clone();
         move || match save_editor(&ctx) {
-            Ok(id) => connect(&ctx, &id),
+            Ok(id) => {
+                open_editor(&ctx, &id);
+                connect(&ctx, &id);
+            }
             Err(e) => report_editor_error(&ctx, &e),
         }
     });
-    b.on_ed_delete({
+    b.on_ed_discard({
         let ctx = ctx.clone();
-        move || delete_host(&ctx)
+        move || {
+            if let Some(id) = with_state(|s| s.selected.clone()) {
+                open_editor(&ctx, &id);
+            }
+        }
+    });
+    b.on_ed_menu({
+        let ctx = ctx.clone();
+        move |x, y| editor_menu(&ctx, x, y)
+    });
+    b.on_ed_target_paste({
+        let ctx = ctx.clone();
+        move |part, text| paste_target(&ctx, part, &text)
     });
     b.on_ed_pick_group({
         let ctx = ctx.clone();
@@ -1150,6 +1383,45 @@ mod tests {
         assert_eq!(address_line(&h), "ci@198.51.100.21");
         h.port = 2222;
         assert_eq!(address_line(&h), "ci@198.51.100.21:2222");
+    }
+
+    #[test]
+    fn a_pasted_target_splits_into_user_host_and_port() {
+        let parts = |user: Option<&str>, host: &str, port: u16| Some(TargetParts { user: user.map(str::to_string), host: host.into(), port });
+        assert_eq!(split_target("root@10.0.0.5:2222"), parts(Some("root"), "10.0.0.5", 2222));
+        assert_eq!(split_target("  deploy@example.com  "), parts(Some("deploy"), "example.com", 22));
+        assert_eq!(split_target("example.com:2200"), parts(None, "example.com", 2200));
+        assert_eq!(split_target("ops@[::1]:2222"), parts(Some("ops"), "::1", 2222));
+        assert_eq!(split_target("[fe80::1]:22"), parts(None, "fe80::1", 22));
+        assert_eq!(split_target("@host"), parts(None, "host", 22));
+    }
+
+    #[test]
+    fn text_with_nothing_to_split_or_a_bad_port_is_left_as_typed() {
+        assert_eq!(split_target("example.com"), None);
+        assert_eq!(split_target("fe80::1"), None);
+        assert_eq!(split_target("[::1]"), None);
+        assert_eq!(split_target("root@host:0"), None);
+        assert_eq!(split_target("root@host:99999"), None);
+        assert_eq!(split_target("root@host:ssh"), None);
+        assert_eq!(split_target("root@"), None);
+    }
+
+    #[test]
+    fn copied_ssh_command_names_the_port_only_when_it_is_not_the_default() {
+        assert_eq!(ssh_command("pi", "192.168.1.99", 22), "ssh pi@192.168.1.99");
+        assert_eq!(ssh_command("ci", "198.51.100.21", 2222), "ssh -p 2222 ci@198.51.100.21");
+        assert_eq!(ssh_command("", "nas", 22), "ssh nas");
+    }
+
+    #[test]
+    fn editor_sub_line_leaves_out_what_is_not_known() {
+        assert_eq!(editor_detail("debian", 1), "Debian · 1 session");
+        assert_eq!(editor_detail("", 3), "3 sessions");
+        assert_eq!(editor_detail("opensuse-leap", 0), "opensuse-leap");
+        assert_eq!(editor_detail("", 0), "");
+        assert_eq!(editor_status(Some(Status::Running)), (Tone::Ok, "Connected"));
+        assert_eq!(editor_status(None), (Tone::Neutral, "Not connected"));
     }
 
     #[test]

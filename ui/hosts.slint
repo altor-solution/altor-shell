@@ -1,6 +1,7 @@
 import { Theme } from "theme.slint";
-import { Icon, Icons, IconButton } from "primitives.slint";
-import { Btn, Badge, Field, Seg, Card, Panel, Note, StatCard, StatusDot, SessionRow, BucketHead, SectionHead, Tone } from "controls.slint";
+import { Icon, IconSlot, Icons, IconButton } from "primitives.slint";
+import { Btn, Badge, Field, Seg, Sw, Card, Note, StatCard, StatusDot, SessionRow, BucketHead, SectionHead, Tone, ToneColor } from "controls.slint";
+import { Ov } from "state.slint";
 
 // Host card on the Hosts page.
 export struct HostCard { id: string, name: string, sub: string, status-text: string, monogram: string, tint: int, status: Tone, selected: bool }
@@ -47,6 +48,9 @@ export global HostsBridge {
     callback new-group();
     callback edit-group(string);
     callback new-local();
+    // The arrow half of the New host split button: a menu with New host and New group, opened with (x, y) as its
+    // top-right corner.
+    callback new-host-menu(length, length);
 
     // Host editor.
     in-out property <bool> ed-open;
@@ -60,10 +64,34 @@ export global HostsBridge {
     in-out property <int> ed-auth;
     in property <string> ed-key-name;
     in property <string> ed-error;
+    // Password auth without a stored password: the password is asked on every connect.
+    in-out property <bool> ed-ask;
+    // Header of an existing host: avatar, tab status and the rest of the sub-line (system, sessions).
+    in property <string> ed-monogram;
+    in property <int> ed-tint;
+    in property <Tone> ed-status;
+    in property <string> ed-status-text;
+    in property <string> ed-detail;
+    // Tint of the chosen group's icon; -1 for no group.
+    in property <int> ed-group-tint: -1;
+    // Key-cap of the Save button ("Ctrl+S", "⌘S").
+    in property <string> save-hint;
+    // Unsaved changes: the fields differ from the snapshot Rust took when it loaded or saved them. The password is
+    // not part of the snapshot (no extra copy of it is kept); typing in it sets ed-password-edited instead.
+    out property <string> ed-sig: ed-label + "\n" + ed-user + "\n" + ed-address + "\n" + ed-port + "\n" + ed-auth + "\n" + ed-group-name + "\n" + ed-key-name + "\n" + (ed-ask ? "ask" : "");
+    in-out property <string> ed-baseline;
+    in-out property <bool> ed-password-edited;
+    out property <bool> ed-dirty: ed-sig != ed-baseline || ed-password-edited;
     callback ed-close();
     callback ed-save();
     callback ed-connect();
-    callback ed-delete();
+    // Reverts the fields to the saved host.
+    callback ed-discard();
+    // The header's ⋯ menu, opened with (x, y) as its top-right corner.
+    callback ed-menu(length, length);
+    // Text pasted into part 0 (user), 1 (host) or 2 (port) of the SSH target; true when it was a whole
+    // "user@host:port" and the parts were filled from it.
+    callback ed-target-paste(int, string) -> bool;
     callback ed-pick-group(length, length, length);
     callback ed-pick-key(length, length, length);
 
@@ -86,24 +114,30 @@ export global HostsBridge {
     callback side-click(string);
 }
 
-// Label above a box that opens a menu: the current value and a chevron.
+// Label above a box that opens a menu: an optional icon, the current value and a chevron.
 component PickBox inherits VerticalLayout {
     in property <string> label;
     in property <string> value;
     in property <bool> enabled: true;
+    in property <image> icon;
+    in property <color> icon-tint: Theme.dim;
     callback open(length, length, length);
-    spacing: 5px;
+    property <length> lead: root.icon.width > 0 ? 24px : 0px;
+    spacing: 6px;
     vertical-stretch: 0;
     Text { text: root.label; color: Theme.muted; font-size: 12px; }
     box := Rectangle {
         height: Theme.control-height;
-        border-radius: Theme.radius-field;
-        background: Theme.field;
+        border-radius: Theme.radius-input;
+        background: Theme.input;
         border-width: 1px;
-        border-color: Theme.field-border;
+        border-color: Theme.input-border;
         opacity: root.enabled ? 1.0 : 0.45;
-        Text { x: 10px; width: parent.width - 36px; text: root.value; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
-        Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 13px; height: 13px; tint: Theme.muted; }
+        clip: true;
+        Rectangle { y: parent.height - self.height; height: 1px; background: Theme.input-stroke; }
+        if root.icon.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2; source: root.icon; width: 14px; height: 14px; tint: root.icon-tint; }
+        Text { x: 10px + root.lead; width: parent.width - 36px - root.lead; text: root.value; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
+        Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 13px; height: 13px; tint: Theme.dim; }
         TouchArea {
             enabled: root.enabled;
             mouse-cursor: pointer;
@@ -112,57 +146,358 @@ component PickBox inherits VerticalLayout {
     }
 }
 
-component HostEditor inherits Panel {
-    title: HostsBridge.ed-new ? "New host" : HostsBridge.ed-label;
-    close => { HostsBridge.ed-close(); }
-    Field { label: "Label"; text <=> HostsBridge.ed-label; }
+// Small capitals title of a form section, with a hairline to its right.
+component SectionTitle inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 8px;
+    Text { text: root.text; color: Theme.dim; font-size: 11px; font-weight: 600; letter-spacing: 0.7px; vertical-alignment: center; }
+    Rectangle {
+        horizontal-stretch: 1;
+        Rectangle { y: parent.height / 2; height: 1px; background: Theme.line; }
+    }
+}
+
+// "user @ host : port" as one control. Typing "@" in the user part moves on to the host, ":" in the host part to the
+// port (unless the host is a bracketed IPv6 address still being typed); a whole "user@host:port" pasted into any part
+// is split by Rust.
+component SshTarget inherits Rectangle {
+    property <bool> focused: user.has-focus || host.has-focus || port.has-focus;
+    // Nothing typed and not being edited: one placeholder instead of three empty parts.
+    property <bool> blank: HostsBridge.ed-user == "" && HostsBridge.ed-address == "" && HostsBridge.ed-port == "" && !focused;
+    height: Theme.control-height;
+    border-radius: Theme.radius-input;
+    background: focused ? Theme.input-focus : Theme.input;
+    border-width: 1px;
+    border-color: Theme.input-border;
+    clip: true;
+    Rectangle {
+        y: parent.height - self.height;
+        height: root.focused ? 2px : 1px;
+        background: root.focused ? Theme.accent : Theme.input-stroke;
+    }
+    measure := Text { visible: false; text: HostsBridge.ed-user; font-family: Theme.mono; font-size: 12.5px; }
     HorizontalLayout {
-        spacing: 8px;
-        Field { label: "Address"; horizontal-stretch: 3; text <=> HostsBridge.ed-address; }
-        // One of four grid tracks of the panel, as the boards draw it; the address takes the other three.
-        Field { label: "Port"; width: 59px; text <=> HostsBridge.ed-port; }
+        FocusScope {
+            width: clamp(measure.preferred-width + 22px, 56px, 140px);
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            capture-key-pressed(e) => {
+                if e.text == "@" {
+                    host.focus();
+                    return accept;
+                }
+                return reject;
+            }
+            user := TextInput {
+                x: 11px;
+                width: parent.width - 15px;
+                height: parent.height;
+                vertical-alignment: center;
+                single-line: true;
+                color: Theme.text;
+                font-size: 12.5px;
+                font-family: Theme.mono;
+                selection-background-color: Theme.selection;
+                text <=> HostsBridge.ed-user;
+                edited => {
+                    if self.text.replace-all("@", "") != self.text || self.text.replace-all(":", "") != self.text {
+                        if HostsBridge.ed-target-paste(0, self.text) { host.focus(); }
+                    }
+                }
+            }
+        }
+        Text { text: "@"; visible: !root.blank; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+        FocusScope {
+            horizontal-stretch: 1;
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            capture-key-pressed(e) => {
+                if e.text == ":" && (host.text.starts-with("[") ? host.text.ends-with("]") : host.text.replace-all(":", "") == host.text) {
+                    port.focus();
+                    return accept;
+                }
+                return reject;
+            }
+            host := TextInput {
+                x: 9px;
+                width: parent.width - 18px;
+                height: parent.height;
+                vertical-alignment: center;
+                single-line: true;
+                color: Theme.text;
+                font-size: 12.5px;
+                font-family: Theme.mono;
+                selection-background-color: Theme.selection;
+                text <=> HostsBridge.ed-address;
+                edited => {
+                    if self.text.replace-all("@", "") != self.text || self.text.replace-all(":", "") != self.text {
+                        if HostsBridge.ed-target-paste(1, self.text) { port.focus(); }
+                    }
+                }
+            }
+        }
+        Rectangle { width: 1px; visible: !root.blank; background: Theme.input-divider; }
+        Rectangle {
+            width: 14px;
+            visible: !root.blank;
+            Text { x: 9px; text: ":"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+        }
+        FocusScope {
+            width: 50px;
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            port := TextInput {
+                x: 4px;
+                width: parent.width - 14px;
+                height: parent.height;
+                vertical-alignment: center;
+                single-line: true;
+                color: Theme.text;
+                font-size: 12.5px;
+                font-family: Theme.mono;
+                selection-background-color: Theme.selection;
+                text <=> HostsBridge.ed-port;
+                edited => {
+                    if self.text.replace-all("@", "") != self.text || self.text.replace-all(":", "") != self.text {
+                        if HostsBridge.ed-target-paste(2, self.text) { port.focus(); }
+                    }
+                }
+            }
+            if port.text == "" && !root.blank: Text { x: 4px; text: "22"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+        }
     }
-    Field { label: "Username"; text <=> HostsBridge.ed-user; }
-    PickBox {
-        label: "Group";
-        value: HostsBridge.ed-group-name;
-        open(x, y, w) => { HostsBridge.ed-pick-group(x, y, w); }
+    if root.blank: Text {
+        x: 11px;
+        text: "user@host:port";
+        color: Theme.faint;
+        font-family: Theme.mono;
+        font-size: 12.5px;
+        vertical-alignment: center;
     }
+}
+
+// Right-hand host editor. Esc closes it (or the menu it opened), Ctrl/Cmd+S saves.
+component HostDrawer inherits FocusScope {
+    init => { self.focus(); }
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            if Ov.pop-open {
+                Ov.pop-open = false;
+            } else {
+                HostsBridge.ed-close();
+            }
+            return accept;
+        }
+        // Ctrl+S may arrive as the control character it would type.
+        if e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift && (e.text == "s" || e.text == "S" || e.text == "\u{13}") {
+            HostsBridge.ed-save();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        background: Theme.drawer-bg;
+        drop-shadow-blur: 48px;
+        drop-shadow-offset-x: -24px;
+        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.4 : 0.12);
+    }
+    Rectangle { x: 0px; width: 1px; background: Theme.line; }
     VerticalLayout {
-        spacing: 5px;
-        vertical-stretch: 0;
-        Text { text: "Authentication"; color: Theme.muted; font-size: 12px; }
-        Seg { fill: true; items: ["Password", "Key", "Interactive"]; current <=> HostsBridge.ed-auth; }
-    }
-    if HostsBridge.ed-auth == 0: Field {
-        label: "Password";
-        password: true;
-        placeholder: "Ask when connecting";
-        text <=> HostsBridge.ed-password;
-    }
-    if HostsBridge.ed-auth == 1: PickBox {
-        label: "Key";
-        value: HostsBridge.ed-key-name;
-        open(x, y, w) => { HostsBridge.ed-pick-key(x, y, w); }
-    }
-    if HostsBridge.ed-error != "": Note { text: HostsBridge.ed-error; tone: Tone.danger; }
-    Rectangle { vertical-stretch: 1; }
-    HorizontalLayout {
-        spacing: 8px;
-        Rectangle {
-            horizontal-stretch: 1;
-            height: Theme.control-height;
-            Btn { width: parent.width; label: "Save"; clicked => { HostsBridge.ed-save(); } }
+        // Header.
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 14px;
+            padding-top: 16px;
+            padding-bottom: 14px;
+            spacing: 12px;
+            Rectangle {
+                width: Theme.avatar-xl;
+                height: Theme.avatar-xl;
+                if HostsBridge.ed-new: Rectangle {
+                    border-radius: 11px;
+                    background: Theme.placeholder-fill;
+                    border-width: 1px;
+                    border-color: Theme.placeholder-border;
+                    Icon { source: Icons.plus; width: 18px; height: 18px; tint: Theme.dim; }
+                }
+                if !HostsBridge.ed-new: Rectangle {
+                    border-radius: 11px;
+                    background: HostsStyle.avatar-bg(HostsBridge.ed-tint);
+                    Text { text: HostsBridge.ed-monogram; color: HostsStyle.avatar-fg(HostsBridge.ed-tint); font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    Rectangle {
+                        x: parent.width - 11px + 3px;
+                        y: parent.height - 11px + 3px;
+                        width: 11px;
+                        height: 11px;
+                        border-radius: 5.5px;
+                        border-width: 2.5px;
+                        border-color: Theme.drawer-bg;
+                        background: HostsBridge.ed-status == Tone.neutral ? Theme.faint : ToneColor.ink(HostsBridge.ed-status);
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 3px;
+                horizontal-stretch: 1;
+                Text {
+                    text: HostsBridge.ed-new ? "New host" : HostsBridge.ed-label != "" ? HostsBridge.ed-label : HostsBridge.ed-address;
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                if HostsBridge.ed-new: Text { text: "OS icon is detected on first connect"; color: Theme.dim; font-size: 11.5px; overflow: elide; }
+                if !HostsBridge.ed-new: HorizontalLayout {
+                    spacing: 7px;
+                    alignment: start;
+                    Text {
+                        text: HostsBridge.ed-status-text;
+                        color: HostsBridge.ed-status == Tone.neutral ? Theme.dim : ToneColor.ink(HostsBridge.ed-status);
+                        font-size: 11.5px;
+                    }
+                    if HostsBridge.ed-detail != "": Text { text: "·"; color: Theme.dim; font-size: 11.5px; }
+                    if HostsBridge.ed-detail != "": Text { text: HostsBridge.ed-detail; color: Theme.dim; font-size: 11.5px; overflow: elide; }
+                }
+            }
+            if !HostsBridge.ed-new: Btn {
+                kind: 4;
+                small: true;
+                icon: Icons.more;
+                icon-size: 15px;
+                clicked => { HostsBridge.ed-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+            }
+            Btn {
+                kind: 4;
+                small: true;
+                icon: Icons.close;
+                icon-size: 13px;
+                clicked => { HostsBridge.ed-close(); }
+            }
         }
-        Rectangle {
-            horizontal-stretch: 1;
-            height: Theme.control-height;
-            Btn { width: parent.width; label: "Connect"; kind: 1; clicked => { HostsBridge.ed-connect(); } }
+        // Body: scrolls when the window is short; the footer stays.
+        fl := Flickable {
+            vertical-stretch: 1;
+            content-height: form.preferred-height;
+            form := VerticalLayout {
+                width: fl.width;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 4px;
+                padding-bottom: 18px;
+                spacing: 14px;
+                Field { label: "Label"; placeholder: HostsBridge.ed-new ? "e.g. Home server" : ""; text <=> HostsBridge.ed-label; }
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "SSH target"; color: Theme.muted; font-size: 12px; }
+                    SshTarget { }
+                    if HostsBridge.ed-new: Text {
+                        text: "Paste root@10.0.0.5:2222 — user and port are split out for you.";
+                        color: Theme.dim;
+                        font-size: 11.5px;
+                        wrap: word-wrap;
+                    }
+                }
+                PickBox {
+                    label: "Group";
+                    value: HostsBridge.ed-group-name;
+                    icon: Icons.hash;
+                    icon-tint: HostsBridge.ed-group-tint >= 0 ? HostsStyle.group-ink(HostsBridge.ed-group-tint) : Theme.dim;
+                    open(x, y, w) => { HostsBridge.ed-pick-group(x, y, w); }
+                }
+                SectionTitle { text: "AUTHENTICATION"; }
+                Seg {
+                    fill: true;
+                    items: ["Password", "Key", "Interactive"];
+                    icons: [Icons.lock, Icons.key, Icons.chat];
+                    current <=> HostsBridge.ed-auth;
+                }
+                if HostsBridge.ed-auth == 0: Field {
+                    label: "Password";
+                    password: true;
+                    revealable: true;
+                    enabled: !HostsBridge.ed-ask;
+                    placeholder: HostsBridge.ed-ask ? "Asked when connecting" : "";
+                    text <=> HostsBridge.ed-password;
+                    edited => { HostsBridge.ed-password-edited = true; }
+                }
+                if HostsBridge.ed-auth == 1: PickBox {
+                    label: "Key";
+                    value: HostsBridge.ed-key-name;
+                    icon: Icons.key;
+                    open(x, y, w) => { HostsBridge.ed-pick-key(x, y, w); }
+                }
+                if HostsBridge.ed-auth == 0: Rectangle {
+                    border-radius: Theme.radius-card;
+                    background: Theme.inset;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text { text: "Ask every time"; color: Theme.text; font-size: 12.5px; }
+                            Text { text: "Don't keep the password in the vault"; color: Theme.dim; font-size: 11.5px; overflow: elide; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Sw {
+                                on <=> HostsBridge.ed-ask;
+                                toggled(on) => {
+                                    if on && HostsBridge.ed-password != "" {
+                                        HostsBridge.ed-password = "";
+                                        HostsBridge.ed-password-edited = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 7px;
+                    IconSlot { source: Icons.lock; size: 12px; tint: Theme.ok; }
+                    Text { text: "Encrypted end-to-end in your vault"; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
+                }
+                if HostsBridge.ed-error != "": Note { text: HostsBridge.ed-error; tone: Tone.danger; }
+            }
         }
-    }
-    if !HostsBridge.ed-new: Rectangle {
-        height: 28px;
-        Btn { width: parent.width; height: parent.height; label: "Delete host"; kind: 3; clicked => { HostsBridge.ed-delete(); } }
+        // Footer.
+        Rectangle {
+            background: Theme.drawer-footer;
+            height: foot.preferred-height;
+            Rectangle { y: 0px; height: 1px; background: Theme.line; }
+            foot := HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 14px;
+                spacing: 8px;
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 7px;
+                    if !HostsBridge.ed-new && HostsBridge.ed-dirty: VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.warn; }
+                    }
+                    if !HostsBridge.ed-new && HostsBridge.ed-dirty: Text { text: "Unsaved"; color: Theme.warn; font-size: 12px; vertical-alignment: center; }
+                }
+                if HostsBridge.ed-new: Btn { kind: 4; label: "Cancel"; clicked => { HostsBridge.ed-close(); } }
+                if !HostsBridge.ed-new: Btn { kind: 4; label: "Discard"; enabled: HostsBridge.ed-dirty; clicked => { HostsBridge.ed-discard(); } }
+                Btn { label: "Save"; hint: HostsBridge.ed-new ? "" : HostsBridge.save-hint; clicked => { HostsBridge.ed-save(); } }
+                Btn {
+                    kind: 1;
+                    label: HostsBridge.ed-new ? "Save & connect" : "Connect";
+                    icon: Icons.play;
+                    icon-size: 11px;
+                    clicked => { HostsBridge.ed-connect(); }
+                }
+            }
+        }
     }
 }
 
@@ -187,9 +522,20 @@ export component HostsPage inherits Rectangle {
                         pill := Badge { y: (parent.height - self.height) / 2; text: HostsBridge.connected; }
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    Btn { label: "+ New group"; clicked => { HostsBridge.new-group(); } }
-                    Btn { label: "+ New host"; clicked => { HostsBridge.new-host(""); } }
-                    Btn { label: "Local terminal"; icon: Icons.terminal; clicked => { HostsBridge.new-local(); } }
+                    Btn { kind: 4; label: "Local terminal"; icon: Icons.terminal; icon-size: 14px; clicked => { HostsBridge.new-local(); } }
+                    // Split button: New host, and an arrow with the other things to create.
+                    HorizontalLayout {
+                        spacing: 1px;
+                        Btn { kind: 1; label: "New host"; icon: Icons.plus; icon-size: 14px; square-right: true; clicked => { HostsBridge.new-host(""); } }
+                        Btn {
+                            kind: 1;
+                            width: 28px;
+                            icon: Icons.chevron-down;
+                            icon-size: 14px;
+                            square-left: true;
+                            clicked => { HostsBridge.new-host-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+                        }
+                    }
                 }
                 Rectangle {
                     property <int> c: HostsStyle.cols(self.width, 150px, 10px);
@@ -277,7 +623,14 @@ export component HostsPage inherits Rectangle {
                 if HostsBridge.empty-text != "": Note { text: HostsBridge.empty-text; }
             }
         }
-        if HostsBridge.ed-open: HostEditor { }
+        // The drawer slides in from the right: its slot widens while the drawer is laid out at full width from the
+        // slot's left edge, so the part still off screen is cut by the window.
+        Rectangle {
+            property <float> p: HostsBridge.ed-open ? 1.0 : 0.0;
+            animate p { duration: Theme.d-drawer; easing: ease-out; }
+            width: Theme.drawer-width * p;
+            if p > 0.001: HostDrawer { x: 0px; width: Theme.drawer-width; height: parent.height; }
+        }
     }
 }
 

@@ -13,40 +13,99 @@ export global ToneColor {
     }
 }
 
-// Button kind: 0 default, 1 primary, 2 danger, 3 danger-text (no box).
+// Flat Fluent button. kind: 0 secondary, 1 primary (accent, one per area), 2 and 3 danger (red text, no box),
+// 4 ghost (a fill only on hover), 5 danger-solid (the confirm of a destructive dialog). Sizes: small 28, default 32,
+// large 36. With no label it is a square icon button.
 export component Btn inherits Rectangle {
     in property <string> label;
     in property <int> kind;
     in property <image> icon;
     in property <bool> small;
+    in property <bool> large;
     in property <length> icon-size: 13px;
     in property <bool> enabled: true;
+    // Key-cap after the label, e.g. "Ctrl+S".
+    in property <string> hint;
+    // Square corners on the side that touches the other half of a split button.
+    in property <bool> square-left;
+    in property <bool> square-right;
     callback clicked;
-    property <color> ink: kind == 1 ? Theme.on-accent : kind >= 2 ? Theme.danger : Theme.text;
-    height: small ? 24px : Theme.control-height;
-    width: row.preferred-width;
-    border-radius: Theme.radius-control;
-    opacity: enabled ? 1.0 : 0.45;
-    background: kind == 1 ? Theme.accent : kind == 2 ? Theme.danger-tint : kind == 3 ? transparent : Theme.control;
-    border-width: kind == 3 ? 0px : 1px;
-    border-color: kind == 1 ? Theme.accent-border : kind == 2 ? Theme.danger-tint-border : Theme.control-border;
-    Rectangle {
-        border-radius: root.border-radius;
-        background: ta.has-hover && root.enabled ? (kind == 1 ? Theme.on-accent.with-alpha(0.12) : Theme.hover) : transparent;
-        animate background { duration: Theme.d-hover; }
+    // Keyboard focus, shown as the focus ring; Enter or Space then presses the button.
+    public function grab-focus() { fs.focus(); }
+    property <bool> down: ta.pressed && enabled;
+    property <bool> over: ta.has-hover && enabled;
+    property <length> r: Theme.radius-btn;
+    property <color> ink: !enabled ? (kind == 1 ? Theme.btn-primary-disabled-text : Theme.btn-disabled-text)
+        : kind == 1 ? (down ? Theme.btn-on-primary-pressed : Theme.btn-on-primary)
+        : kind == 5 ? Theme.btn-on-danger-solid
+        : kind == 2 || kind == 3 ? Theme.danger
+        : down ? Theme.btn-text-pressed : Theme.text;
+    height: small ? 28px : large ? 36px : Theme.control-height;
+    width: label == "" && hint == "" ? self.height : row.preferred-width;
+    border-top-left-radius: square-left ? 0px : r;
+    border-bottom-left-radius: square-left ? 0px : r;
+    border-top-right-radius: square-right ? 0px : r;
+    border-bottom-right-radius: square-right ? 0px : r;
+    border-width: 1px;
+    border-color: kind == 0 && enabled ? Theme.btn-border : transparent;
+    background: !enabled ? (kind == 1 ? Theme.btn-primary-disabled : Theme.btn-disabled)
+        : kind == 1 ? (down ? Theme.btn-primary-pressed : over ? Theme.btn-primary-hover : Theme.btn-primary)
+        : kind == 5 ? (down || over ? Theme.btn-danger-solid-hover : Theme.btn-danger-solid)
+        : kind == 0 ? (down ? Theme.btn-secondary-pressed : over ? Theme.btn-secondary-hover : Theme.btn-secondary)
+        : kind == 4 ? (down ? Theme.btn-ghost-pressed : over ? Theme.btn-ghost-hover : transparent)
+        : over || down ? Theme.btn-danger-hover : transparent;
+    animate background { duration: Theme.d-hover; }
+    if fs.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-top-left-radius: root.border-top-left-radius + 3px;
+        border-bottom-left-radius: root.border-bottom-left-radius + 3px;
+        border-top-right-radius: root.border-top-right-radius + 3px;
+        border-bottom-right-radius: root.border-bottom-right-radius + 3px;
+        border-width: 2px;
+        border-color: Theme.focus-stroke;
     }
     row := HorizontalLayout {
-        padding-left: small ? 10px : 12px;
-        padding-right: small ? 10px : 12px;
-        spacing: 6px;
+        padding-left: label == "" ? 0px : small ? 10px : large ? 16px : 12px;
+        padding-right: label == "" && hint == "" ? 0px : small ? 10px : large ? 16px : 12px;
+        spacing: small ? 6px : 7px;
         alignment: center;
         if icon.width > 0: IconSlot { source: root.icon; size: root.icon-size; tint: root.ink; }
-        Text {
+        if label != "": Text {
             text: root.label;
             color: root.ink;
-            font-size: small ? 12px : 12.5px;
-            font-weight: kind == 1 ? 600 : 400;
+            font-size: small ? 12px : large ? 14px : 13px;
+            font-weight: kind == 1 || kind == 5 ? 600 : 400;
             vertical-alignment: center;
+        }
+        if hint != "": Rectangle {
+            width: cap.preferred-width + 8px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 16px;
+                border-radius: 3px;
+                background: root.kind == 1 ? Theme.keycap-on-primary : Theme.keycap;
+                cap := Text {
+                    text: root.hint;
+                    color: root.kind == 1 ? Theme.keycap-on-primary-text : Theme.dim;
+                    font-size: 10.5px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
         }
     }
     ta := TouchArea {
@@ -138,44 +197,46 @@ export component Hr inherits Rectangle {
     background: Theme.line;
 }
 
-// Labelled text field. `text` is the value; `edited` fires on every user change.
+// Labelled text field. `text` is the value; `edited` fires on every user change. Flat Fluent look: soft fill, a
+// bottom stroke that turns accent and 2 px while focused.
 export component Field inherits VerticalLayout {
     in property <string> label;
     in property <string> placeholder;
     in property <bool> password;
+    // A password field gets an eye button that shows the text.
+    in property <bool> revealable;
     in property <bool> mono;
     in property <bool> enabled: true;
     in-out property <string> text <=> input.text;
     callback edited(string);
     callback accepted(string);
-    spacing: 5px;
+    property <bool> shown;
+    property <length> trail: root.password && root.revealable ? 30px : 0px;
+    spacing: 6px;
     // Takes its own height in a panel; the panel's spacer takes the rest.
     vertical-stretch: 0;
     if label != "": Text { text: root.label; color: Theme.muted; font-size: 12px; }
     Rectangle {
         height: Theme.control-height;
-        border-radius: Theme.radius-field;
-        background: Theme.field;
+        border-radius: Theme.radius-input;
+        background: input.has-focus ? Theme.input-focus : Theme.input;
         border-width: 1px;
-        border-color: input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.field-border;
+        border-color: Theme.input-border;
         opacity: root.enabled ? 1.0 : 0.45;
-        if input.has-focus: Rectangle {
-            x: -3px;
-            y: -3px;
-            width: parent.width + 6px;
-            height: parent.height + 6px;
-            border-radius: Theme.radius-field + 3px;
-            border-width: 3px;
-            border-color: Theme.accent.with-alpha(0.1);
+        clip: true;
+        Rectangle {
+            y: parent.height - self.height;
+            height: input.has-focus ? 2px : 1px;
+            background: input.has-focus ? Theme.accent : Theme.input-stroke;
         }
         input := TextInput {
             x: 10px;
-            width: parent.width - 20px;
+            width: parent.width - 20px - root.trail;
             height: parent.height;
             vertical-alignment: center;
             single-line: true;
             enabled: root.enabled;
-            input-type: root.password ? InputType.password : InputType.text;
+            input-type: root.password && !root.shown ? InputType.password : InputType.text;
             color: Theme.text;
             font-size: Theme.font-md;
             font-family: root.mono ? Theme.mono : Theme.sans;
@@ -185,13 +246,22 @@ export component Field inherits VerticalLayout {
         }
         if input.text == "": Text {
             x: 10px;
-            width: parent.width - 20px;
+            width: parent.width - 20px - root.trail;
             text: root.placeholder;
             color: Theme.faint;
             font-size: Theme.font-md;
             font-family: root.mono ? Theme.mono : Theme.sans;
             vertical-alignment: center;
             overflow: elide;
+        }
+        if root.password && root.revealable: IconButton {
+            x: parent.width - self.width - 4px;
+            y: (parent.height - self.height) / 2;
+            size: 24px;
+            icon-size: 15px;
+            icon: root.shown ? Icons.eye-off : Icons.eye;
+            tint: Theme.dim;
+            clicked => { root.shown = !root.shown; }
         }
     }
 }
@@ -455,38 +525,57 @@ export component StatCard inherits Rectangle {
     }
 }
 
-// Segmented control. `current` follows the user's pick.
+// Segmented control. `current` follows the user's pick. Flat: the picked item gets a soft fill and a short accent bar.
 export component Seg inherits Rectangle {
     in property <[string]> items;
+    // Optional icon before each item's text, by index.
+    in property <[image]> icons;
     in-out property <int> current;
     in property <bool> compact;
     callback selected(int);
-    height: (compact ? 24px : 26px) + 4px;
+    height: (compact ? 24px : 28px) + 4px + 2px;
     // Spans the width it is given, items sharing it equally (editor panels); otherwise as wide as its items.
     in property <bool> fill;
     min-width: row.min-width;
     preferred-width: row.preferred-width;
     max-width: fill ? 100000px : row.preferred-width;
     horizontal-stretch: fill ? 1 : 0;
-    border-radius: 7px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.input-border;
     background: Theme.seg-track;
     row := HorizontalLayout {
-        padding: 2px;
+        padding: 3px;
         spacing: 2px;
         for item[i] in root.items: Rectangle {
-            min-width: label.preferred-width + 20px;
+            min-width: content.preferred-width + 20px;
             horizontal-stretch: root.fill ? 1 : 0;
-            border-radius: 5px;
-            background: i == root.current ? Theme.seg-on : ta.has-hover ? Theme.hover : transparent;
+            border-radius: Theme.radius-btn;
+            background: i == root.current ? Theme.seg-on : ta.has-hover ? Theme.seg-hover : transparent;
             animate background { duration: Theme.d-hover; }
-            label := Text {
-                x: root.fill ? 0px : 10px;
-                width: root.fill ? parent.width : self.preferred-width;
-                horizontal-alignment: center;
-                text: item;
-                color: i == root.current ? Theme.text : Theme.muted;
-                font-size: 12px;
-                vertical-alignment: center;
+            content := HorizontalLayout {
+                alignment: center;
+                spacing: 6px;
+                if root.icons[i].width > 0: IconSlot {
+                    source: root.icons[i];
+                    size: 13px;
+                    tint: i == root.current || ta.has-hover ? Theme.text : Theme.muted;
+                }
+                Text {
+                    text: item;
+                    color: i == root.current || ta.has-hover ? Theme.text : Theme.muted;
+                    font-size: 12.5px;
+                    font-weight: i == root.current ? 600 : 400;
+                    vertical-alignment: center;
+                }
+            }
+            if i == root.current: Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height - 3px;
+                width: 16px;
+                height: 3px;
+                border-radius: 1.5px;
+                background: Theme.accent;
             }
             ta := TouchArea { mouse-cursor: pointer; clicked => { root.current = i; root.selected(i); } }
         }
