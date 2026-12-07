@@ -89,6 +89,8 @@ export component TitleBar inherits Rectangle {
     in property <bool> tabs-visible: true;
     // Search, sync and theme slots (hidden while the vault is locked).
     in property <bool> tools-visible: true;
+    // The sidebar toggle; hidden while there is no sidebar to fold (a terminal selected with the tabs on top).
+    in property <bool> sidebar-toggle-visible: true;
     in property <bool> vault-shown;
     // Room for the macOS traffic lights before the first control.
     in property <bool> apple;
@@ -148,8 +150,8 @@ export component TitleBar inherits Rectangle {
         padding-left: root.apple ? 78px : 8px;
         spacing: 4px;
         Rectangle {
-            width: root.tools-visible ? 30px : 0px;
-            if root.tools-visible: IconButton { size: 30px; icon: Icons.sidebar; clicked => { root.toggle-sidebar(); } }
+            width: root.tools-visible && root.sidebar-toggle-visible ? 30px : 0px;
+            if root.tools-visible && root.sidebar-toggle-visible: IconButton { size: 30px; icon: Icons.sidebar; clicked => { root.toggle-sidebar(); } }
         }
         HorizontalLayout {
             padding-left: 4px;
@@ -186,6 +188,11 @@ export component TitleBar inherits Rectangle {
                         active: root.vault-shown;
                         clicked => { root.show-vault(); }
                     }
+                }
+                // The Vault tab is pinned first; the terminals after this line reorder among themselves only.
+                Rectangle {
+                    width: 1px;
+                    Rectangle { y: (parent.height - self.height) / 2; height: 18px; background: Theme.field-border; }
                 }
                 strip := HorizontalLayout {
                     spacing: 4px;

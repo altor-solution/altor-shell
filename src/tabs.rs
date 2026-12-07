@@ -13,7 +13,7 @@ use altor_shell_core::term::{PtyEvent, Terminal};
 use slint::{Model, ModelRc, VecModel};
 
 use crate::term_view::{Look, TermView};
-use crate::{TabItem, Tone};
+use crate::{TabItem, TabsPosition, Tone};
 use crate::text_raster::Fonts;
 
 pub type TabId = i32;
@@ -785,6 +785,14 @@ impl Tabs {
     }
 }
 
+/// Whether the vertical sidebar shows; `unfolded` is the title-bar sidebar toggle. With the terminals listed in the
+/// sidebar it shows until folded away. With them on top it belongs to the Vault tab: it shows only while that tab (or
+/// Settings, which it opens) is selected, and a selected terminal fills the window. Asked with `unfolded` true, the
+/// answer is whether the toggle has anything to fold.
+pub fn sidebar_shown(position: TabsPosition, vault_selected: bool, unfolded: bool) -> bool {
+    unfolded && (position == TabsPosition::Sidebar || vault_selected)
+}
+
 /// Where a dragged tab lands among the others: after every one whose centre lies before the dragged tab's centre.
 fn insertion_index(centre: f32, others: impl Iterator<Item = f32>) -> usize {
     others.filter(|c| *c < centre).count()
@@ -1029,6 +1037,36 @@ mod tests {
         assert_eq!(hints[2], ("a".to_string(), "Ctrl+3".to_string()));
         assert!(tabs.activate_nth(0));
         assert_eq!(tabs.active(), Active::Tab(ids[1]), "Ctrl+1 follows the new order");
+    }
+
+    #[test]
+    fn a_tab_dragged_over_the_pinned_vault_tab_lands_first_right_after_it() {
+        // The Vault tab is not one of the tabs: it sits before the strip they are laid out in, so a drag past the
+        // strip's start (over the Vault tab) reads as a negative position.
+        let (mut tabs, ids) = three();
+        tabs.activate_nth(0);
+        tabs.press(ids[2], 250.0);
+        assert!(tabs.drag_to(-120.0));
+        assert_eq!(titles(&tabs), ["c", "a", "b"], "first among the terminals, never before the Vault tab");
+        assert!(!tabs.drag_to(-400.0), "further left changes nothing");
+        assert!(!tabs.release());
+        assert!(tabs.activate_nth(0));
+        assert_eq!(tabs.active(), Active::Tab(ids[2]), "Ctrl+1 is the first terminal, not the Vault tab");
+    }
+
+    #[test]
+    fn with_terminals_in_the_sidebar_it_shows_whatever_is_selected_until_folded_away() {
+        for vault_selected in [true, false] {
+            assert!(sidebar_shown(TabsPosition::Sidebar, vault_selected, true));
+            assert!(!sidebar_shown(TabsPosition::Sidebar, vault_selected, false));
+        }
+    }
+
+    #[test]
+    fn with_terminals_on_top_the_sidebar_shows_only_on_the_vault_tab_and_a_terminal_fills_the_window() {
+        assert!(sidebar_shown(TabsPosition::Top, true, true), "Vault tab selected");
+        assert!(!sidebar_shown(TabsPosition::Top, true, false), "Vault tab selected, sidebar folded away");
+        assert!(!sidebar_shown(TabsPosition::Top, false, true), "a terminal selected: the toggle has nothing to fold");
     }
 
     #[test]

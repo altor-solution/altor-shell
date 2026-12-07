@@ -1,5 +1,6 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { Icons } from "primitives.slint";
 import { TerminalSurface, TermStatusBar, ImeArea, TermLink } from "terminal.slint";
 import { Ov, MenuRow, ToastRow } from "state.slint";
 import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlays.slint";
@@ -14,7 +15,7 @@ import { HostsBridge, GroupsList, HostsDialogs } from "hosts.slint";
 import { KeysBridge, KeychainDialogs } from "keychain.slint";
 import { ForwardsBridge, ForwardsDialogs } from "forwards.slint";
 import { KnownHostsBridge, KnownHostsDialogs } from "known-hosts.slint";
-export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
+export { Theme, Icons, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
 export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge }
 
 // Where the open terminals are listed.
@@ -70,6 +71,10 @@ export component App inherits Window {
     // The content area shows the vault instead of a terminal.
     in property <bool> vault-shown;
     in-out property <bool> sidebar-visible: true;
+    // Whether the sidebar shows for a tabs position, the Vault tab (or Settings) being selected and sidebar-visible;
+    // the rule lives in Rust (tabs::sidebar_shown).
+    pure callback sidebar-shown(TabsPosition, bool, bool) -> bool;
+    property <bool> vault-selected: root.vault-shown || root.settings-shown;
     // The Settings page fills the content area (the footer gear opens it, any tab or the Vault pill leaves it).
     in-out property <bool> settings-shown;
     callback tab-press(int, length);
@@ -141,6 +146,7 @@ export component App inherits Window {
                 tabs: root.tabs;
                 tabs-visible: !root.locked && root.tabs-position == TabsPosition.top;
                 tools-visible: !root.locked;
+                sidebar-toggle-visible: root.sidebar-shown(root.tabs-position, root.vault-selected, true);
                 vault-shown: root.vault-shown || root.settings-shown;
                 show-theme-toggle: true;
                 tabs-in-sidebar: root.tabs-position == TabsPosition.sidebar;
@@ -178,7 +184,7 @@ export component App inherits Window {
             }
             HorizontalLayout {
                 // Hidden, not removed, while locked: the terminal keeps its size, so nothing reflows behind the card.
-                if root.sidebar-visible: Sidebar {
+                if root.sidebar-shown(root.tabs-position, root.vault-selected, root.sidebar-visible): Sidebar {
                     visible: !root.locked;
                     tabs: root.tabs;
                     tabs-visible: root.tabs-position == TabsPosition.sidebar;
