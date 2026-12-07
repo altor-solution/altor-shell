@@ -1,6 +1,16 @@
 import { Theme } from "theme.slint";
-import { StatusDot, Tone } from "controls.slint";
+import { Btn, StatusDot, Tone } from "controls.slint";
 
+
+// What the shown tab's connection looks like; Rust sets it every frame.
+export global TermLink {
+    // The status strip's dot.
+    in property <Tone> tone: Tone.ok;
+    // Text of the bar over the terminal; empty hides the bar.
+    in property <string> notice;
+    in property <bool> can-reconnect;
+    callback reconnect();
+}
 // Where the input method composes, in physical pixels relative to the surface.
 export struct ImeArea {
     x: float,
@@ -120,6 +130,44 @@ export component TerminalSurface inherits Rectangle {
                 root.ime-preedit(self.preedit-text);
             }
         }
+        // Over the top of the terminal while its connection is down.
+        if TermLink.notice != "": Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 40px;
+            background: TermLink.tone == Tone.warn ? Theme.warn-tint : Theme.danger-tint;
+            Rectangle { y: parent.height - 1px; height: 1px; background: TermLink.tone == Tone.warn ? Theme.warn : Theme.danger-tint-border; }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 10px;
+                spacing: 12px;
+                alignment: stretch;
+                Rectangle {
+                    width: 7px;
+                    StatusDot { tone: TermLink.tone; y: (parent.height - self.height) / 2; }
+                }
+                Text {
+                    text: TermLink.notice;
+                    color: Theme.text;
+                    font-size: Theme.font-md;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    accessible-role: text;
+                }
+                Rectangle {
+                    width: reconnect.preferred-width;
+                    reconnect := Btn {
+                        y: (parent.height - self.height) / 2;
+                        small: true;
+                        label: "Reconnect";
+                        enabled: TermLink.can-reconnect;
+                        clicked => { TermLink.reconnect(); }
+                    }
+                }
+            }
+        }
     }
     changed width => { root.resized(self.width, self.height, root.scale); }
     changed height => { root.resized(self.width, self.height, root.scale); }
@@ -147,7 +195,7 @@ export component TermStatusBar inherits Rectangle {
             spacing: 7px;
             Rectangle {
                 width: 7px;
-                StatusDot { tone: Tone.ok; y: (parent.height - self.height) / 2; }
+                StatusDot { tone: TermLink.tone; y: (parent.height - self.height) / 2; }
             }
             Text { text: root.endpoint; color: Theme.muted; font-size: Theme.font-md - 1px; vertical-alignment: center; overflow: elide; }
         }

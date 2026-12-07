@@ -62,6 +62,8 @@ pub struct Settings {
     pub app_theme: AppTheme,
     /// macOS only: Option sends Alt (Esc prefix) instead of composing characters.
     pub option_as_alt: bool,
+    /// Reconnect a dropped SSH connection by itself (up to 10 tries).
+    pub autoreconnect: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +78,7 @@ impl Default for Settings {
             terminal_tabs_position: TabsPosition::default(),
             app_theme: AppTheme::default(),
             option_as_alt: true,
+            autoreconnect: false,
         }
     }
 }
@@ -184,6 +187,7 @@ mod tests {
             terminal_tabs_position: TabsPosition::Sidebar,
             app_theme: AppTheme::Light,
             option_as_alt: false,
+            autoreconnect: true,
         };
         save(&path, &s).unwrap();
         assert_eq!(load(&path), s);

@@ -1,6 +1,6 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { TerminalSurface, TermStatusBar, ImeArea } from "terminal.slint";
+import { TerminalSurface, TermStatusBar, ImeArea, TermLink } from "terminal.slint";
 import { Ov, MenuRow, ToastRow } from "state.slint";
 import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlays.slint";
 import { TitleBar, TabItem } from "titlebar.slint";
@@ -8,7 +8,7 @@ import { Sidebar } from "sidebar.slint";
 import { SettingsPage, Prefs, ThemeChip } from "settings.slint";
 import { Tone } from "controls.slint";
 import { SshUi, AuthField, QuickConnectDialog, AuthPromptDialog, HostKeyDialog } from "ssh-dialogs.slint";
-export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField }
+export { Theme, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink }
 
 // Where the open terminals are listed.
 export enum TabsPosition { top, sidebar }

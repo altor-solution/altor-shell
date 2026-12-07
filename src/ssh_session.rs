@@ -4,23 +4,23 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, JsonHostKeyStore, KnownHostEntry, match_known_host};
 use altor_shell_core::settings as core_settings;
 use altor_shell_core::ssh::{
-    self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostKeyVerdict, Lease, PromptKind, QuickConnect,
-    RuntimeOptions, Target,
+    self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostKeyVerdict, Lease, LostKind, PromptKind,
+    QuickConnect, RuntimeOptions, Target,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use crate::tabs::{TabId, Tabs};
-use crate::{App, AuthField, Ov, Shared, SshUi, overlay, show_active};
+use crate::tabs::{Reconnect, Signin, TabId, Tabs};
+use crate::{App, AuthField, Ov, Shared, SshUi, TermLink, overlay, show_active};
 
 /// Modal ids of the dialogs in `ui/ssh-dialogs.slint`.
 const QUICK: &str = "ssh-quick";
@@ -105,6 +105,8 @@ pub struct SshSession {
     shown: Option<Prompt>,
     /// The private key file picked in the quick-connect dialog.
     key_file: Option<PathBuf>,
+    /// Settings → "Reconnect when a connection drops".
+    autoreconnect: bool,
 }
 
 impl SshSession {
@@ -121,7 +123,12 @@ impl SshSession {
             queue: VecDeque::new(),
             shown: None,
             key_file: None,
+            autoreconnect: false,
         }
+    }
+
+    pub fn set_autoreconnect(&mut self, on: bool) {
+        self.autoreconnect = on;
     }
 
     fn send(&mut self, cmd: Cmd) -> Result<(), String> {
@@ -140,7 +147,12 @@ impl SshSession {
         let QuickConnect { user, host, port } = qc;
         let key = ConnKey::Adhoc { user: user.clone(), host: host.clone(), port };
         let target = Target { host: host.clone(), port, user };
-        let id = tabs.new_ssh(key.clone(), target.clone(), &host);
+        let signin = match &auth {
+            Auth::Password(_) => Signin::Password,
+            Auth::KeyboardInteractive => Signin::KeyboardInteractive,
+            Auth::Key { .. } => self.key_file.clone().map_or(Signin::Password, Signin::KeyFile),
+        };
+        let id = tabs.new_ssh(key.clone(), target.clone(), &host, signin);
         // The stored keys' algorithms are negotiated first, so a known host presents a key that can be compared.
         let stored = self.store.as_ref().map(|s| s.entries_for(&host, port)).unwrap_or_default();
         let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
@@ -166,7 +178,41 @@ impl SshSession {
         for event in events {
             self.handle(tabs, event);
         }
+        for job in tabs.take_due(Instant::now()) {
+            self.start_reconnect(tabs, job);
+        }
         self.tick_prompts(ui);
+        show_link(ui, tabs);
+    }
+
+    /// Asks the pool for the tab's connection again (joining one a sibling tab already opened); the shell follows
+    /// when `Connected` arrives. Signing in runs the same path as the first connect, so a password is asked again.
+    fn start_reconnect(&mut self, tabs: &mut Tabs, job: Reconnect) {
+        let Reconnect { id, key, target, signin } = job;
+        let auth = match signin {
+            Signin::Password => Ok(Auth::Password(None)),
+            Signin::KeyboardInteractive => Ok(Auth::KeyboardInteractive),
+            Signin::KeyFile(path) => read_key_at(&path).map(|key| Auth::Key { key, passphrase: None }),
+        };
+        let auth = match auth {
+            Ok(auth) => auth,
+            // A key that cannot be read will not become readable by waiting.
+            Err(e) => return self.reconnect_failed(tabs, id, LostKind::Auth, &e),
+        };
+        let stored = self.store.as_ref().map(|s| s.entries_for(&target.host, target.port)).unwrap_or_default();
+        let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
+        if let Err(e) = self.send(Cmd::Connect { key, holder: holder(id), target, auth, known_key_algs }) {
+            self.reconnect_failed(tabs, id, LostKind::Network, &e);
+        }
+    }
+
+    /// A reconnect try failed: the tab plans the next one or gives up, and a give-up is announced once.
+    fn reconnect_failed(&mut self, tabs: &mut Tabs, id: TabId, kind: LostKind, why: &str) {
+        if let Some((label, gave_up)) = tabs.ssh_reconnect_failed(id, kind, why, self.autoreconnect, Instant::now())
+            && gave_up
+        {
+            overlay::toast_error(&format!("{label}: could not reconnect ({why})"));
+        }
     }
 
     fn handle(&mut self, tabs: &mut Tabs, event: Event) {
@@ -239,8 +285,10 @@ impl SshSession {
             }
             Event::Failed { holder: h, error, .. } | Event::ShellFailed { holder: h, error, .. } => {
                 if let Some(id) = tab_of(&h) {
+                    if tabs.is_reconnecting(id) {
+                        self.reconnect_failed(tabs, id, error.lost_kind(), &error.to_string());
                     // A changed host key has its own dialog.
-                    if matches!(error, ConnError::HostKeyMismatch(_)) {
+                    } else if matches!(error, ConnError::HostKeyMismatch(_)) {
                         tabs.ssh_failed(id);
                     } else {
                         failed(tabs, id, &error.to_string());
@@ -254,8 +302,9 @@ impl SshSession {
             }
             // Detected systems are recorded for saved hosts; quick-connect tabs have nowhere to keep them.
             Event::OsDetected { .. } => {}
-            // A tab learns of its lost connection from its own shell channel.
-            Event::Lost { .. } => {}
+            Event::Lost { key, generation, reason, kind } => {
+                tabs.ssh_lost(&key, generation, &reason, kind, self.autoreconnect, Instant::now());
+            }
         }
     }
 
@@ -418,14 +467,27 @@ impl SshSession {
 
     /// The private key picked in the quick-connect dialog, read for one connection.
     fn read_key_file(&self) -> Result<Zeroizing<String>, String> {
-        let path = self.key_file.as_ref().ok_or("Choose a key file.")?;
-        let size = fs::metadata(path).map_err(|e| format!("Key file unreadable: {e}"))?.len();
-        if size > KEY_FILE_MAX {
-            return Err("That file is too large to be a private key.".into());
-        }
-        let text = fs::read_to_string(path).map_err(|e| format!("Key file unreadable: {e}"))?;
-        Ok(Zeroizing::new(text))
+        read_key_at(self.key_file.as_ref().ok_or("Choose a key file.")?)
     }
+}
+
+/// The private key in `path`.
+fn read_key_at(path: &Path) -> Result<Zeroizing<String>, String> {
+    let size = fs::metadata(path).map_err(|e| format!("Key file unreadable: {e}"))?.len();
+    if size > KEY_FILE_MAX {
+        return Err("That file is too large to be a private key.".into());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("Key file unreadable: {e}"))?;
+    Ok(Zeroizing::new(text))
+}
+
+/// Shows the shown tab's connection state on the terminal surface and the status strip.
+fn show_link(ui: &App, tabs: &Tabs) {
+    let link = tabs.active_link();
+    let l = ui.global::<TermLink>();
+    l.set_tone(link.tone);
+    l.set_notice(link.notice.into());
+    l.set_can_reconnect(link.can_reconnect);
 }
 
 fn holder(id: TabId) -> HolderId {
@@ -511,6 +573,18 @@ pub fn install(ui: &App, shared: &Shared) {
         }
     };
 
+    ui.global::<TermLink>().on_reconnect({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (Ok(mut session), Ok(mut tabs)) = (shared.ssh.try_borrow_mut(), shared.tabs.try_borrow_mut()) else { return };
+            let crate::tabs::Active::Tab(id) = tabs.active() else { return };
+            if let Some(job) = tabs.reconnect_now(id) {
+                session.start_reconnect(&mut tabs, job);
+            }
+            show_link(&ui, &tabs);
+        }
+    });
     s.on_hk_trust({
         let with = with.clone();
         move || with(&|session, ui| session.trust(ui))

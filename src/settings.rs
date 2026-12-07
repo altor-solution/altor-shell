@@ -73,6 +73,7 @@ fn show(ui: &App, s: &Settings) {
     p.set_right_click_paste(s.right_click_paste);
     p.set_confirm_paste(s.confirm_multiline_paste);
     p.set_option_as_alt(s.option_as_alt);
+    p.set_autoreconnect(s.autoreconnect);
 }
 
 /// Applies the app theme choice to the window.
@@ -104,6 +105,9 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
     p.set_show_option_as_alt(cfg!(target_os = "macos"));
     p.set_version(env!("CARGO_PKG_VERSION").into());
     show(ui, &store.snapshot());
+    if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
+        ssh.set_autoreconnect(store.snapshot().autoreconnect);
+    }
 
     p.on_tabs_sidebar_picked({
         let (store, weak) = (store.clone(), ui.as_weak());
@@ -145,13 +149,19 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
         }
     });
     p.on_toggle_picked({
-        let store = store.clone();
+        let (store, shared) = (store.clone(), shared.clone());
         move |key, on| {
+            if key == "autoreconnect"
+                && let Ok(mut ssh) = shared.ssh.try_borrow_mut()
+            {
+                ssh.set_autoreconnect(on);
+            }
             store.update(|s| match key.as_str() {
                 "select_to_copy" => s.select_to_copy = on,
                 "right_click_paste" => s.right_click_paste = on,
                 "confirm_multiline_paste" => s.confirm_multiline_paste = on,
                 "option_as_alt" => s.option_as_alt = on,
+                "autoreconnect" => s.autoreconnect = on,
                 _ => {}
             });
         }

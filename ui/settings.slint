@@ -20,6 +20,7 @@ export global Prefs {
     in-out property <bool> right-click-paste;
     in-out property <bool> confirm-paste;
     in-out property <bool> option-as-alt;
+    in-out property <bool> autoreconnect;
     in property <bool> show-option-as-alt;
     in property <string> version;
 
@@ -405,6 +406,13 @@ export component SettingsPage inherits Rectangle {
                             label: "Confirm before pasting several lines";
                             on <=> Prefs.confirm-paste;
                             toggled(v) => { Prefs.toggle-picked("confirm_multiline_paste", v); }
+                        }
+                        ToggleRow {
+                            rule: true;
+                            label: "Reconnect when a connection drops";
+                            tip: "Up to 10 tries, a little longer apart each time.";
+                            on <=> Prefs.autoreconnect;
+                            toggled(v) => { Prefs.toggle-picked("autoreconnect", v); }
                         }
                         if Prefs.show-option-as-alt: ToggleRow {
                             rule: true;

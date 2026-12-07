@@ -2,12 +2,12 @@
 //! tab views render (pills in the title bar, rows in the sidebar), so the two can never disagree.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use altor_shell_core::ssh::{ConnKey, SshTransport, Target};
+use altor_shell_core::ssh::{ConnKey, LostKind, SshTransport, Target, backoff, should_retry};
 use altor_shell_core::term::{PtyEvent, Terminal};
 use slint::{Model, ModelRc, VecModel};
 
@@ -23,6 +23,10 @@ const DRAG_START: f32 = 5.0;
 const TITLE_MAX: usize = 256;
 /// Written under a shell's last output when it ends; the tab stays open.
 const EXITED_NOTICE: &str = "[process exited]";
+/// Written into a tab's output when its connection came back on a new shell.
+const RECONNECTED_NOTICE: &str = "--- reconnected ---";
+/// Longest connection-loss reason kept for display, in characters.
+const REASON_MAX: usize = 200;
 /// How often the uptime on connected SSH rows is brought up to date.
 const UPTIME_REFRESH: Duration = Duration::from_secs(1);
 
@@ -45,6 +49,48 @@ pub struct SshTab {
     pub key_type: Option<String>,
     /// When the shell opened.
     pub connected_at: Option<Instant>,
+    /// How to sign in again after the connection drops.
+    pub signin: Signin,
+    /// Why the connection was lost, until a reconnect succeeds.
+    pub loss: Option<Loss>,
+    /// Reconnect tries started since the loss (or since the user's own Reconnect), counted from 0.
+    pub attempt: u32,
+    /// When the next automatic try starts; `None` while a try is running or none is planned.
+    pub retry_at: Option<Instant>,
+}
+
+/// How an SSH tab signs in again. Holds no secret: a password or passphrase is asked for again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Signin {
+    Password,
+    KeyboardInteractive,
+    KeyFile(PathBuf),
+}
+
+/// A lost connection: the reason shown to the user and what it means for retrying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loss {
+    pub reason: String,
+    pub kind: LostKind,
+}
+
+/// A reconnect to start: the tab and what the connection needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reconnect {
+    pub id: TabId,
+    pub key: ConnKey,
+    pub target: Target,
+    pub signin: Signin,
+}
+
+/// What the shown terminal's surface says about its connection.
+pub struct Link {
+    /// Colour of the status strip's dot.
+    pub tone: Tone,
+    /// The bar over the terminal; empty for none.
+    pub notice: String,
+    /// The bar's Reconnect button can be used.
+    pub can_reconnect: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,8 +98,12 @@ pub enum Status {
     /// An SSH tab waiting for its connection and shell.
     Connecting,
     Running,
-    /// An SSH tab whose connection or shell failed, or whose connection was lost.
+    /// An SSH tab whose connection or shell failed.
     Failed,
+    /// An SSH tab whose connection was lost and is not being retried; the user can reconnect.
+    Disconnected,
+    /// An SSH tab whose connection was lost and is being re-established, now or after a pause.
+    Reconnecting,
     Exited,
 }
 
@@ -169,14 +219,25 @@ impl Tabs {
     }
 
     /// Opens a connecting SSH tab titled `label` and shows it. Its shell arrives later through `attach_shell`.
-    pub fn new_ssh(&mut self, conn_key: ConnKey, target: Target, label: &str) -> TabId {
+    pub fn new_ssh(&mut self, conn_key: ConnKey, target: Target, label: &str, signin: Signin) -> TabId {
         let view = TermView::new(self.fonts.clone());
         // A tab joining a connection that is already up sees no host-key check of its own.
         let key_type = self.list.iter().find_map(|t| match &t.kind {
             Kind::Ssh(s) if s.conn_key == conn_key => s.key_type.clone(),
             _ => None,
         });
-        let ssh = SshTab { conn_key, lease_gen: None, target, label: label.to_string(), key_type, connected_at: None };
+        let ssh = SshTab {
+            conn_key,
+            lease_gen: None,
+            target,
+            label: label.to_string(),
+            key_type,
+            connected_at: None,
+            signin,
+            loss: None,
+            attempt: 0,
+            retry_at: None,
+        };
         self.insert(view, label.to_string(), Kind::Ssh(ssh), Status::Connecting)
     }
 
@@ -307,9 +368,6 @@ impl Tabs {
                     view.refresh();
                 }
                 changed = true;
-            } else if tab.status == Status::Running && term.lost().is_some() {
-                tab.status = Status::Failed;
-                changed = true;
             }
         }
         if !changed && self.last_uptime.elapsed() >= UPTIME_REFRESH {
@@ -326,7 +384,9 @@ impl Tabs {
     pub fn ssh_connected(&mut self, id: TabId, generation: u64) -> Option<(u16, u16)> {
         let tab = self.list.iter_mut().find(|t| t.id == id)?;
         let Kind::Ssh(ssh) = &mut tab.kind else { return None };
-        if tab.status != Status::Connecting {
+        // A reconnect that has started, not one still waiting out its pause.
+        let waiting = tab.status == Status::Connecting || (tab.status == Status::Reconnecting && ssh.retry_at.is_none());
+        if !waiting {
             return None;
         }
         ssh.lease_gen = Some(generation);
@@ -339,12 +399,134 @@ impl Tabs {
         let Some(tab) = self.list.iter_mut().find(|t| t.id == id) else { return false };
         let Kind::Ssh(ssh) = &mut tab.kind else { return false };
         let Some(view) = self.views.get_mut(&id) else { return false };
-        let (cols, rows) = view.cells();
-        view.attach(Terminal::with_transport(Box::new(transport), events, cols as u16, rows as u16));
+        if tab.status == Status::Reconnecting {
+            // The screen and scrollback stay; only the transport underneath is new.
+            match view.terminal_mut() {
+                Some(term) => {
+                    term.replace_transport(Box::new(transport), events);
+                    term.inject_notice(RECONNECTED_NOTICE);
+                }
+                None => {
+                    let (cols, rows) = view.cells();
+                    view.attach(Terminal::with_transport(Box::new(transport), events, cols as u16, rows as u16));
+                }
+            }
+            if self.active == Active::Tab(id) {
+                view.refresh();
+            }
+            ssh.loss = None;
+            ssh.attempt = 0;
+            ssh.retry_at = None;
+        } else {
+            let (cols, rows) = view.cells();
+            view.attach(Terminal::with_transport(Box::new(transport), events, cols as u16, rows as u16));
+        }
         ssh.connected_at = Some(Instant::now());
         tab.status = Status::Running;
         self.sync();
         true
+    }
+
+    /// Connection `generation` of `key` died. Every running tab holding exactly that generation notes it, shows a
+    /// notice and either plans an automatic retry or waits for the user; a report about another generation (a
+    /// connection the tab has since replaced) is ignored. Returns how many tabs it concerned.
+    pub fn ssh_lost(&mut self, key: &ConnKey, generation: u64, reason: &str, kind: LostKind, autoreconnect: bool, now: Instant) -> usize {
+        let reason = clean_reason(reason);
+        let mut hit = 0;
+        for tab in &mut self.list {
+            let Kind::Ssh(ssh) = &mut tab.kind else { continue };
+            if tab.status != Status::Running || &ssh.conn_key != key || ssh.lease_gen != Some(generation) {
+                continue;
+            }
+            hit += 1;
+            ssh.attempt = 0;
+            ssh.loss = Some(Loss { reason: reason.clone(), kind });
+            tab.status = plan_retry(ssh, autoreconnect, now);
+            if let Some(view) = self.views.get_mut(&tab.id)
+                && let Some(term) = view.terminal_mut()
+            {
+                term.inject_notice(&format!("--- connection lost: {reason} ---"));
+                if self.active == Active::Tab(tab.id) {
+                    view.refresh();
+                }
+            }
+        }
+        if hit > 0 {
+            self.sync();
+        }
+        hit
+    }
+
+    /// The reconnects whose pause is over; each is marked as running.
+    pub fn take_due(&mut self, now: Instant) -> Vec<Reconnect> {
+        let mut due = Vec::new();
+        for tab in &mut self.list {
+            let Kind::Ssh(ssh) = &mut tab.kind else { continue };
+            if tab.status == Status::Reconnecting && ssh.retry_at.is_some_and(|at| at <= now) {
+                ssh.retry_at = None;
+                due.push(reconnect_of(tab.id, ssh));
+            }
+        }
+        due
+    }
+
+    /// The user's Reconnect: starts at once, with the counter back at 0, whether the tab was waiting for the user or
+    /// for a pause. `None` when the tab is in neither state (a try is already running, or it is connected).
+    pub fn reconnect_now(&mut self, id: TabId) -> Option<Reconnect> {
+        let tab = self.list.iter_mut().find(|t| t.id == id)?;
+        let Kind::Ssh(ssh) = &mut tab.kind else { return None };
+        let waiting = tab.status == Status::Disconnected || (tab.status == Status::Reconnecting && ssh.retry_at.is_some());
+        if !waiting {
+            return None;
+        }
+        ssh.attempt = 0;
+        ssh.retry_at = None;
+        tab.status = Status::Reconnecting;
+        let job = reconnect_of(id, ssh);
+        self.sync();
+        Some(job)
+    }
+
+    /// Whether SSH tab `id` has a reconnect try running.
+    pub fn is_reconnecting(&self, id: TabId) -> bool {
+        self.list.iter().any(|t| {
+            t.id == id && t.status == Status::Reconnecting && matches!(&t.kind, Kind::Ssh(s) if s.retry_at.is_none())
+        })
+    }
+
+    /// The running try of SSH tab `id` failed for `reason`: plans the next one or gives up. Returns the tab's label and
+    /// whether it gave up; `None` when no try was running.
+    pub fn ssh_reconnect_failed(&mut self, id: TabId, kind: LostKind, reason: &str, autoreconnect: bool, now: Instant) -> Option<(String, bool)> {
+        if !self.is_reconnecting(id) {
+            return None;
+        }
+        let tab = self.list.iter_mut().find(|t| t.id == id)?;
+        let Kind::Ssh(ssh) = &mut tab.kind else { return None };
+        ssh.attempt += 1;
+        ssh.loss = Some(Loss { reason: clean_reason(reason), kind });
+        tab.status = plan_retry(ssh, autoreconnect, now);
+        let out = (ssh.label.clone(), tab.status == Status::Disconnected);
+        self.sync();
+        Some(out)
+    }
+
+    /// What the shown tab's surface says about its connection.
+    pub fn active_link(&self) -> Link {
+        let tab = match self.active {
+            Active::Tab(id) => self.list.iter().find(|t| t.id == id),
+            Active::Vault => None,
+        };
+        let Some(tab) = tab else { return Link { tone: Tone::Ok, notice: String::new(), can_reconnect: false } };
+        let tone = tone(tab.status);
+        let Kind::Ssh(ssh) = &tab.kind else { return Link { tone, notice: String::new(), can_reconnect: false } };
+        let reason = ssh.loss.as_ref().map_or("", |l| l.reason.as_str());
+        match tab.status {
+            Status::Disconnected => Link { tone, notice: format!("Disconnected: {reason}"), can_reconnect: true },
+            Status::Reconnecting => {
+                Link { tone, notice: format!("{} · {reason}", reconnecting_text(ssh)), can_reconnect: ssh.retry_at.is_some() }
+            }
+            _ => Link { tone, notice: String::new(), can_reconnect: false },
+        }
     }
 
     /// Marks SSH tab `id` failed; returns its label, `None` when the tab is gone.
@@ -473,14 +655,9 @@ impl Tabs {
         };
         let (sub, monogram) = match &tab.kind {
             Kind::Local => (format!("Local · {}", self.shell), monogram(&self.shell).to_string()),
-            Kind::Ssh(ssh) => (ssh_sub(ssh), host_monogram(&ssh.label)),
+            Kind::Ssh(ssh) => (ssh_sub(ssh, tab.status), host_monogram(&ssh.label)),
         };
-        let status = match tab.status {
-            Status::Connecting => Tone::Warn,
-            Status::Running => Tone::Ok,
-            Status::Failed => Tone::Danger,
-            Status::Exited => Tone::Neutral,
-        };
+        let status = tone(tab.status);
         TabItem {
             id: tab.id,
             title: tab.label().into(),
@@ -495,8 +672,58 @@ impl Tabs {
     }
 }
 
-/// `user@host` (with `:port` when not 22), then how long the shell has been open.
-fn ssh_sub(ssh: &SshTab) -> String {
+fn tone(status: Status) -> Tone {
+    match status {
+        Status::Connecting | Status::Reconnecting => Tone::Warn,
+        Status::Running => Tone::Ok,
+        Status::Failed | Status::Disconnected => Tone::Danger,
+        Status::Exited => Tone::Neutral,
+    }
+}
+
+/// How many automatic tries a loss gets before the tab gives up.
+fn reconnect_tries() -> u32 {
+    (0..).take_while(|n| should_retry(LostKind::Network, *n, true)).count() as u32
+}
+
+/// "Reconnecting · n/10": `n` is the try that is running or next.
+fn reconnecting_text(ssh: &SshTab) -> String {
+    let tries = reconnect_tries();
+    format!("Reconnecting · {}/{tries}", (ssh.attempt + 1).min(tries))
+}
+
+/// Plans the next automatic try after the loss in `ssh`, or leaves the tab for the user. Never retries when automatic
+/// reconnecting is off, once the tries are used up, or when retrying cannot help (sign-in, host key).
+fn plan_retry(ssh: &mut SshTab, autoreconnect: bool, now: Instant) -> Status {
+    let kind = ssh.loss.as_ref().map_or(LostKind::Network, |l| l.kind);
+    if should_retry(kind, ssh.attempt, autoreconnect) {
+        ssh.retry_at = Some(now + backoff(ssh.attempt));
+        Status::Reconnecting
+    } else {
+        ssh.retry_at = None;
+        Status::Disconnected
+    }
+}
+
+fn reconnect_of(id: TabId, ssh: &SshTab) -> Reconnect {
+    Reconnect { id, key: ssh.conn_key.clone(), target: ssh.target.clone(), signin: ssh.signin.clone() }
+}
+
+/// A server-supplied reason made safe to display.
+fn clean_reason(reason: &str) -> String {
+    let text: String = reason.chars().filter(|c| !c.is_control()).take(REASON_MAX).collect();
+    let text = text.trim();
+    if text.is_empty() { "connection closed".to_string() } else { text.to_string() }
+}
+
+/// `user@host` (with `:port` when not 22), then how long the shell has been open; while the connection is down, what
+/// is being done about it.
+fn ssh_sub(ssh: &SshTab, status: Status) -> String {
+    match status {
+        Status::Reconnecting => return reconnecting_text(ssh),
+        Status::Disconnected => return "Disconnected".to_string(),
+        _ => {}
+    }
     let t = &ssh.target;
     let host = host_for_address(&t.host);
     let address = if t.port == 22 { format!("{}@{host}", t.user) } else { format!("{}@{host}:{}", t.user, t.port) };
@@ -648,6 +875,162 @@ mod tests {
         assert_eq!(titles(&tabs), ["build box"], "a rename wins over the program's title");
         tabs.rename(id, "   ");
         assert_eq!(titles(&tabs), ["vim"]);
+    }
+
+    fn key() -> ConnKey {
+        ConnKey::Adhoc { user: "u".into(), host: "h".into(), port: 22 }
+    }
+
+    /// A running SSH tab on `key()` holding connection generation `generation`.
+    fn ssh_tab(tabs: &mut Tabs, generation: u64) -> TabId {
+        let id = tabs.new_ssh(key(), Target { host: "h".into(), port: 22, user: "u".into() }, "h", Signin::Password);
+        let (view, _sent, _tx) = view_on_wire();
+        tabs.views.insert(id, view);
+        let tab = tabs.list.iter_mut().find(|t| t.id == id).unwrap();
+        tab.status = Status::Running;
+        let Kind::Ssh(ssh) = &mut tab.kind else { unreachable!() };
+        ssh.lease_gen = Some(generation);
+        id
+    }
+
+    fn status(tabs: &Tabs, id: TabId) -> Status {
+        tabs.list.iter().find(|t| t.id == id).unwrap().status
+    }
+
+    fn sub(tabs: &Tabs, id: TabId) -> String {
+        tabs.model().iter().find(|r| r.id == id).unwrap().sub.to_string()
+    }
+
+    #[test]
+    fn a_loss_report_about_a_replaced_connection_never_disconnects_the_tab() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let id = ssh_tab(&mut tabs, 8);
+        let now = Instant::now();
+        assert_eq!(tabs.ssh_lost(&key(), 7, "late", LostKind::Network, true, now), 0);
+        assert_eq!(status(&tabs, id), Status::Running);
+        assert_eq!(tabs.ssh_lost(&key(), 8, "reset", LostKind::Network, true, now), 1);
+        assert_eq!(status(&tabs, id), Status::Reconnecting);
+    }
+
+    #[test]
+    fn every_tab_on_the_lost_connection_goes_down_and_other_hosts_stay_up() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let (a, b) = (ssh_tab(&mut tabs, 3), ssh_tab(&mut tabs, 3));
+        let other = ssh_tab(&mut tabs, 4);
+        let now = Instant::now();
+        assert_eq!(tabs.ssh_lost(&key(), 3, "reset", LostKind::Network, false, now), 2);
+        assert_eq!([status(&tabs, a), status(&tabs, b)], [Status::Disconnected; 2]);
+        assert_eq!(status(&tabs, other), Status::Running, "it holds another generation");
+        let elsewhere = ConnKey::Adhoc { user: "u".into(), host: "other".into(), port: 22 };
+        assert_eq!(tabs.ssh_lost(&elsewhere, 3, "x", LostKind::Network, false, now), 0);
+    }
+
+    #[test]
+    fn a_dropped_connection_waits_for_the_user_unless_autoreconnect_is_on_and_the_cause_is_the_network() {
+        let now = Instant::now();
+        for (kind, auto, expect) in [
+            (LostKind::Network, true, Status::Reconnecting),
+            (LostKind::Network, false, Status::Disconnected),
+            (LostKind::Auth, true, Status::Disconnected),
+            (LostKind::HostKey, true, Status::Disconnected),
+        ] {
+            let mut tabs = Tabs::new(Fonts::load(None), false);
+            let id = ssh_tab(&mut tabs, 1);
+            tabs.ssh_lost(&key(), 1, "gone", kind, auto, now);
+            assert_eq!(status(&tabs, id), expect, "{kind:?} autoreconnect={auto}");
+            assert!(tabs.take_due(now + Duration::from_secs(3600)).len() == usize::from(expect == Status::Reconnecting));
+        }
+    }
+
+    #[test]
+    fn retries_wait_one_two_four_seconds_and_stop_after_ten_tries() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let id = ssh_tab(&mut tabs, 1);
+        let mut now = Instant::now();
+        tabs.ssh_lost(&key(), 1, "gone", LostKind::Network, true, now);
+        assert_eq!(sub(&tabs, id), "Reconnecting · 1/10");
+        let mut waits = Vec::new();
+        let mut tries = 0;
+        while status(&tabs, id) == Status::Reconnecting {
+            let Some(Kind::Ssh(SshTab { retry_at: Some(at), .. })) = tabs.list.iter().find(|t| t.id == id).map(|t| t.kind.clone())
+            else {
+                panic!("a pause is planned");
+            };
+            waits.push((at - now).as_secs());
+            assert!(tabs.take_due(at - Duration::from_millis(1)).is_empty(), "not before the pause is over");
+            now = at;
+            assert_eq!(tabs.take_due(now).len(), 1);
+            assert!(tabs.is_reconnecting(id));
+            tries += 1;
+            tabs.ssh_reconnect_failed(id, LostKind::Network, "refused", true, now);
+        }
+        assert_eq!(tries, 10);
+        assert_eq!(waits[..6], [1, 2, 4, 8, 16, 30]);
+        assert_eq!(status(&tabs, id), Status::Disconnected);
+        assert_eq!(sub(&tabs, id), "Disconnected");
+        assert!(tabs.take_due(now + Duration::from_secs(3600)).is_empty());
+    }
+
+    #[test]
+    fn a_refused_login_or_host_key_during_a_retry_ends_the_retrying() {
+        for kind in [LostKind::Auth, LostKind::HostKey] {
+            let mut tabs = Tabs::new(Fonts::load(None), false);
+            let id = ssh_tab(&mut tabs, 1);
+            let now = Instant::now();
+            tabs.ssh_lost(&key(), 1, "gone", LostKind::Network, true, now);
+            tabs.take_due(now + Duration::from_secs(1));
+            let (_, gave_up) = tabs.ssh_reconnect_failed(id, kind, "denied", true, now).unwrap();
+            assert!(gave_up, "{kind:?}");
+            assert_eq!(status(&tabs, id), Status::Disconnected);
+        }
+    }
+
+    #[test]
+    fn the_users_reconnect_starts_at_once_with_the_counter_back_at_zero() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let id = ssh_tab(&mut tabs, 1);
+        let mut now = Instant::now();
+        tabs.ssh_lost(&key(), 1, "gone", LostKind::Network, true, now);
+        for _ in 0..10 {
+            now += Duration::from_secs(60);
+            tabs.take_due(now);
+            tabs.ssh_reconnect_failed(id, LostKind::Network, "refused", true, now);
+        }
+        assert_eq!(status(&tabs, id), Status::Disconnected);
+        let job = tabs.reconnect_now(id).expect("manual reconnect is always available");
+        assert_eq!((job.id, job.key), (id, key()));
+        assert_eq!(sub(&tabs, id), "Reconnecting · 1/10");
+        assert!(tabs.reconnect_now(id).is_none(), "a try is already running");
+        // It also cuts a pause short.
+        tabs.ssh_reconnect_failed(id, LostKind::Network, "refused", true, now);
+        assert_eq!(status(&tabs, id), Status::Reconnecting);
+        assert_eq!(sub(&tabs, id), "Reconnecting · 2/10");
+        assert!(tabs.reconnect_now(id).is_some());
+    }
+
+    #[test]
+    fn closing_a_tab_cancels_its_pending_reconnect() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let id = ssh_tab(&mut tabs, 1);
+        let now = Instant::now();
+        tabs.ssh_lost(&key(), 1, "gone", LostKind::Network, true, now);
+        assert!(tabs.close(id));
+        assert!(tabs.take_due(now + Duration::from_secs(3600)).is_empty());
+    }
+
+    #[test]
+    fn the_surface_shows_why_the_tab_is_down_and_offers_reconnect() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let id = ssh_tab(&mut tabs, 1);
+        assert!(tabs.active_link().notice.is_empty());
+        let now = Instant::now();
+        tabs.ssh_lost(&key(), 1, "keepalive timed out\u{1b}[2J", LostKind::Network, false, now);
+        let link = tabs.active_link();
+        assert_eq!(link.notice, "Disconnected: keepalive timed out[2J");
+        assert!(link.can_reconnect);
+        assert!(matches!(link.tone, Tone::Danger));
+        tabs.reconnect_now(id);
+        assert!(!tabs.active_link().can_reconnect, "nothing to click while a try runs");
     }
 
     #[test]
