@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -20,6 +20,11 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
 use crate::pty::{LocalPty, default_shell};
 use crate::theme::Rgba;
+
+/// Output chunks a transport's reader side may queue ahead of `pump`. A full queue holds the reader, so a flood waits
+/// at its source (the program's pseudo-terminal, the server's SSH window) instead of piling up in memory faster than
+/// `pump` parses it.
+pub const OUTPUT_QUEUE: usize = 64;
 
 /// What a transport's reader side reports.
 pub enum PtyEvent {
@@ -208,7 +213,7 @@ impl Terminal {
     pub fn spawn_local(cols: u16, rows: u16) -> io::Result<Terminal> {
         let size = Size::new(cols, rows);
         let (cols, rows) = (size.cols as u16, size.rows as u16);
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(OUTPUT_QUEUE);
         let pty = LocalPty::spawn(default_shell(), cols, rows, tx)?;
         Ok(Terminal::with_transport(Box::new(pty), rx, cols, rows))
     }
@@ -611,6 +616,7 @@ pub fn alternate_scroll_bytes(mode: &InputMode, up: bool, n: usize) -> Vec<u8> {
 mod tests {
     use super::*;
     use portable_pty::CommandBuilder;
+    use std::sync::mpsc::channel;
 
     const WAIT: Duration = Duration::from_secs(20);
 
@@ -632,7 +638,7 @@ mod tests {
     }
 
     fn local(cmd: CommandBuilder) -> Terminal {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(OUTPUT_QUEUE);
         let pty = LocalPty::spawn(cmd, 80, 24, tx).expect("spawn on a local pty");
         Terminal::with_transport(Box::new(pty), rx, 80, 24)
     }

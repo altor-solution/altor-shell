@@ -19,7 +19,7 @@ const META_LAST_PULLED_REV: &str = "last_pulled_rev";
 const META_PENDING_VAULT: &str = "pending_vault";
 
 /// Schema version written to `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS items (
@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS vault (
     wrapped_key BLOB NOT NULL,
     key_check BLOB NOT NULL,
     updated_at INTEGER NOT NULL,
-    dirty INTEGER NOT NULL
+    dirty INTEGER NOT NULL,
+    mac BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY NOT NULL,
@@ -109,6 +110,9 @@ pub struct VaultRow {
     pub wrapped_key: Vec<u8>,
     pub key_check: Vec<u8>,
     pub updated_at: i64,
+    /// Authenticates every field above (`dirty` aside) under the vault key; see
+    /// [`crate::vault::verify_vault_row`].
+    pub mac: Vec<u8>,
     pub dirty: bool,
 }
 
@@ -169,8 +173,15 @@ impl Store {
             return Err(StoreError::UnsupportedSchema(version));
         }
         if version < SCHEMA_VERSION {
+            // A version 1 database keeps its tables; only the vault row gains its MAC column. Its
+            // row has no MAC and so no longer unlocks: version 1 vaults are not carried over.
+            let upgrade = if version == 1 {
+                "ALTER TABLE vault ADD COLUMN mac BLOB NOT NULL DEFAULT x'';"
+            } else {
+                ""
+            };
             conn.execute_batch(&format!(
-                "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {SCHEMA} {upgrade} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
         }
         Ok(Store {
@@ -191,7 +202,7 @@ impl Store {
         let conn = self.conn();
         let row = conn
             .query_row(
-                "SELECT vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty \
+                "SELECT vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty, mac \
                  FROM vault LIMIT 1",
                 [],
                 |r| {
@@ -202,6 +213,7 @@ impl Store {
                         wrapped_key: r.get(3)?,
                         key_check: r.get(4)?,
                         updated_at: r.get(5)?,
+                        mac: r.get(7)?,
                         dirty: r.get::<_, i64>(6)? != 0,
                     })
                 },
@@ -216,8 +228,8 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM vault", [])?;
         tx.execute(
-            "INSERT INTO vault (vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO vault (vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty, mac) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 v.vault_id,
                 v.salt,
@@ -225,7 +237,8 @@ impl Store {
                 v.wrapped_key,
                 v.key_check,
                 v.updated_at,
-                v.dirty as i64
+                v.dirty as i64,
+                v.mac
             ],
         )?;
         tx.commit()?;
@@ -450,19 +463,31 @@ impl Store {
     /// Queues `pending`, but only while the local vault row is still the one stamped
     /// `snapshot_updated_at` and older than `pending`. A local row not pushed yet is no exception:
     /// when both devices changed the password, the later change wins. Otherwise a local password
-    /// change won the race and any queued row is dropped. Returns whether it was queued.
+    /// change won the race and any queued row is dropped. A row already queued that is at least as
+    /// new stays: replaying an earlier password change cannot undo a later one. Returns whether it
+    /// was queued.
     pub fn set_pending_vault(&self, pending: &VaultRow, snapshot_updated_at: i64) -> StoreResult<bool> {
         let json = serde_json::to_string(pending).expect("VaultRow serializes");
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let queued = vault_superseded(&tx, snapshot_updated_at, pending.updated_at)?;
+        let superseded = vault_superseded(&tx, snapshot_updated_at, pending.updated_at)?;
+        let held: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_PENDING_VAULT],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|json| serde_json::from_str::<VaultRow>(&json).ok())
+            .map(|held| held.updated_at);
+        let queued = superseded && held.is_none_or(|at| at < pending.updated_at);
         if queued {
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![META_PENDING_VAULT, json],
             )?;
-        } else {
+        } else if !superseded {
             tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
         }
         tx.commit()?;
@@ -488,15 +513,16 @@ impl Store {
         }
         tx.execute("DELETE FROM vault", [])?;
         tx.execute(
-            "INSERT INTO vault (vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+            "INSERT INTO vault (vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty, mac) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
             params![
                 pending.vault_id,
                 pending.salt,
                 pending.kdf_params,
                 pending.wrapped_key,
                 pending.key_check,
-                pending.updated_at
+                pending.updated_at,
+                pending.mac
             ],
         )?;
         tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
@@ -556,5 +582,32 @@ mod tests {
         assert_eq!(counts.get("host"), Some(&2));
         assert_eq!(counts.get("key"), Some(&1));
         assert_eq!(counts.get("forward"), None);
+    }
+
+    fn vault_row(updated_at: i64) -> VaultRow {
+        VaultRow {
+            vault_id: "v".into(),
+            salt: vec![1; 16],
+            kdf_params: "{}".into(),
+            wrapped_key: vec![2; 72],
+            key_check: vec![3; 57],
+            updated_at,
+            mac: vec![4; 40],
+            dirty: false,
+        }
+    }
+
+    #[test]
+    fn an_older_vault_row_never_replaces_a_newer_one_already_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        store.put_vault_row(&vault_row(10)).unwrap();
+        assert!(store.set_pending_vault(&vault_row(30), 10).unwrap());
+
+        // An earlier password change replayed after a later one was queued.
+        assert!(!store.set_pending_vault(&vault_row(20), 10).unwrap());
+        assert_eq!(store.pending_vault().unwrap(), Some(vault_row(30)));
+        assert!(store.set_pending_vault(&vault_row(40), 10).unwrap());
+        assert_eq!(store.pending_vault().unwrap(), Some(vault_row(40)));
     }
 }

@@ -96,11 +96,28 @@ pub fn match_known_host(entries: &[KnownHostEntry], host: &str, port: u16, key: 
     })
 }
 
+/// The user chose to trust `entry`, whose key was unknown for its host and port when asked. Decided again against the
+/// store as it is now, not as it was when the question was asked: meanwhile another prompt for the same host, or
+/// sync, may have stored a key. `Trusted` once the key is trusted (stored now, or already there); `Mismatch` when
+/// another key is stored for the host and port, and then nothing is stored. Never `Unknown`.
+pub fn trust_first_use(store: &mut dyn HostKeyStore, entry: KnownHostEntry) -> io::Result<HostKeyMatch> {
+    let key = PublicKey::from_openssh(&entry.key_openssh)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    match match_known_host(&store.entries_for(&entry.host, entry.port), &entry.host, entry.port, &key) {
+        HostKeyMatch::Unknown => {
+            store.trust(entry)?;
+            Ok(HostKeyMatch::Trusted)
+        }
+        decided => Ok(decided),
+    }
+}
+
 /// Where trusted host keys are kept.
 pub trait HostKeyStore {
     /// The entries stored for `host:port`.
     fn entries_for(&self, host: &str, port: u16) -> Vec<KnownHostEntry>;
-    /// Adds a trusted key (no-op when the same key is already stored for that host and port).
+    /// Adds a trusted key (no-op when the same key is already stored for that host and port). Refused when a
+    /// different key is stored for that host and port: a second key would make the host trusted with either.
     fn trust(&mut self, entry: KnownHostEntry) -> io::Result<()>;
     /// Replaces every key stored for `host:port` with `entry`.
     fn replace(&mut self, host: &str, port: u16, entry: KnownHostEntry) -> io::Result<()>;
@@ -259,8 +276,12 @@ impl HostKeyStore for VaultHostKeyStore {
         let mut guard = self.vault.borrow_mut();
         let vault = guard.as_mut().ok_or_else(|| io::Error::other("the vault is locked"))?;
         let name = host_port(&entry.host, entry.port);
-        if known_host_items(vault).any(|(_, k)| names_host(k, &name) && same_key(&k.public_key, &entry.key_openssh)) {
+        let stored: Vec<&KnownHost> = known_host_items(vault).filter(|(_, k)| names_host(k, &name)).map(|(_, k)| k).collect();
+        if stored.iter().any(|k| same_key(&k.public_key, &entry.key_openssh)) {
             return Ok(());
+        }
+        if !stored.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "another key is already trusted for this host"));
         }
         vault.put(Item::new(ItemData::KnownHost(record_of(&entry)))).map_err(store_error)
     }
@@ -711,5 +732,54 @@ plain.example {k}
     fn a_locked_vault_refuses_to_trust() {
         let mut store = VaultHostKeyStore::new(Rc::new(RefCell::new(None)));
         assert!(store.trust(KnownHostEntry::new("srv", 22, &key(1))).is_err());
+    }
+
+    #[test]
+    fn the_store_never_trusts_a_second_key_for_the_same_host_and_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let cell = open_vault(&dir);
+        let mut store = VaultHostKeyStore::new(cell.clone());
+        store.trust(KnownHostEntry::new("srv", 22, &key(1))).unwrap();
+
+        assert!(store.trust(KnownHostEntry::new("srv", 22, &key(2))).is_err());
+        assert!(store.trust(KnownHostEntry::new("SRV", 22, &key(2))).is_err(), "host names match without case");
+        assert_eq!(count(&cell), 1);
+        assert!(matches!(match_known_host(&store.entries_for("srv", 22), "srv", 22, &key(2)), HostKeyMatch::Mismatch(_)));
+        store.trust(KnownHostEntry::new("srv", 2222, &key(2))).unwrap();
+        assert_eq!(count(&cell), 2, "another port is another host");
+    }
+
+    #[test]
+    fn trusting_after_another_prompt_stored_a_different_key_is_a_mismatch_and_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cell = open_vault(&dir);
+        let mut store = VaultHostKeyStore::new(cell.clone());
+        // Two first-connection prompts for srv:22 are open, both asked while nothing was stored.
+        let (first, second) = (KnownHostEntry::new("srv", 22, &key(1)), KnownHostEntry::new("srv", 22, &key(2)));
+        assert_eq!(match_known_host(&store.entries_for("srv", 22), "srv", 22, &key(2)), HostKeyMatch::Unknown);
+
+        assert_eq!(trust_first_use(&mut store, first).unwrap(), HostKeyMatch::Trusted);
+        let HostKeyMatch::Mismatch(m) = trust_first_use(&mut store, second).unwrap() else {
+            panic!("the second key must be reported as a changed key");
+        };
+        assert_eq!(m.stored, vec![("ssh-ed25519".to_owned(), fingerprint(&key(1)))]);
+        assert_eq!(m.new_fp, fingerprint(&key(2)));
+        assert_eq!(count(&cell), 1);
+        assert!(matches!(match_known_host(&store.entries_for("srv", 22), "srv", 22, &key(2)), HostKeyMatch::Mismatch(_)));
+    }
+
+    #[test]
+    fn a_key_synced_in_while_the_prompt_was_open_decides_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let cell = open_vault(&dir);
+        let mut store = VaultHostKeyStore::new(cell.clone());
+        // Another device trusted srv:22's key; sync writes it while this device's prompt is still open.
+        let synced = record_of(&KnownHostEntry::new("srv", 22, &key(1)));
+        cell.borrow_mut().as_mut().unwrap().put(Item::new(ItemData::KnownHost(synced))).unwrap();
+
+        assert_eq!(trust_first_use(&mut store, KnownHostEntry::new("srv", 22, &key(1))).unwrap(), HostKeyMatch::Trusted);
+        assert_eq!(count(&cell), 1, "the same key is not stored twice");
+        assert!(matches!(trust_first_use(&mut store, KnownHostEntry::new("srv", 22, &key(2))).unwrap(), HostKeyMatch::Mismatch(_)));
+        assert_eq!(count(&cell), 1, "a different key is not stored next to it");
     }
 }

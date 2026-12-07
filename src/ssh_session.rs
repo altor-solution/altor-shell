@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, KnownHostEntry, match_known_host};
+use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, KnownHostEntry, match_known_host, trust_first_use};
 use altor_shell_core::vault::{Item, ItemData, UnlockedVault};
 use altor_shell_core::ssh::{
     self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostId, HostKeyVerdict, Lease, LostKind, OsId,
@@ -447,7 +447,8 @@ impl SshSession {
     }
 
     /// "Trust and connect": stores the key, then lets the connection go on. A prompt the runtime already gave up on
-    /// stores nothing.
+    /// stores nothing. A key stored for the host since the prompt was raised decides instead: the same key connects,
+    /// another one is a changed key and refuses, exactly as if it had been stored before the connection began.
     fn trust(&mut self, ui: &App) {
         let Some(prompt) = self.take_shown(ui) else { return };
         let Prompt::Trust { label, entry, reply, .. } = prompt else {
@@ -459,12 +460,21 @@ impl SshSession {
             return;
         }
         let saved = match &mut self.store {
-            Ok(store) => store.trust(entry).map_err(|e| e.to_string()),
+            Ok(store) => trust_first_use(store.as_mut(), entry.clone()).map_err(|e| e.to_string()),
             Err(e) => Err(e.clone()),
         };
         match saved {
-            Ok(()) => {
+            Ok(HostKeyMatch::Trusted) => {
                 let _ = reply.send(HostKeyVerdict::Accept);
+            }
+            Ok(HostKeyMatch::Mismatch(mismatch)) => {
+                let stored = mismatch.stored.clone();
+                let _ = reply.send(HostKeyVerdict::Mismatch(mismatch));
+                self.queue.push_back(Prompt::Changed { label, entry, stored });
+            }
+            Ok(HostKeyMatch::Unknown) => {
+                let _ = reply.send(HostKeyVerdict::Reject);
+                overlay::toast_error(&format!("{label}: the host key could not be saved"));
             }
             Err(e) => {
                 let _ = reply.send(HostKeyVerdict::Reject);

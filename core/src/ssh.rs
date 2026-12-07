@@ -12,7 +12,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::mpsc::{self as std_mpsc, Receiver, Sender};
+use std::sync::mpsc::{self as std_mpsc, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::forward::{ChannelOpener, ForwardManager, ForwardSpec, ForwardTransport, ForwardUpdate, RemoteRoutes};
 use crate::known_hosts::HostKeyMismatch;
-use crate::term::{PtyEvent, Transport};
+use crate::term::{OUTPUT_QUEUE, PtyEvent, Transport};
 
 /// A saved host's id in the vault.
 pub type HostId = String;
@@ -259,6 +259,8 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_MAX: usize = 3;
 /// How long a channel that saw its connection vanish waits for the connection's own explanation.
 const LOST_REASON_WAIT: Duration = Duration::from_secs(2);
+/// How often a shell reader held by a full output queue looks for room again; well under one UI frame.
+const OUTPUT_QUEUE_RETRY: Duration = Duration::from_millis(2);
 /// Automatic reconnect attempts per loss; the caller's counter starts at 0 and resets on success.
 const MAX_RECONNECT_ATTEMPTS: u32 = 10;
 const MAX_BACKOFF_SECS: u64 = 30;
@@ -768,6 +770,72 @@ impl client::Handler for SshHandler {
         self.routes.dispatch(connected_address, connected_port, accept);
         Ok(())
     }
+
+    // Every other channel a server may open is refused (a dropped `reply` rejects it). russh accepts them by default,
+    // and an accepted channel nobody reads still holds client memory and widens its window as the server sends; agent
+    // and X11 forwarding are never requested either.
+
+    async fn server_channel_open_session(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _host_to_connect: &str,
+        _port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _socket_path: &str,
+        _reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _socket_path: &str,
+        _reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        _reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Sends the event built around a fresh reply channel and waits up to `timeout` for the answer.
@@ -1019,7 +1087,7 @@ async fn open_shell(
     channel.request_shell(true).await.map_err(channel_error)?;
     let (mut read, write) = channel.split();
 
-    let (pty_tx, pty_rx) = std_mpsc::channel();
+    let (pty_tx, pty_rx) = std_mpsc::sync_channel(OUTPUT_QUEUE);
     let mut lost = conn.lost.clone();
     tokio::spawn(async move {
         let mut status = None;
@@ -1028,7 +1096,7 @@ async fn open_shell(
         while let Some(msg) = read.wait().await {
             match msg {
                 ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                    if pty_tx.send(PtyEvent::Data(data.to_vec())).is_err() {
+                    if !queue_output(&pty_tx, PtyEvent::Data(data.to_vec())).await {
                         ended_cleanly = true;
                         break;
                     }
@@ -1042,10 +1110,10 @@ async fn open_shell(
             }
         }
         if ended_cleanly || status.is_some() {
-            let _ = pty_tx.send(PtyEvent::Exit(status));
+            queue_output(&pty_tx, PtyEvent::Exit(status)).await;
         } else {
             let reason = tokio::time::timeout(LOST_REASON_WAIT, lost_reason(&mut lost)).await;
-            let _ = pty_tx.send(PtyEvent::Lost(reason.unwrap_or_else(|_| "connection closed".into())));
+            queue_output(&pty_tx, PtyEvent::Lost(reason.unwrap_or_else(|_| "connection closed".into()))).await;
         }
     });
 
@@ -1069,6 +1137,23 @@ async fn open_shell(
     });
 
     Ok((SshTransport { writes: write_tx }, pty_rx))
+}
+
+/// Waits until the terminal has room for `event`, then queues it; false once the terminal is gone. While this waits the
+/// channel is not read, so russh's per-channel buffer fills and the server is held by the SSH window: a server that
+/// sends faster than the terminal parses costs a bounded queue, never unbounded memory. The terminal drains a std
+/// receiver that cannot wake an async sender, hence the short sleep between tries.
+async fn queue_output(tx: &SyncSender<PtyEvent>, mut event: PtyEvent) -> bool {
+    loop {
+        match tx.try_send(event) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(back)) => {
+                event = back;
+                tokio::time::sleep(OUTPUT_QUEUE_RETRY).await;
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
 }
 
 /// Waits for the connection's end and returns why.
@@ -1243,7 +1328,7 @@ mod tests {
 
     use russh::keys::ssh_key::private::Ed25519Keypair;
     use russh::server::{self, Msg, Session};
-    use russh::{Channel, ChannelId};
+    use russh::{Channel, ChannelId, ChannelWriteHalf};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -1260,6 +1345,15 @@ mod tests {
     const OS_RELEASE: &str = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n";
     const ECDSA_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDTRmBgJsgKhAkXQd3v4JDWEmW9QVaKDE6PXKlTkOPs19ta9rM9bng+7Upc6NmK2Pqu+7DkRQBnEJe1RWcG4D6o=";
     const WAIT: Duration = Duration::from_secs(20);
+    /// What a shell sends after `flood`: far more than the client's output queue, russh's channel buffer and the SSH
+    /// window hold together (about 5 MiB with these chunks).
+    const FLOOD_BYTES: usize = 32 << 20;
+    const FLOOD_CHUNK: usize = 16 << 10;
+
+    /// The byte at `offset` of the flood: a pattern that shows any loss or reordering.
+    fn flood_byte(offset: usize) -> u8 {
+        (offset % 251) as u8
+    }
 
     fn private_key(seed: u8) -> PrivateKey {
         PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]))
@@ -1271,12 +1365,19 @@ mod tests {
 
     // ---- in-process SSH server
 
-    /// Accepts `PASSWORD` or the allowed client key, opens shells that echo, and answers `cat /etc/os-release`.
+    /// Accepts `PASSWORD` or the allowed client key, opens shells that echo (`flood` sends `FLOOD_BYTES` instead), and
+    /// answers `cat /etc/os-release`.
     #[derive(Clone)]
     struct ShellServer {
         client_key: Option<PublicKey>,
         /// The server side of the last session that asked for a remote forward, to forward connections through.
         remote: Arc<Mutex<Option<server::Handle>>>,
+        /// The server side of the last session that opened a channel, to open channels of its own through.
+        session: Arc<Mutex<Option<server::Handle>>>,
+        /// The write side of this connection's channels, for the flood.
+        writers: Arc<Mutex<HashMap<ChannelId, ChannelWriteHalf<Msg>>>>,
+        /// Flood bytes the client's SSH window has let through so far.
+        flooded: Arc<AtomicUsize>,
     }
 
     impl server::Handler for ShellServer {
@@ -1297,10 +1398,14 @@ mod tests {
 
         async fn channel_open_session(
             &mut self,
-            _channel: Channel<Msg>,
+            channel: Channel<Msg>,
             reply: server::ChannelOpenHandle,
-            _session: &mut Session,
+            session: &mut Session,
         ) -> Result<(), Self::Error> {
+            *self.session.lock().unwrap() = Some(session.handle());
+            // The read half is dropped: what the client sends arrives through `data` below.
+            let (_, write) = channel.split();
+            self.writers.lock().unwrap().insert(write.id(), write);
             reply.accept().await;
             Ok(())
         }
@@ -1316,6 +1421,19 @@ mod tests {
                 session.exit_status_request(channel, 7)?;
                 session.eof(channel)?;
                 session.close(channel)?;
+            } else if data == b"flood\r" {
+                let write = self.writers.lock().unwrap().remove(&channel).expect("an open shell");
+                let flooded = self.flooded.clone();
+                tokio::spawn(async move {
+                    for start in (0..FLOOD_BYTES).step_by(FLOOD_CHUNK) {
+                        let chunk: Vec<u8> = (start..start + FLOOD_CHUNK).map(flood_byte).collect();
+                        // Waits while the client's SSH window is closed.
+                        if write.data(&chunk[..]).await.is_err() {
+                            return;
+                        }
+                        flooded.store(start + FLOOD_CHUNK, Ordering::SeqCst);
+                    }
+                });
             } else {
                 session.data(channel, data.to_vec())?;
             }
@@ -1375,6 +1493,8 @@ mod tests {
         /// Sessions that have ended.
         ended: Arc<AtomicUsize>,
         remote: Arc<Mutex<Option<server::Handle>>>,
+        session: Arc<Mutex<Option<server::Handle>>>,
+        flooded: Arc<AtomicUsize>,
         _runtime: tokio::runtime::Runtime,
     }
 
@@ -1391,11 +1511,20 @@ mod tests {
         let connections = Arc::new(AtomicUsize::new(0));
         let ended = Arc::new(AtomicUsize::new(0));
         let remote = Arc::new(Mutex::new(None));
+        let session = Arc::new(Mutex::new(None));
+        let flooded = Arc::new(AtomicUsize::new(0));
         let (accepted, finished, forwards) = (connections.clone(), ended.clone(), remote.clone());
+        let (sessions, flood) = (session.clone(), flooded.clone());
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
-                let handler = ShellServer { client_key: client_key.clone(), remote: forwards.clone() };
+                let handler = ShellServer {
+                    client_key: client_key.clone(),
+                    remote: forwards.clone(),
+                    session: sessions.clone(),
+                    writers: Arc::default(),
+                    flooded: flood.clone(),
+                };
                 let (config, finished) = (config.clone(), finished.clone());
                 tokio::spawn(async move {
                     if let Ok(session) = server::run_stream(config, stream, handler).await {
@@ -1405,7 +1534,7 @@ mod tests {
                 });
             }
         });
-        TestServer { port, connections, ended, remote, _runtime: runtime }
+        TestServer { port, connections, ended, remote, session, flooded, _runtime: runtime }
     }
 
     // ---- the caller's side, standing in for the UI
@@ -1893,6 +2022,76 @@ mod tests {
             }
         };
         assert_eq!(exit, Some(7));
+    }
+
+    /// A connected ad-hoc session to `server` with an open shell whose welcome has been read.
+    fn open_test_shell(server: &TestServer, c: &mut Caller, store: &mut VaultHostKeyStore) -> (SshTransport, Receiver<PtyEvent>) {
+        c.send(connect_cmd(adhoc(server.port), 1, server.port, stored_password(PASSWORD), vec![]));
+        let generation = c.settle(1, store, OnUnknown::Trust, &mut vec![]).unwrap();
+        let lease = Lease { key: adhoc(server.port), generation };
+        c.send(Cmd::OpenShell { lease, holder: tab(1), cols: 80, rows: 24, px_width: 0, px_height: 0 });
+        let Event::ShellOpened { transport, events: pty, .. } = c.next_shell_event() else { panic!("shell did not open") };
+        read_until(&pty, "welcome");
+        (transport, pty)
+    }
+
+    #[test]
+    fn ssh_shell_flood_is_held_at_the_server_until_read_then_arrives_whole_and_in_order() {
+        let server = start_server(private_key(1), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = store_in(&dir);
+        let mut c = caller(WAIT);
+        let (mut transport, pty) = open_test_shell(&server, &mut c, &mut store);
+
+        transport.write(b"flood\r").unwrap();
+        // Nothing reads the shell: the server gets stuck once the bounded queue and the SSH window are full.
+        let deadline = Instant::now() + WAIT;
+        let mut sent = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            let now = server.flooded.load(Ordering::SeqCst);
+            if now > 0 && now == sent {
+                break;
+            }
+            sent = now;
+            assert!(Instant::now() < deadline, "the flood never stalled ({sent} bytes sent)");
+        }
+        assert!(sent < FLOOD_BYTES / 3, "{sent} of {FLOOD_BYTES} bytes were taken in while nothing read them");
+
+        let mut received = 0;
+        while received < FLOOD_BYTES {
+            let PtyEvent::Data(bytes) = pty.recv_timeout(WAIT).expect("the flood stopped") else {
+                panic!("the shell ended mid-flood")
+            };
+            for byte in bytes {
+                assert_eq!(byte, flood_byte(received), "byte {received} lost or out of order");
+                received += 1;
+            }
+        }
+        assert_eq!(received, FLOOD_BYTES);
+        assert_eq!(server.flooded.load(Ordering::SeqCst), FLOOD_BYTES);
+    }
+
+    #[test]
+    fn ssh_channels_the_server_opens_unasked_are_refused() {
+        let server = start_server(private_key(1), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = store_in(&dir);
+        let mut c = caller(WAIT);
+        let (mut transport, pty) = open_test_shell(&server, &mut c, &mut store);
+        let handle = server.session.lock().unwrap().clone().expect("the shell's session");
+        let open = |what: &str, result: Result<Channel<Msg>, russh::Error>| assert!(result.is_err(), "{what} was accepted");
+
+        let rt = &server._runtime;
+        open("session", rt.block_on(handle.channel_open_session()));
+        open("x11", rt.block_on(handle.channel_open_x11("203.0.113.9", 6010)));
+        open("agent", rt.block_on(handle.channel_open_agent()));
+        open("direct-tcpip", rt.block_on(handle.channel_open_direct_tcpip("127.0.0.1", 22, "203.0.113.9", 40000)));
+        open("direct-streamlocal", rt.block_on(handle.channel_open_direct_streamlocal("/tmp/agent.sock")));
+        open("forwarded-streamlocal", rt.block_on(handle.channel_open_forwarded_streamlocal("/tmp/agent.sock")));
+
+        transport.write(b"still here").unwrap();
+        read_until(&pty, "still here");
     }
 
     #[test]

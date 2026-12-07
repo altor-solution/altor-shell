@@ -747,6 +747,8 @@ async fn server_vault_doc_that_fails_verification_is_not_adopted() {
         "wrapped_key = 'Z2FyYmFnZQ=='".to_owned(),
         format!("key_check = '{foreign_check}'"),
         r#"kdf_params = '{"alg":"argon2id","m":4294967295,"t":10,"p":16,"v":19}'"#.to_owned(),
+        // Within the bounds: only the document MAC tells it from a genuine change.
+        r#"kdf_params = '{"alg":"argon2id","m":1048576,"t":10,"p":16,"v":19}'"#.to_owned(),
     ];
     for (n, set) in cases.iter().enumerate() {
         let conn = server.sql();
@@ -768,6 +770,80 @@ async fn server_vault_doc_that_fails_verification_is_not_adopted() {
     let b_path = b.path();
     drop(b);
     Vault::unlock(Store::open(&b_path).unwrap(), PW).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_vault_doc_cannot_bring_back_the_password_it_replaced() {
+    let server = Server::start().await;
+    let (a, b, _x) = pair_with_item(&server).await;
+    type Doc = (String, String, String, String, String, i64);
+    let read_doc = || -> Doc {
+        server
+            .sql()
+            .query_row("SELECT salt, kdf_params, wrapped_key, key_check, mac, updated_at FROM vault", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap()
+    };
+    let old = read_doc();
+    a.vault.lock().unwrap().change_password(PW, "new password").unwrap();
+    a.sync_ok().await;
+    assert!(b.sync_ok().await.vault_pending);
+    let b_path = b.path();
+    drop(b);
+    drop(Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap());
+    let new_at = read_doc().5;
+
+    let v = Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap();
+    let key = Arc::new(v.export_key());
+    drop(v);
+    let store = Store::open(&b_path).unwrap();
+    let client = SyncClient::new(&server.cfg()).unwrap();
+    // As it was, and re-dated past the change.
+    for (n, updated_at) in [old.5, new_at + 1000].into_iter().enumerate() {
+        server
+            .sql()
+            .execute(
+                "UPDATE vault SET salt = ?1, kdf_params = ?2, wrapped_key = ?3, key_check = ?4, mac = ?5, updated_at = ?6",
+                rusqlite::params![old.0, old.1, old.2, old.3, old.4, updated_at],
+            )
+            .unwrap();
+        let report = client.sync(&store, &key).await.unwrap();
+        assert!(!report.vault_pending, "{n}: {report:?}");
+        assert_eq!(report.vault_doc_rejected, n == 1, "{n}: {report:?}");
+        assert!(store.pending_vault().unwrap().is_none(), "{n}");
+    }
+    drop(store);
+    let err = Vault::unlock(Store::open(&b_path).unwrap(), PW).unwrap_err();
+    assert!(matches!(err, VaultError::WrongPassword), "{err:?}");
+    Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_vault_doc_cannot_replace_a_genuine_pending_password_change() {
+    let server = Server::start().await;
+    let (a, b, x) = pair_with_item(&server).await;
+    a.vault.lock().unwrap().change_password(PW, "new password").unwrap();
+    a.sync_ok().await;
+    assert!(b.sync_ok().await.vault_pending);
+    let genuine = b.store.pending_vault().unwrap().expect("the change is queued");
+
+    // The genuine document with attacker-chosen KDF params, dated after it.
+    server
+        .sql()
+        .execute(
+            r#"UPDATE vault SET kdf_params = '{"alg":"argon2id","m":1048576,"t":10,"p":16,"v":19}', updated_at = updated_at + 1000"#,
+            [],
+        )
+        .unwrap();
+    let report = b.sync().await.unwrap();
+    assert!(report.vault_doc_rejected && !report.vault_pending, "{report:?}");
+    assert_eq!(b.store.pending_vault().unwrap(), Some(genuine));
+
+    let b_path = b.path();
+    drop(b);
+    let v = Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap();
+    assert_eq!(v.get(&x.id).unwrap(), Some(&x));
 }
 
 #[tokio::test(flavor = "multi_thread")]

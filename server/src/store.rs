@@ -78,7 +78,9 @@ impl Store {
                  kdf_params TEXT NOT NULL,
                  wrapped_key TEXT NOT NULL,
                  key_check TEXT NOT NULL,
-                 updated_at INTEGER NOT NULL
+                 updated_at INTEGER NOT NULL,
+                 version INTEGER NOT NULL,
+                 mac TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS items (
                  id TEXT PRIMARY KEY,
@@ -90,6 +92,19 @@ impl Store {
              );
              INSERT OR IGNORE INTO meta (key, value) VALUES ('rev', '0');",
         )?;
+        // A database from before documents carried a MAC gains the columns; its document is then
+        // served as version 1, which clients refuse.
+        let has_mac: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('vault') WHERE name = 'mac')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_mac {
+            conn.execute_batch(
+                "ALTER TABLE vault ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+                 ALTER TABLE vault ADD COLUMN mac TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -149,19 +164,21 @@ impl Store {
             }
         }
         tx.execute(
-            "INSERT INTO vault (id, vault_id, salt, kdf_params, wrapped_key, key_check, updated_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO vault (id, vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, version, mac)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                  vault_id = excluded.vault_id, salt = excluded.salt, kdf_params = excluded.kdf_params,
                  wrapped_key = excluded.wrapped_key, key_check = excluded.key_check,
-                 updated_at = excluded.updated_at",
+                 updated_at = excluded.updated_at, version = excluded.version, mac = excluded.mac",
             params![
                 doc.vault_id,
                 doc.salt,
                 doc.kdf_params.to_string(),
                 doc.wrapped_key,
                 doc.key_check,
-                doc.updated_at
+                doc.updated_at,
+                doc.version,
+                doc.mac
             ],
         )?;
         tx.commit()?;
@@ -275,7 +292,7 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
 fn read_vault(conn: &Connection) -> Result<Option<VaultDoc>, StoreError> {
     let row = conn
         .query_row(
-            "SELECT vault_id, salt, kdf_params, wrapped_key, key_check, updated_at FROM vault WHERE id = 1",
+            "SELECT vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, version, mac FROM vault WHERE id = 1",
             [],
             |r| {
                 Ok((
@@ -285,13 +302,15 @@ fn read_vault(conn: &Connection) -> Result<Option<VaultDoc>, StoreError> {
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, u32>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             },
         )
         .optional()?;
-    row.map(|(vault_id, salt, kdf, wrapped_key, key_check, updated_at)| {
+    row.map(|(vault_id, salt, kdf, wrapped_key, key_check, updated_at, version, mac)| {
         let kdf_params = serde_json::from_str(&kdf).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        Ok(VaultDoc { vault_id, salt, kdf_params, wrapped_key, key_check, updated_at })
+        Ok(VaultDoc { version, vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, mac })
     })
     .transpose()
 }

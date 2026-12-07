@@ -38,6 +38,10 @@ pub const KDF_MAX_SALT_LEN: usize = 64;
 const WRAP_AAD_PREFIX: &[u8] = b"altor-vault-key-v1";
 const KEY_CHECK_PLAINTEXT: &[u8] = b"altor-vault-check";
 const ITEM_AAD_VERSION: &[u8] = b"v1";
+/// Leads and ends the authenticated encoding of the vault document. The suffix keeps it apart from item AADs, which
+/// all end in `ITEM_AAD_VERSION`, so no sealed item can ever pass as a document MAC.
+const DOC_AAD_PREFIX: &[u8] = b"altor-vault-doc-v2";
+const DOC_AAD_SUFFIX: &[u8] = b"doc";
 
 /// Item kind names as stored in the `kind` column.
 pub const KIND_GROUP: &str = "group";
@@ -271,6 +275,35 @@ fn item_aad(id: &str, kind: &str, deleted: bool, updated_at: i64) -> Vec<u8> {
     aad.extend_from_slice(&updated_at.to_be_bytes());
     aad.extend_from_slice(ITEM_AAD_VERSION);
     aad
+}
+
+/// The vault document fields the MAC covers, length-prefixed so no two documents encode alike: `vault_id`, `salt`,
+/// the KDF parameters (as parsed values, so the JSON key order the sync server may change does not matter),
+/// `wrapped_key`, `key_check` and `updated_at`. `None` when the parameters do not parse.
+fn doc_aad(row: &VaultRow) -> Option<Vec<u8>> {
+    let params: KdfParams = serde_json::from_str(&row.kdf_params).ok()?;
+    let mut aad = DOC_AAD_PREFIX.to_vec();
+    for field in [row.vault_id.as_bytes(), &row.salt, params.alg.as_bytes(), &row.wrapped_key, &row.key_check] {
+        aad.extend_from_slice(&u32::try_from(field.len()).ok()?.to_be_bytes());
+        aad.extend_from_slice(field);
+    }
+    for n in [params.m, params.t, params.p, params.v] {
+        aad.extend_from_slice(&n.to_be_bytes());
+    }
+    aad.extend_from_slice(&row.updated_at.to_be_bytes());
+    aad.extend_from_slice(DOC_AAD_SUFFIX);
+    Some(aad)
+}
+
+/// The document MAC: an AEAD tag over [`doc_aad`] with an empty message, under the vault key. Only a holder of the
+/// vault key can make one, so the sync server can neither forge a document nor re-date an old one.
+fn seal_doc(key: &[u8; KEY_LEN], row: &VaultRow) -> Result<Vec<u8>, VaultError> {
+    let aad = doc_aad(row).ok_or(VaultError::BadKdfParams)?;
+    seal(key, &[], &aad)
+}
+
+fn doc_mac_matches(key: &[u8; KEY_LEN], row: &VaultRow) -> bool {
+    doc_aad(row).and_then(|aad| open(key, &row.mac, &aad)).is_some_and(|plain| plain.is_empty())
 }
 
 fn valid_label(s: &str) -> bool {
@@ -519,15 +552,17 @@ impl Vault {
         let vault_id = uuid::Uuid::new_v4().to_string();
         let key = Zeroizing::new(random_bytes::<KEY_LEN>()?);
         let kek = derive_kek(password, &salt, &params)?;
-        let row = VaultRow {
+        let mut row = VaultRow {
             wrapped_key: seal(&kek, key.as_slice(), &wrap_aad(&vault_id))?,
             key_check: seal(&key, KEY_CHECK_PLAINTEXT, vault_id.as_bytes())?,
             vault_id,
             salt: salt.to_vec(),
             kdf_params: params.to_json(),
             updated_at: now_unix_ms(),
+            mac: Vec::new(),
             dirty: true,
         };
+        row.mac = seal_doc(&key, &row)?;
         store.put_vault_row(&row)?;
         UnlockedVault::load(store, row.vault_id, key)
     }
@@ -552,6 +587,9 @@ impl Vault {
         if !key_check_matches(&key, &row) {
             return Err(VaultError::WrongKey);
         }
+        if !doc_mac_matches(&key, &row) {
+            return Err(VaultError::CorruptVaultRow);
+        }
         UnlockedVault::load(store, row.vault_id, key)
     }
 }
@@ -571,21 +609,22 @@ fn key_check_matches(key: &[u8; KEY_LEN], row: &VaultRow) -> bool {
         .is_some_and(|p| p.as_slice() == KEY_CHECK_PLAINTEXT)
 }
 
-/// The vault key `row` wraps under `password`. KDF params are bounds checked before Argon2 runs;
-/// nothing is written.
+/// The vault key `row` wraps under `password`, once the row's MAC verifies under that key. KDF
+/// params are bounds checked before Argon2 runs; nothing is written.
 pub fn open_vault_row(row: &VaultRow, password: &str) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
     let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
     let kek = derive_kek(password, &row.salt, &params)?;
     let key = unwrap_key(&kek, row)?;
-    if !key_check_matches(&key, row) {
+    if !key_check_matches(&key, row) || !doc_mac_matches(&key, row) {
         return Err(VaultError::CorruptVaultRow);
     }
     Ok(key)
 }
 
 /// Checks a vault row received from the sync server against the vault key this device holds:
-/// KDF params within bounds, a wrapped key of the right size, and a key check that opens under
-/// `key`. Runs no KDF, so a hostile document costs nothing to reject.
+/// KDF params within bounds, a wrapped key of the right size, a key check that opens under
+/// `key`, and a MAC under `key` over every field, `updated_at` included, so a forged, altered or
+/// re-dated document is refused. Runs no KDF, so a hostile document costs nothing to reject.
 pub fn verify_vault_row(key: &[u8; KEY_LEN], row: &VaultRow) -> Result<(), VaultError> {
     KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
     if row.wrapped_key.len() != NONCE_LEN + KEY_LEN + TAG_LEN {
@@ -593,6 +632,9 @@ pub fn verify_vault_row(key: &[u8; KEY_LEN], row: &VaultRow) -> Result<(), Vault
     }
     if !key_check_matches(key, row) {
         return Err(VaultError::WrongKey);
+    }
+    if !doc_mac_matches(key, row) {
+        return Err(VaultError::CorruptVaultRow);
     }
     Ok(())
 }
@@ -609,6 +651,17 @@ fn unlock_pending(
     let Some(pending) = store.pending_vault()? else {
         return Err(VaultError::WrongPassword);
     };
+    // Sync queued the row only after its MAC verified, but that cannot be checked again before the
+    // password yields the key. So Argon2 never runs at a higher cost than this vault's own row asks:
+    // a queue altered on disk cannot make every mistyped password expensive. A password change
+    // keeps the params, so a genuine row always passes; one that asks for more is dropped untried.
+    let local = KdfParams::parse_checked(&current.kdf_params, &current.salt)?;
+    if let Ok(queued) = KdfParams::parse_checked(&pending.kdf_params, &pending.salt)
+        && (queued.m > local.m || queued.t > local.t || queued.p > local.p)
+    {
+        store.discard_pending_vault()?;
+        return Err(VaultError::WrongPassword);
+    }
     let key = match open_vault_row(&pending, password) {
         Ok(key) => key,
         Err(VaultError::WrongPassword) => return Err(VaultError::WrongPassword),
@@ -976,13 +1029,14 @@ impl UnlockedVault {
         }
         let salt = random_bytes::<SALT_LEN>()?;
         let new_kek = derive_kek(new, &salt, &params)?;
-        let updated = VaultRow {
+        let mut updated = VaultRow {
             wrapped_key: seal(&new_kek, self.key.as_slice(), &wrap_aad(&row.vault_id))?,
             salt: salt.to_vec(),
             updated_at: next_updated_at((self.now_ms)(), Some(row.updated_at)),
             dirty: true,
             ..row
         };
+        updated.mac = seal_doc(&self.key, &updated)?;
         self.store.put_vault_row(&updated)?;
         self.changed();
         Ok(())
@@ -1690,5 +1744,63 @@ mod tests {
         }
         let v = Vault::unlock(db.store(), PW).unwrap();
         assert_eq!(v.get(&full.id).unwrap(), Some(&full));
+    }
+
+    #[test]
+    fn a_vault_document_altered_or_re_dated_by_anyone_without_the_key_fails_verification() {
+        let db = Db::new();
+        let mut v = new_vault(&db);
+        v.change_password(PW, "next").unwrap();
+        let key = v.export_key();
+        let doc = db.store().vault_row().unwrap().unwrap();
+        verify_vault_row(&key, &doc).unwrap();
+
+        let heavier = KdfParams { m: KDF_MAX_M_KIB, t: KDF_MAX_T, p: KDF_MAX_P, ..KdfParams::default() };
+        let mut flipped = doc.wrapped_key.clone();
+        flipped[NONCE_LEN] ^= 1;
+        let altered = [
+            ("re-dated", VaultRow { updated_at: doc.updated_at + 1, ..doc.clone() }),
+            ("params", VaultRow { kdf_params: heavier.to_json(), ..doc.clone() }),
+            ("salt", VaultRow { salt: vec![7; SALT_LEN], ..doc.clone() }),
+            ("wrapped key", VaultRow { wrapped_key: flipped, ..doc.clone() }),
+            ("no mac", VaultRow { mac: Vec::new(), ..doc.clone() }),
+        ];
+        for (what, row) in altered {
+            assert!(verify_vault_row(&key, &row).is_err(), "{what}");
+        }
+        // The same fields under another vault's key do not verify either.
+        let other = new_vault(&Db::new()).export_key();
+        assert!(verify_vault_row(&other, &doc).is_err());
+    }
+
+    #[test]
+    fn a_vault_row_whose_mac_does_not_verify_does_not_unlock() {
+        let db = Db::new();
+        let key = new_vault(&db).export_key();
+        let good = db.store().vault_row().unwrap().unwrap();
+        db.store().put_vault_row(&VaultRow { updated_at: good.updated_at + 1, ..good.clone() }).unwrap();
+
+        assert!(matches!(Vault::unlock(db.store(), PW), Err(VaultError::CorruptVaultRow)));
+        assert!(matches!(Vault::unlock_with_key(db.store(), &key), Err(VaultError::CorruptVaultRow)));
+        db.store().put_vault_row(&good).unwrap();
+        Vault::unlock(db.store(), PW).unwrap();
+    }
+
+    #[test]
+    fn a_queued_vault_row_asking_more_kdf_work_than_this_vault_is_dropped_without_running_argon2() {
+        let db = Db::new();
+        drop(new_vault(&db));
+        let local = db.store().vault_row().unwrap().unwrap();
+        // Within the bounds, and seconds of Argon2 per attempt.
+        let heavy = KdfParams { m: 262_144, t: KDF_MAX_T, p: 1, ..KdfParams::default() };
+        let queued = VaultRow { kdf_params: heavy.to_json(), updated_at: local.updated_at + 1, ..local.clone() };
+        assert!(db.store().set_pending_vault(&queued, local.updated_at).unwrap());
+
+        let started = Instant::now();
+        let err = Vault::unlock(db.store(), "mistyped").unwrap_err();
+        assert!(matches!(err, VaultError::WrongPassword), "{err:?}");
+        assert!(started.elapsed() < Duration::from_millis(500), "Argon2 ran on the queued row's params");
+        assert!(db.store().pending_vault().unwrap().is_none());
+        Vault::unlock(db.store(), PW).unwrap();
     }
 }

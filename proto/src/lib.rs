@@ -8,9 +8,14 @@ use serde::{Deserialize, Serialize};
 /// Header carrying the client's vault id on every items request.
 pub const VAULT_ID_HEADER: &str = "X-Altor-Vault-Id";
 
-/// The single encrypted vault document of an account.
+/// Format of the vault documents clients write and accept: version 2 carries `mac`.
+pub const VAULT_DOC_VERSION: u32 = 2;
+
+/// The single encrypted vault document of an account. The server stores it as it is; only
+/// clients holding the vault key can check `mac`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultDoc {
+    pub version: u32,
     pub vault_id: String,
     /// base64
     pub salt: String,
@@ -20,6 +25,8 @@ pub struct VaultDoc {
     /// base64
     pub key_check: String,
     pub updated_at: i64,
+    /// base64; authenticates the other fields under the vault key (`version` through its domain tag).
+    pub mac: String,
 }
 
 /// A stored item as the server returns it.

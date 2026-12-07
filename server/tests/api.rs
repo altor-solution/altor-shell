@@ -30,12 +30,14 @@ fn app(db: &Path) -> Router {
 
 fn doc(vault_id: &str, updated_at: i64) -> VaultDoc {
     VaultDoc {
+        version: 2,
         vault_id: vault_id.into(),
         salt: "c2FsdA".into(),
         kdf_params: serde_json::json!({"m": 65536, "t": 3, "p": 4}),
         wrapped_key: "d3JhcHBlZA".into(),
         key_check: "Y2hlY2s".into(),
         updated_at,
+        mac: "bWFj".into(),
     }
 }
 
@@ -84,6 +86,26 @@ async fn vault_is_404_then_roundtrips_after_put() {
     let (status, body) = send(&app, Method::GET, "/v1/vault", t, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<VaultDoc>(&body).unwrap(), d);
+}
+
+#[tokio::test]
+async fn database_from_before_the_vault_mac_still_serves_its_doc_marked_version_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sync.db");
+    let old = rusqlite::Connection::open(&db).unwrap();
+    old.execute_batch(
+        "CREATE TABLE vault (id INTEGER PRIMARY KEY CHECK (id = 1), vault_id TEXT NOT NULL, salt TEXT NOT NULL,
+             kdf_params TEXT NOT NULL, wrapped_key TEXT NOT NULL, key_check TEXT NOT NULL, updated_at INTEGER NOT NULL);
+         INSERT INTO vault VALUES (1, 'v1', 'c2FsdA', '{}', 'd3JhcHBlZA', 'Y2hlY2s', 100);",
+    )
+    .unwrap();
+    drop(old);
+    let token = Store::open(&db).unwrap().init_token(false).unwrap();
+
+    let (status, body) = send(&app(&db), Method::GET, "/v1/vault", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let served = serde_json::from_slice::<VaultDoc>(&body).unwrap();
+    assert_eq!((served.version, served.mac.as_str(), served.updated_at), (1, "", 100));
 }
 
 #[tokio::test]

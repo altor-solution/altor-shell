@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Sender, SyncSender, channel};
 use std::time::Duration;
 
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -65,8 +65,9 @@ pub struct LocalPty {
 }
 
 impl LocalPty {
-    /// Starts `cmd` on a `cols` x `rows` pseudo-terminal; its output and exit are sent to `events`.
-    pub fn spawn(mut cmd: CommandBuilder, cols: u16, rows: u16, events: Sender<PtyEvent>) -> io::Result<LocalPty> {
+    /// Starts `cmd` on a `cols` x `rows` pseudo-terminal; its output and exit are sent to `events`. While `events` is
+    /// full the output is not read, so the program waits on its pseudo-terminal.
+    pub fn spawn(mut cmd: CommandBuilder, cols: u16, rows: u16, events: SyncSender<PtyEvent>) -> io::Result<LocalPty> {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         let pair = native_pty_system().openpty(pty_size(cols, rows)).map_err(io::Error::other)?;
@@ -161,7 +162,8 @@ fn pty_size(cols: u16, rows: u16) -> PtySize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::RecvTimeoutError;
+    use crate::term::OUTPUT_QUEUE;
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::time::Instant;
 
     /// Longer than any UI frame, far shorter than a hung call.
@@ -186,7 +188,7 @@ mod tests {
 
     #[test]
     fn closing_a_session_ends_its_program_without_blocking_the_caller() {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(OUTPUT_QUEUE);
         let pty = LocalPty::spawn(long_running(), 80, 24, tx).expect("spawn on a local pty");
 
         let started = Instant::now();
@@ -209,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_large_paste_into_a_program_that_never_reads_input_does_not_block_the_caller() {
-        let (tx, _rx) = channel();
+        let (tx, _rx) = sync_channel(OUTPUT_QUEUE);
         let mut pty = LocalPty::spawn(long_running(), 80, 24, tx).expect("spawn on a local pty");
 
         let started = Instant::now();

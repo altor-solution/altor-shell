@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use altor_proto::{ErrorBody, ItemRecord, ItemsPage, PushItem, PushResult, VAULT_ID_HEADER, VaultDoc};
+use altor_proto::{ErrorBody, ItemRecord, ItemsPage, PushItem, PushResult, VAULT_DOC_VERSION, VAULT_ID_HEADER, VaultDoc};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -259,17 +259,23 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
 
 fn doc_from_row(row: &VaultRow) -> VaultDoc {
     VaultDoc {
+        version: VAULT_DOC_VERSION,
         vault_id: row.vault_id.clone(),
         salt: b64_encode(&row.salt),
         kdf_params: serde_json::from_str(&row.kdf_params).unwrap_or(serde_json::Value::Null),
         wrapped_key: b64_encode(&row.wrapped_key),
         key_check: b64_encode(&row.key_check),
         updated_at: row.updated_at,
+        mac: b64_encode(&row.mac),
     }
 }
 
-/// A server vault document as a clean local row; `None` when a binary field is not base64.
+/// A server vault document as a clean local row; `None` when a binary field is not base64 or the
+/// document is of another format version (an earlier one carries no MAC).
 fn row_from_doc(doc: &VaultDoc) -> Option<VaultRow> {
+    if doc.version != VAULT_DOC_VERSION {
+        return None;
+    }
     Some(VaultRow {
         vault_id: doc.vault_id.clone(),
         salt: b64_decode(&doc.salt)?,
@@ -277,6 +283,7 @@ fn row_from_doc(doc: &VaultDoc) -> Option<VaultRow> {
         wrapped_key: b64_decode(&doc.wrapped_key)?,
         key_check: b64_decode(&doc.key_check)?,
         updated_at: doc.updated_at,
+        mac: b64_decode(&doc.mac)?,
         dirty: false,
     })
 }
@@ -919,7 +926,7 @@ async fn build_from_server(cfg: &SyncConfig, password: &str, target: &Path, repl
     let client = SyncClient::new(cfg)?;
     let doc = client.get_vault().await?.ok_or(SyncError::NoVaultOnServer)?;
     let row = row_from_doc(&doc)
-        .ok_or_else(|| SyncError::Protocol("vault document is not base64".to_owned()))?;
+        .ok_or_else(|| SyncError::Protocol("vault document is malformed or of an unsupported version".to_owned()))?;
     let password = Zeroizing::new(password.to_owned());
     let unlock_row = row.clone();
     let key = blocking(move || Ok(open_vault_row(&unlock_row, &password)?)).await?;
