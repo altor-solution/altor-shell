@@ -125,9 +125,7 @@ export component App inherits Window {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
-            if e.text == Key.Escape && (Ov.pop-open || Ov.sel-open) {
-                Ov.pop-open = false;
-                Ov.sel-open = false;
+            if Ov.overlay-key(e) {
                 return accept;
             }
             if !root.locked && !e.modifiers.alt && root.is-tabs-shortcut(e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? (root.apple ? 8 : 2) : 0)) {

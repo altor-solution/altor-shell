@@ -1,6 +1,6 @@
 // Row of every popup menu and select list. The fields after `head` are what a context menu adds; a plain menu or select
-// list leaves them empty and looks as it always did. `kbd` is a key cap on the right ("Ctrl+W"), `note` dim text there
-// instead (on a disabled row, why it is disabled), `submenu` an arrow that opens the row's child menu beside it.
+// list leaves them empty and looks as it always did. `kbd` is the shortcut at the right edge ("Ctrl+W"), `note` dim text
+// before it (on a disabled row, why it is disabled), `submenu` an arrow that opens the row's child menu beside it.
 export struct MenuRow {
     id: string,
     label: string,
@@ -41,6 +41,13 @@ export global Ov {
     in-out property <int> sub-parent: -1;
     in property <[MenuRow]> sub-menu;
     callback submenu-open(int);
+    // Keyboard position: the highlighted row of the menu (-1 none) and of the open child menu (-1: the keys are in the
+    // parent menu). pop-kb is set while the keys drive the highlight, which then shows a focus ring.
+    in-out property <int> pop-cur: -1;
+    in-out property <int> sub-cur: -1;
+    in-out property <bool> pop-kb;
+    // Next row the keyboard lands on (src/overlay.rs menu_step): child menu or not, current row, direction 1 / -1.
+    pure callback menu-step(bool, int, int) -> int;
     // Menu placement, computed in Rust: pointer x, y, menu width, height, window width, height.
     pure callback place-at-pointer(length, length, length, length, length, length) -> MenuPlace;
     // Child menu beside its parent: parent menu left, right, parent row top, child width, height, window width, height.
@@ -58,6 +65,82 @@ export global Ov {
         return e.text == Key.Menu || (e.text == Key.F10 && e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt);
     }
 
+    // Keys for an open menu or select list, called from the capture handlers that sit above whatever has the focus (the
+    // window's shortcut scope, a dialog). The menu never takes the focus itself, so the terminal (and its IME) keeps it
+    // and nothing has to be handed back on close. True when the key was used. An open menu takes every key, as native
+    // menus do; a select list only its own.
+    public function overlay-key(e: KeyEvent) -> bool {
+        if pop-open {
+            menu-key(e);
+            return true;
+        }
+        if sel-open {
+            return sel-key(e);
+        }
+        return false;
+    }
+    function menu-key(e: KeyEvent) {
+        pop-kb = true;
+        if e.text == Key.Escape {
+            pop-open = false;
+            return;
+        }
+        if e.text == Key.DownArrow || e.text == Key.UpArrow {
+            if sub-cur >= 0 {
+                sub-cur = menu-step(true, sub-cur, e.text == Key.DownArrow ? 1 : -1);
+            } else {
+                pop-cur = menu-step(false, pop-cur, e.text == Key.DownArrow ? 1 : -1);
+                sub-parent = -1;
+            }
+            return;
+        }
+        if sub-cur < 0 && pop-cur >= 0 && pop-cur < menu.length && menu[pop-cur].submenu && !menu[pop-cur].disabled
+            && (e.text == Key.RightArrow || e.text == Key.Return || e.text == " ") {
+            if sub-parent != pop-cur {
+                sub-parent = pop-cur;
+                submenu-open(pop-cur);
+            }
+            sub-cur = menu-step(true, -1, 1);
+            return;
+        }
+        if e.text == Key.LeftArrow && sub-cur >= 0 {
+            sub-cur = -1;
+            sub-parent = -1;
+            return;
+        }
+        if e.text == Key.Return || e.text == " " {
+            if sub-cur >= 0 {
+                if sub-cur < sub-menu.length && !sub-menu[sub-cur].disabled {
+                    menu-pick(sub-menu[sub-cur].id);
+                }
+            } else if pop-cur >= 0 && pop-cur < menu.length && !menu[pop-cur].disabled && !menu[pop-cur].sep && !menu[pop-cur].head {
+                menu-pick(menu[pop-cur].id);
+            }
+        }
+    }
+    function sel-key(e: KeyEvent) -> bool {
+        if e.text == Key.Escape {
+            sel-open = false;
+            return true;
+        }
+        if e.text == Key.DownArrow {
+            sel-kc = min(sel-kc + 1, sel-options.length - 1);
+            return true;
+        }
+        if e.text == Key.UpArrow {
+            sel-kc = max(sel-kc - 1, 0);
+            return true;
+        }
+        if e.text == Key.Return {
+            if sel-kc >= 0 && sel-kc < sel-options.length {
+                sel-pick(sel-id, sel-options[sel-kc].id);
+                sel-open = false;
+            }
+            return true;
+        }
+        return false;
+    }
+
     // Select with a search field.
     in-out property <bool> sel-open;
     in-out property <string> sel-id;
@@ -65,7 +148,11 @@ export global Ov {
     in-out property <length> sel-x;
     in-out property <length> sel-y;
     in-out property <length> sel-w: 196px;
+    // Height of the trigger: the list opens this far below sel-y, or above the trigger when there is no room below.
+    in-out property <length> sel-h: 34px;
     in property <[MenuRow]> sel-options;
+    // Option highlighted from the keyboard (-1 none).
+    in-out property <int> sel-kc: -1;
     callback sel-filter(string);
     callback sel-pick(string, string);
 

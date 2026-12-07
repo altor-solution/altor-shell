@@ -35,6 +35,20 @@ export global Theme {
     // Dialogs, toasts and menus.
     out property <color> surface-overlay: dark ? #252b33 : #ffffff;
     out property <color> overlay-border: dark ? rgba(255, 255, 255, 0.12) : rgba(0, 0, 0, 0.10);
+    // Flyouts (menus, select lists) and dialog cards: an opaque surface darker than the page, a hairline edge and a
+    // deep soft shadow instead of an outer ring.
+    out property <color> fly-bg: dark ? #20242b : #fafbfe;
+    out property <color> fly-border: dark ? rgba(255, 255, 255, 0.06) : rgba(20, 40, 90, 0.09);
+    out property <color> fly-shadow: dark ? rgba(0, 0, 0, 0.55) : rgba(0, 0, 0, 0.15);
+    out property <color> dialog-shadow: dark ? rgba(0, 0, 0, 0.55) : rgba(15, 23, 42, 0.28);
+    // Menu rows: the lit (hovered or keyboard) fill, the label colour of an unlit row, and the rule between blocks.
+    out property <color> menu-hover: dark ? rgba(255, 255, 255, 0.09) : rgba(30, 50, 100, 0.07);
+    out property <color> menu-text: dark ? #e4e6ea : #1f1f1f;
+    out property <color> menu-rule: dark ? rgba(255, 255, 255, 0.09) : rgba(20, 40, 90, 0.14);
+    // Dialog footer band (tinted in light only) and the hairline over it.
+    out property <color> dialog-footer: dark ? transparent : #f8fafc;
+    out property <color> dialog-rule: dark ? rgba(255, 255, 255, 0.08) : #eff2f4;
+    out property <length> radius-overlay: 10px;
     out property <color> scrim: dark ? rgba(0, 0, 0, 0.62) : rgba(0, 0, 0, 0.32);
     out property <color> sunken: dark ? #262c34 : #f7f9fd;
     // Flat Fluent (WinUI 3) buttons: no gradient, shadow or inner highlight; hover and press only change the fill.
