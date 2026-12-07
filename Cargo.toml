@@ -61,7 +61,8 @@ slint = { version = "=1.19.1", default-features = false, features = [
     "std",
     "compat-1-2",
     "backend-winit",
-    "renderer-femtovg",
+    # Skia draws UI text with heavier, contrast-boosted strokes; femtovg rendered it too thin.
+    "renderer-skia",
     "raw-window-handle-06",
     "unstable-winit-030",
 ] }

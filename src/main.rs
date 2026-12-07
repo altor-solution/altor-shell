@@ -92,7 +92,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let option_as_alt = settings.option_as_alt;
     slint::BackendSelector::new()
         .backend_name("winit".into())
-        .renderer_name("femtovg".into())
+        .renderer_name("skia".into())
         .with_winit_window_attributes_hook(move |attrs| window::attributes(attrs, option_as_alt))
         .select()?;
 
