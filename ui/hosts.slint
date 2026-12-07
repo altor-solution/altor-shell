@@ -65,6 +65,7 @@ export global HostsBridge {
     callback ed-connect();
     callback ed-delete();
     callback ed-pick-group(length, length, length);
+    callback ed-pick-key(length, length, length);
 
     // Group dialog (Ov.modal "hosts").
     in property <bool> gd-editing;
@@ -137,7 +138,7 @@ component HostEditor inherits Panel {
     if HostsBridge.ed-auth == 1: PickBox {
         label: "Key";
         value: HostsBridge.ed-key-name;
-        enabled: false;
+        open(x, y, w) => { HostsBridge.ed-pick-key(x, y, w); }
     }
     if HostsBridge.ed-error != "": Note { text: HostsBridge.ed-error; tone: Tone.danger; }
     Rectangle { vertical-stretch: 1; }

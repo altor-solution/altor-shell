@@ -10,7 +10,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, KnownHostEntry, match_known_host};
-use altor_shell_core::vault::ItemData;
+use altor_shell_core::vault::{Item, ItemData, UnlockedVault};
 use altor_shell_core::ssh::{
     self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostId, HostKeyVerdict, Lease, LostKind, OsId,
     PromptKind, QuickConnect, RuntimeOptions, Target,
@@ -124,6 +124,8 @@ pub enum HostAuth {
     /// The stored password, or `None` to ask for it.
     Password(Option<Zeroizing<String>>),
     Interactive,
+    /// A key kept in the vault: its id (for reconnects), its text and its stored passphrase, if any.
+    Key { key_id: String, key: Zeroizing<String>, passphrase: Option<Zeroizing<String>> },
 }
 
 /// What `connect_host` needs besides the host's id.
@@ -239,6 +241,13 @@ impl SshSession {
             Signin::Password => Ok(Auth::Password(None)),
             Signin::KeyboardInteractive => Ok(Auth::KeyboardInteractive),
             Signin::KeyFile(path) => read_key_at(&path).map(|key| Auth::Key { key, passphrase: None }),
+            Signin::SavedKey(key_id) => match self.vault.try_borrow() {
+                Ok(guard) => match guard.as_ref() {
+                    Some(vault) => saved_key(vault, &key_id).map(|(key, passphrase)| Auth::Key { key, passphrase }),
+                    None => Err("The vault is locked.".to_string()),
+                },
+                Err(_) => Err("Busy, try again.".to_string()),
+            },
         };
         let auth = match auth {
             Ok(auth) => auth,
@@ -540,6 +549,20 @@ fn read_key_at(path: &Path) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(text))
 }
 
+/// The private key `key_id` and its stored passphrase (none when it has none), read from the open vault.
+pub fn saved_key(
+    vault: &UnlockedVault,
+    key_id: &str,
+) -> Result<(Zeroizing<String>, Option<Zeroizing<String>>), String> {
+    match vault.get(key_id).map_err(|e| e.to_string())? {
+        Some(Item { data: ItemData::Key(key), .. }) => {
+            let passphrase = (!key.passphrase.is_empty()).then(|| key.passphrase.clone());
+            Ok((key.private.clone(), passphrase))
+        }
+        _ => Err("Key missing: the host's key is not in the keychain.".to_string()),
+    }
+}
+
 /// Shows the shown tab's connection state on the terminal surface and the status strip.
 fn show_link(ui: &App, tabs: &Tabs) {
     let link = tabs.active_link();
@@ -625,6 +648,7 @@ pub fn connect_host(ctx: &Rc<AppCtx>, host_id: HostId, spec: ConnectSpec) -> Res
     let (signin, auth) = match auth {
         HostAuth::Password(password) => (Signin::Password, Auth::Password(password)),
         HostAuth::Interactive => (Signin::KeyboardInteractive, Auth::KeyboardInteractive),
+        HostAuth::Key { key_id, key, passphrase } => (Signin::SavedKey(key_id), Auth::Key { key, passphrase }),
     };
     let key = ConnKey::Host(host_id);
     {
@@ -767,4 +791,61 @@ pub fn install(ui: &App, shared: &Shared) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use altor_shell_core::keys::{self, GenKind};
+    use altor_shell_core::store::Store;
+    use altor_shell_core::vault::{Key, KdfParams, Vault};
+
+    use super::*;
+
+    fn vault(name: &str) -> (UnlockedVault, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("altor-ssh-session-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("vault.db")).unwrap();
+        // Cheap Argon2id parameters keep the test fast.
+        (Vault::create(store, "pw", KdfParams { m: 64, t: 1, p: 1, ..KdfParams::default() }).unwrap(), dir)
+    }
+
+    fn put_key(v: &mut UnlockedVault, passphrase: &str) -> String {
+        let made = keys::generate_key(GenKind::Ed25519, "k", None).unwrap();
+        let item = Item::new(ItemData::Key(Key {
+            label: "k".into(),
+            kind: made.info.kind,
+            private: made.private,
+            public: made.info.public,
+            passphrase: Zeroizing::new(passphrase.into()),
+        }));
+        let id = item.id.clone();
+        v.put(item).unwrap();
+        id
+    }
+
+    #[test]
+    fn saved_key_gives_a_usable_private_key_and_its_stored_passphrase() {
+        let (mut v, dir) = vault("ok");
+        let plain = put_key(&mut v, "");
+        let with_phrase = put_key(&mut v, "hunter2");
+        let (text, phrase) = saved_key(&v, &plain).unwrap();
+        assert!(phrase.is_none());
+        assert!(matches!(keys::parse_private_key(&text, None), keys::KeyParse::Ok(_)));
+        let (_, phrase) = saved_key(&v, &with_phrase).unwrap();
+        assert_eq!(phrase.as_ref().map(|p| p.as_str()), Some("hunter2"));
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deleted_key_is_reported_as_missing_instead_of_crashing() {
+        let (mut v, dir) = vault("missing");
+        let id = put_key(&mut v, "");
+        v.delete(&id).unwrap();
+        let err = saved_key(&v, &id).unwrap_err();
+        assert!(err.starts_with("Key missing"), "{err}");
+        assert!(saved_key(&v, "no-such-id").is_err());
+        drop(v);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

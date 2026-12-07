@@ -206,7 +206,6 @@ pub fn on_dropped_file(ctx: &Rc<AppCtx>, path: &Path) -> bool {
 }
 
 /// The keys for the host editor's picker: id and "label · TYPE", ordered by label.
-#[allow(dead_code, reason = "read by the host editor's key picker")]
 pub fn key_options(ctx: &Rc<AppCtx>) -> Vec<(KeyId, String)> {
     let Ok(vault) = ctx.vault.try_borrow() else { return Vec::new() };
     vault.as_ref().map(options_of).unwrap_or_default()

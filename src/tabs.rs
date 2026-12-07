@@ -69,6 +69,8 @@ pub enum Signin {
     Password,
     KeyboardInteractive,
     KeyFile(PathBuf),
+    /// A key kept in the vault, read from it again on every reconnect.
+    SavedKey(String),
 }
 
 /// A lost connection: the reason shown to the user and what it means for retrying.

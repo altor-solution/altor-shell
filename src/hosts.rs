@@ -12,6 +12,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
+use crate::keychain;
 use crate::overlay::{self, Anchor};
 use crate::ssh_session::{self, ConnectSpec, HostAuth};
 use crate::tabs::Status;
@@ -251,6 +252,8 @@ struct State {
     selected: Option<String>,
     /// Group chosen in the editor.
     editor_group: Option<String>,
+    /// Key chosen in the editor.
+    editor_key: Option<String>,
     group_dialog: GroupDialog,
     collapsed: HashSet<String>,
     /// Tab states the lists were last built from.
@@ -527,6 +530,7 @@ fn open_editor_new(ctx: &Rc<AppCtx>, group: Option<String>) {
     with_state(|s| {
         s.selected = None;
         s.editor_group = group.clone();
+        s.editor_key = None;
     });
     let b = ui.global::<HostsBridge>();
     b.set_ed_new(true);
@@ -550,18 +554,20 @@ fn open_editor(ctx: &Rc<AppCtx>, id: &str) {
         let Ok(guard) = ctx.vault.try_borrow() else { return };
         let Some(vault) = guard.as_ref() else { return };
         let Some(Item { data: ItemData::Host(h), .. }) = vault.get(id).ok().flatten() else { return };
-        let key_name = h
-            .key_id
-            .as_deref()
-            .and_then(|k| vault.get(k).ok().flatten())
-            .and_then(|k| if let ItemData::Key(key) = &k.data { Some(key.label.clone()) } else { None })
-            .unwrap_or_else(|| "No key selected".to_string());
+        let key_name = match h.key_id.as_deref() {
+            None => "No key selected".to_string(),
+            Some(k) => match vault.get(k).ok().flatten().map(|k| k.data.clone()) {
+                Some(ItemData::Key(key)) => key.label.clone(),
+                _ => "Key missing".to_string(),
+            },
+        };
         (h.clone(), key_name)
     };
     let (h, key_name) = loaded;
     with_state(|s| {
         s.selected = Some(id.to_string());
         s.editor_group = h.group_id.clone();
+        s.editor_key = h.key_id.clone();
     });
     let b = ui.global::<HostsBridge>();
     b.set_ed_new(false);
@@ -620,7 +626,8 @@ fn save_editor(ctx: &Rc<AppCtx>) -> Result<String, String> {
         _ => AuthMethod::Password,
     };
     let password = if auth == AuthMethod::Password { b.get_ed_password().to_string() } else { String::new() };
-    let (selected, group) = with_state(|s| (s.selected.clone(), s.editor_group.clone()));
+    let (selected, group, editor_key) = with_state(|s| (s.selected.clone(), s.editor_group.clone(), s.editor_key.clone()));
+    let key_id = if auth == AuthMethod::Key { Some(editor_key.ok_or("Choose a key.")?) } else { None };
 
     let id = {
         let mut guard = ctx.vault.try_borrow_mut().map_err(|_| "Busy, try again.".to_string())?;
@@ -639,6 +646,7 @@ fn save_editor(ctx: &Rc<AppCtx>) -> Result<String, String> {
         host.user = user;
         host.group_id = group;
         host.auth = auth;
+        host.key_id = key_id;
         host.password = Zeroizing::new(password);
         let id = match (&selected, &existing) {
             (Some(id), Some(_)) => id.clone(),
@@ -692,7 +700,14 @@ fn connect(ctx: &Rc<AppCtx>, id: &str) {
         let auth = match h.auth {
             AuthMethod::Password => HostAuth::Password((!h.password.is_empty()).then(|| Zeroizing::new(h.password.to_string()))),
             AuthMethod::KeyboardInteractive => HostAuth::Interactive,
-            AuthMethod::Key => return overlay::toast_error("Signing in with a saved key is not available yet."),
+            AuthMethod::Key => {
+                let Some(key_id) = h.key_id.clone() else { return overlay::toast_error("Choose a key for this host.") };
+                let Some(vault) = guard.as_ref() else { return };
+                match ssh_session::saved_key(vault, &key_id) {
+                    Ok((key, passphrase)) => HostAuth::Key { key_id, key, passphrase },
+                    Err(e) => return overlay::toast_error(&format!("{}: {e}", h.label)),
+                }
+            }
         };
         let (monogram, tint) = avatar(&h.os, &h.label);
         ConnectSpec {
@@ -728,6 +743,34 @@ fn pick_group_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
                 ui.global::<HostsBridge>().set_ed_group_name(group_name(&ctx, group.as_deref()).into());
             }
             with_state(|s| s.editor_group = group);
+        }
+    });
+}
+
+/// Menu row id when the keychain holds no key.
+const NO_KEYS: &str = "-";
+
+fn pick_key_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let current = with_state(|s| s.editor_key.clone());
+    let row = |id: &str, label: String, check: bool| MenuRow { id: id.into(), label: label.into(), hint: "".into(), check, sep: false, danger: false, head: false };
+    let mut rows: Vec<MenuRow> =
+        keychain::key_options(ctx).into_iter().map(|(id, label)| row(&id, label, current.as_deref() == Some(id.as_str()))).collect();
+    if rows.is_empty() {
+        rows.push(row(NO_KEYS, "No keys yet. Add one in Keychain.".into(), false));
+    }
+    ui.global::<Ov>().set_pop_w(w);
+    overlay::show_menu(&ui, Anchor { x, y, right: false }, rows, {
+        let ctx = ctx.clone();
+        move |id| {
+            if id == NO_KEYS {
+                return;
+            }
+            let name = keychain::key_options(&ctx).into_iter().find(|(k, _)| *k == id).map(|(_, label)| label);
+            if let Some(ui) = ctx.app.upgrade() {
+                ui.global::<HostsBridge>().set_ed_key_name(name.unwrap_or_else(|| "Key missing".into()).into());
+            }
+            with_state(|s| s.editor_key = Some(id));
         }
     });
 }
@@ -913,6 +956,10 @@ pub fn install(ctx: &Rc<AppCtx>) {
     b.on_ed_pick_group({
         let ctx = ctx.clone();
         move |x, y, w| pick_group_menu(&ctx, x, y, w)
+    });
+    b.on_ed_pick_key({
+        let ctx = ctx.clone();
+        move |x, y, w| pick_key_menu(&ctx, x, y, w)
     });
 
     b.on_gd_save({
