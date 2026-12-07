@@ -294,6 +294,13 @@ impl Device {
         db_path(self.dir.path())
     }
 
+    /// Closes the device's database but keeps its folder, so a test can reopen it. Dropping the device would delete
+    /// the folder: Windows refuses while the database is still open, macOS and Linux do it at once.
+    fn close(self) -> (TempDir, PathBuf) {
+        let path = self.path();
+        (self.dir, path)
+    }
+
     async fn sync(&self) -> Result<SyncReport, SyncError> {
         let report = self.client.sync(&self.store, &self.key).await?;
         self.vault.lock().unwrap().reload(&report.changed).unwrap();
@@ -587,8 +594,7 @@ async fn password_change_on_one_device_is_adopted_by_the_other_at_unlock() {
     let report = b.sync_ok().await;
     assert!(report.vault_pending);
 
-    let b_path = b.path();
-    drop(b);
+    let (_b_dir, b_path) = b.close();
     // Not promoted yet: the old password still opens this device.
     drop(Vault::unlock(Store::open(&b_path).unwrap(), PW).unwrap());
     let v = Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap();
@@ -767,8 +773,7 @@ async fn server_vault_doc_that_fails_verification_is_not_adopted() {
         assert!(b.store.pending_vault().unwrap().is_none(), "{set}");
         assert_eq!(b.store.vault_row().unwrap(), local_before, "{set}");
     }
-    let b_path = b.path();
-    drop(b);
+    let (_b_dir, b_path) = b.close();
     Vault::unlock(Store::open(&b_path).unwrap(), PW).unwrap();
 }
 
@@ -789,8 +794,7 @@ async fn a_replayed_vault_doc_cannot_bring_back_the_password_it_replaced() {
     a.vault.lock().unwrap().change_password(PW, "new password").unwrap();
     a.sync_ok().await;
     assert!(b.sync_ok().await.vault_pending);
-    let b_path = b.path();
-    drop(b);
+    let (_b_dir, b_path) = b.close();
     drop(Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap());
     let new_at = read_doc().5;
 
@@ -840,8 +844,7 @@ async fn a_forged_vault_doc_cannot_replace_a_genuine_pending_password_change() {
     assert!(report.vault_doc_rejected && !report.vault_pending, "{report:?}");
     assert_eq!(b.store.pending_vault().unwrap(), Some(genuine));
 
-    let b_path = b.path();
-    drop(b);
+    let (_b_dir, b_path) = b.close();
     let v = Vault::unlock(Store::open(&b_path).unwrap(), "new password").unwrap();
     assert_eq!(v.get(&x.id).unwrap(), Some(&x));
 }
@@ -1016,8 +1019,7 @@ async fn password_changed_on_both_devices_settles_on_the_later_change() {
     let report = a.sync_ok().await;
     assert!(report.vault_pending, "the later change waits for the next unlock on the device whose change was older");
 
-    let a_path = a.path();
-    drop(a);
+    let (_a_dir, a_path) = a.close();
     let v = Vault::unlock(Store::open(&a_path).unwrap(), "from b").unwrap();
     assert_eq!(v.get(&x.id).unwrap(), Some(&x));
     let key = Arc::new(v.export_key());
