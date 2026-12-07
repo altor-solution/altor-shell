@@ -2,7 +2,7 @@ import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Ov } from "state.slint";
 import { Icon, Icons, ScrollThumb } from "primitives.slint";
-import { Btn, PillTab, Sw, Seg } from "controls.slint";
+import { Btn, Field, PillTab, Spinner, StatusDot, Sw, Seg, Tone, ToneColor } from "controls.slint";
 import { VaultUi } from "vault-unlock.slint";
 
 // A terminal theme the settings page offers: its name and the colour of its swatch.
@@ -35,6 +35,40 @@ export global Prefs {
     // Security: open the change-password dialog; keep or forget the vault key in the OS keychain.
     callback change-password();
     callback remember-picked(bool);
+
+    // Sync. The switch and the two fields are edited here; src/vault_ui.rs fills in the status.
+    in-out property <bool> sync-enabled;
+    in-out property <string> sync-url;
+    // What is typed in the token field; emptied once saved, and the saved token is never shown again.
+    in-out property <string> sync-token;
+    in property <bool> sync-token-saved;
+    // A save or a test is running.
+    in property <bool> sync-busy;
+    // The engine runs: the title-bar indicator shows.
+    in property <bool> sync-on;
+    // Title-bar label ("Synced", "Syncing", "Offline", "Error") and the status row's text, both in sync-tone.
+    in property <string> sync-label;
+    in property <string> sync-status;
+    in property <Tone> sync-tone: Tone.neutral;
+    in property <bool> sync-spinning;
+    // The last failure, dim under Status; empty hides it.
+    in property <string> sync-last-error;
+    // Outcome of a save or a test, under Test connection; empty hides it.
+    in property <string> sync-note;
+    in property <Tone> sync-note-tone: Tone.neutral;
+    // The server holds another vault: the danger card shows.
+    in-out property <bool> sync-mismatch;
+    // The page scrolls to this pill's section when it opens (or now, when already open); -1 for none.
+    in-out property <int> open-section: -1;
+    // Turn sync on (url, token) or off.
+    callback sync-enable(bool, string, string);
+    // Enter in the URL or token field: check the server, then save and sync.
+    callback sync-save(string, string);
+    callback sync-test(string, string);
+    callback sync-now();
+    callback sync-replace();
+    // The title-bar indicator was clicked: open Settings → Sync.
+    callback sync-open();
 }
 
 // Select trigger: shows `label` and opens the shared select list under it.
@@ -246,20 +280,30 @@ component TabsTile inherits Rectangle {
     }
 }
 
-// A group card with one muted line, for sections whose controls arrive later.
-component EmptySection inherits SetSection {
-    Rectangle {
-        height: 44px;
-        Text { x: 16px; width: parent.width - 32px; height: parent.height; text: "Not available yet."; color: Theme.muted; font-size: Theme.font-md; vertical-alignment: center; }
-    }
-}
-
 // The page: title, section pills that scroll to their section, and the sections.
 export component SettingsPage inherits Rectangle {
     // The pill last picked.
     in-out property <int> section;
     property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About"];
     property <[length]> tops: [appearance.y, terminal.y, sync.y, security.y, about.y];
+    // The token field shows what is typed.
+    property <bool> show-token;
+    property <int> wanted: Prefs.open-section;
+    changed wanted => { jump.running = Prefs.open-section >= 0; }
+    init => { jump.running = Prefs.open-section >= 0; }
+    // Scrolls to the asked section once the page is laid out.
+    jump := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if Prefs.open-section >= 0 {
+                root.section = Prefs.open-section;
+                flick.content-y = -min(root.tops[root.section], max(0px, flick.content-height - flick.height));
+                Prefs.open-section = -1;
+            }
+        }
+    }
     background: Theme.app-bg;
     VerticalLayout {
         padding-left: 28px;
@@ -425,7 +469,140 @@ export component SettingsPage inherits Rectangle {
                             toggled(v) => { Prefs.toggle-picked("option_as_alt", v); }
                         }
                     }
-                    sync := EmptySection { title: "Sync"; }
+                    sync := SetSection {
+                        title: "Sync · optional, your own altor-server, server only sees encrypted data";
+                        SetRow {
+                            label: "Status";
+                            tip: Prefs.sync-last-error;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    if Prefs.sync-spinning: Rectangle {
+                                        width: 12px;
+                                        Spinner { y: (parent.height - self.height) / 2; size: 12px; }
+                                    }
+                                    if !Prefs.sync-spinning: Rectangle {
+                                        width: 7px;
+                                        StatusDot { y: (parent.height - self.height) / 2; tone: Prefs.sync-tone; }
+                                    }
+                                    Text {
+                                        text: Prefs.sync-status;
+                                        color: Prefs.sync-tone == Tone.neutral ? Theme.muted : ToneColor.ink(Prefs.sync-tone);
+                                        font-size: 12.5px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Btn { small: true; label: "Sync now"; enabled: Prefs.sync-on; clicked => { Prefs.sync-now(); } }
+                                }
+                            }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Enable";
+                            tip: "Turning it off stops sync on this device only; the server and token stay saved.";
+                            Sw {
+                                on <=> Prefs.sync-enabled;
+                                toggled(v) => { Prefs.sync-enable(v, Prefs.sync-url, Prefs.sync-token); }
+                            }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Server URL";
+                            Field {
+                                width: 260px;
+                                placeholder: "https://sync.example.com";
+                                enabled: !Prefs.sync-busy;
+                                text <=> Prefs.sync-url;
+                                accepted(text) => { Prefs.sync-save(text, Prefs.sync-token); }
+                            }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Access token";
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Field {
+                                    width: 260px;
+                                    password: !root.show-token;
+                                    placeholder: Prefs.sync-token-saved ? "Saved · type a new one to replace it" : "Token from altor-server init";
+                                    enabled: !Prefs.sync-busy;
+                                    text <=> Prefs.sync-token;
+                                    accepted(text) => { Prefs.sync-save(Prefs.sync-url, text); }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Btn {
+                                        kind: 3;
+                                        small: true;
+                                        label: root.show-token ? "Hide" : "Show";
+                                        clicked => { root.show-token = !root.show-token; }
+                                    }
+                                }
+                            }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Test connection";
+                            tip: "Checks the server answers and accepts the token. Nothing is uploaded.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                if Prefs.sync-busy: Rectangle {
+                                    width: 14px;
+                                    Spinner { y: (parent.height - self.height) / 2; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Btn { small: true; label: "Test connection"; enabled: !Prefs.sync-busy; clicked => { Prefs.sync-test(Prefs.sync-url, Prefs.sync-token); } }
+                                }
+                            }
+                        }
+                        if Prefs.sync-note != "": HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 10px;
+                            Text {
+                                text: Prefs.sync-note;
+                                color: Prefs.sync-note-tone == Tone.neutral ? Theme.muted : ToneColor.ink(Prefs.sync-note-tone);
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                        // The server holds another vault: nothing is synced. Leaving the card alone is the cancel.
+                        if Prefs.sync-mismatch: VerticalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 4px;
+                            padding-bottom: 12px;
+                            Rectangle {
+                                height: other-vault.preferred-height;
+                                border-radius: Theme.radius-card;
+                                border-width: 1px;
+                                border-color: Theme.danger.with-alpha(0.35);
+                                background: Theme.danger.with-alpha(0.07);
+                                other-vault := VerticalLayout {
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 8px;
+                                    Text { text: "This server holds a different vault"; color: Theme.danger; font-size: Theme.font-md; font-weight: 600; wrap: word-wrap; }
+                                    Text {
+                                        text: "Sync stopped so the two vaults do not mix. Replace this device's vault with the server's; the current one is kept as a backup file.";
+                                        color: Theme.text-secondary;
+                                        font-size: 12.5px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Btn { kind: 2; label: "Replace this device's vault…"; clicked => { Prefs.sync-replace(); } }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     security := SetSection {
                         title: "Security";
                         SetRow {

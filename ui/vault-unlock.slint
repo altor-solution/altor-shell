@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "primitives.slint";
-import { Btn, Hr, Note, Spinner } from "controls.slint";
+import { Btn, Field, Hr, Note, Spinner } from "controls.slint";
 import { Ov } from "state.slint";
 
 // State of the vault gate: written by src/vault_ui.rs, read by the screens and the dialog below.
@@ -28,6 +28,45 @@ export global VaultUi {
     in property <bool> cp-busy;
     in-out property <string> cp-error;
     callback change-password(string, string, string);
+
+    // Set up from a sync server: the card shows this form instead of its own fields. Over an existing vault
+    // (the Unlock card) it replaces that vault, behind a danger confirm. Uses `password`, `error`, `busy` and
+    // `remember` above.
+    in-out property <bool> setup;
+    in-out property <string> setup-url;
+    in-out property <string> setup-token;
+    // url, token, master password of the vault on the server, remember on this device.
+    callback setup-submit(string, string, string, bool);
+    // Leave the form for the card's own fields.
+    callback setup-back();
+}
+
+// Accent text that acts as a button; Enter or Space presses it while focused.
+component LinkText inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    width: label.preferred-width;
+    height: max(20px, label.preferred-height);
+    accessible-role: button;
+    accessible-label: root.text;
+    label := Text { y: (parent.height - self.height) / 2; text: root.text; color: Theme.accent; font-size: 12.5px; }
+    if fs.has-focus: Rectangle { y: label.y + label.height; width: label.width; height: 1px; background: Theme.accent; }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
 }
 
 // Labelled password field; `tall` is the unlock card's 32 px, 14 px variant.
@@ -168,6 +207,79 @@ component WideButton inherits Rectangle {
     }
 }
 
+// Under the card's divider: the way in for a second device.
+component SetupLink inherits VerticalLayout {
+    spacing: 6px;
+    Text { text: "New device? Bring your hosts and keys from your sync server."; color: Theme.muted; font-size: 12.5px; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: start;
+        LinkText {
+            text: "Set up from a sync server →";
+            clicked => {
+                VaultUi.error = "";
+                VaultUi.password = "";
+                VaultUi.setup = true;
+            }
+        }
+    }
+}
+
+// Server URL, access token and the master password of the vault on the server. `replacing`: a vault exists on
+// this device and is replaced.
+component SetupForm inherits VerticalLayout {
+    in property <bool> replacing;
+    spacing: 14px;
+    Field {
+        label: "Server URL";
+        placeholder: "https://sync.example.com";
+        enabled: !VaultUi.busy;
+        text <=> VaultUi.setup-url;
+        edited(text) => { VaultUi.error = ""; }
+    }
+    Field {
+        label: "Access token";
+        password: true;
+        enabled: !VaultUi.busy;
+        text <=> VaultUi.setup-token;
+        edited(text) => { VaultUi.error = ""; }
+    }
+    VerticalLayout {
+        spacing: 6px;
+        SecretField {
+            label: "Master password of the vault on the server";
+            tall: true;
+            invalid: VaultUi.error != "";
+            enabled: !VaultUi.busy;
+            text <=> VaultUi.password;
+            edited => { VaultUi.error = ""; }
+            accepted => {
+                if !VaultUi.busy { VaultUi.setup-submit(VaultUi.setup-url, VaultUi.setup-token, VaultUi.password, VaultUi.remember); }
+            }
+            init => { self.focus-input(); }
+        }
+        if VaultUi.error != "": Text { text: VaultUi.error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+    }
+    CheckRow {
+        text: "Remember on this device (" + VaultUi.keychain + ")";
+        enabled: !VaultUi.busy;
+        checked <=> VaultUi.remember;
+    }
+    WideButton {
+        label: VaultUi.busy ? "Setting up…" : root.replacing ? "Replace this device's vault…" : "Set up this device";
+        busy: VaultUi.busy;
+        clicked => { VaultUi.setup-submit(VaultUi.setup-url, VaultUi.setup-token, VaultUi.password, VaultUi.remember); }
+    }
+    HorizontalLayout {
+        alignment: start;
+        LinkText {
+            text: "← Back";
+            clicked => {
+                if !VaultUi.busy { VaultUi.setup-back(); }
+            }
+        }
+    }
+}
+
 // The locked window's content: an opaque surface with a centred 380 px card (logo, title, sub-line), the screen's
 // own rows, and the note about the master password.
 component LockCard inherits Rectangle {
@@ -214,14 +326,16 @@ component LockCard inherits Rectangle {
     }
 }
 
-// Master password prompt for an existing vault. Children go under the divider (the sync set-up link).
+// Master password prompt for an existing vault, with the sync set-up link under the divider. The set-up form here
+// replaces this device's vault.
 export component UnlockScreen inherits Rectangle {
     LockCard {
         width: parent.width;
         height: parent.height;
-        title: "Unlock your vault";
-        sub: VaultUi.counts;
-        VerticalLayout {
+        title: VaultUi.setup ? "Replace this device's vault" : "Unlock your vault";
+        sub: VaultUi.setup ? "With the vault on your sync server." : VaultUi.counts;
+        if VaultUi.setup: SetupForm { replacing: true; }
+        if !VaultUi.setup: VerticalLayout {
             spacing: 6px;
             SecretField {
                 label: "Master password";
@@ -237,62 +351,68 @@ export component UnlockScreen inherits Rectangle {
             }
             if VaultUi.error != "": Text { text: VaultUi.error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
         }
-        CheckRow {
+        if !VaultUi.setup: CheckRow {
             text: "Remember on this device (" + VaultUi.keychain + ")";
             enabled: !VaultUi.busy;
             checked <=> VaultUi.remember;
         }
-        WideButton {
+        if !VaultUi.setup: WideButton {
             label: VaultUi.busy ? "Unlocking…" : "Unlock";
             busy: VaultUi.busy;
             clicked => { VaultUi.unlock(VaultUi.password, VaultUi.remember); }
         }
-        Hr { }
-        @children
+        if !VaultUi.setup: Hr { }
+        if !VaultUi.setup: SetupLink { }
     }
 }
 
-// First run: choose the master password that will encrypt the vault.
+// First run: choose the master password that will encrypt the vault, or set this device up from a sync server.
 export component CreateVaultScreen inherits Rectangle {
     LockCard {
         width: parent.width;
         height: parent.height;
-        title: "Create your vault";
-        sub: "Hosts, keys and settings are kept encrypted on this device.";
-        SecretField {
-            label: "Master password";
-            hint: "At least 8 characters.";
-            tall: true;
-            enabled: !VaultUi.busy;
-            text <=> VaultUi.password;
-            edited => { VaultUi.error = ""; }
-            accepted => { again.focus-input(); }
-            init => { self.focus-input(); }
-        }
-        VerticalLayout {
-            spacing: 6px;
-            again := SecretField {
-                label: "Confirm master password";
+        title: VaultUi.setup ? "Set up from a sync server" : "Create your vault";
+        sub: VaultUi.setup ? "Brings your hosts, keys and settings from your altor-server." : "Hosts, keys and settings are kept encrypted on this device.";
+        if VaultUi.setup: SetupForm { }
+        if !VaultUi.setup: VerticalLayout {
+            spacing: 16px;
+            SecretField {
+                label: "Master password";
+                hint: "At least 8 characters.";
                 tall: true;
-                invalid: VaultUi.error != "";
                 enabled: !VaultUi.busy;
-                text <=> VaultUi.confirm;
+                text <=> VaultUi.password;
                 edited => { VaultUi.error = ""; }
-                accepted => {
-                    if !VaultUi.busy { VaultUi.create(VaultUi.password, VaultUi.confirm, VaultUi.remember); }
-                }
+                accepted => { again.focus-input(); }
+                init => { self.focus-input(); }
             }
-            if VaultUi.error != "": Text { text: VaultUi.error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
-        }
-        CheckRow {
-            text: "Remember on this device (" + VaultUi.keychain + ")";
-            enabled: !VaultUi.busy;
-            checked <=> VaultUi.remember;
-        }
-        WideButton {
-            label: VaultUi.busy ? "Creating…" : "Create vault";
-            busy: VaultUi.busy;
-            clicked => { VaultUi.create(VaultUi.password, VaultUi.confirm, VaultUi.remember); }
+            VerticalLayout {
+                spacing: 6px;
+                again := SecretField {
+                    label: "Confirm master password";
+                    tall: true;
+                    invalid: VaultUi.error != "";
+                    enabled: !VaultUi.busy;
+                    text <=> VaultUi.confirm;
+                    edited => { VaultUi.error = ""; }
+                    accepted => {
+                        if !VaultUi.busy { VaultUi.create(VaultUi.password, VaultUi.confirm, VaultUi.remember); }
+                    }
+                }
+                if VaultUi.error != "": Text { text: VaultUi.error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+            }
+            CheckRow {
+                text: "Remember on this device (" + VaultUi.keychain + ")";
+                enabled: !VaultUi.busy;
+                checked <=> VaultUi.remember;
+            }
+            WideButton {
+                label: VaultUi.busy ? "Creating…" : "Create vault";
+                busy: VaultUi.busy;
+                clicked => { VaultUi.create(VaultUi.password, VaultUi.confirm, VaultUi.remember); }
+            }
+            Hr { }
+            SetupLink { }
         }
     }
 }

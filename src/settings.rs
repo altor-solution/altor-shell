@@ -1,5 +1,8 @@
 //! Settings page glue: the `Prefs` global mirrors `Settings`; each change is saved at once and applied to the running
 //! app (tab placement, app theme, terminal font size and theme). A new font family applies on the next start.
+//!
+//! Sync: a server URL and token are saved (in the vault's settings item) only after the server was asked which vault
+//! it holds; a server holding another vault is never synced with, and offers to replace this device's vault instead.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -7,6 +10,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use altor_shell_core::settings::{self, AppTheme, FONT_SIZE_MAX, FONT_SIZE_MIN, Settings};
+use altor_shell_core::sync::{self, SyncClient, SyncConfig, SyncError};
 use altor_shell_core::theme::{ThemeMode, TERMINAL_THEMES, font, terminal_theme};
 use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
@@ -14,10 +18,12 @@ use crate::overlay;
 use crate::term_view::Look;
 use crate::text_raster::Fonts;
 use crate::vault_ui::{self, VaultCell};
-use crate::{App, MenuRow, Ov, Prefs, Shared, TabsPosition, ThemeChip, app_mode, apply_theme};
+use crate::{App, MenuRow, Ov, Prefs, Shared, TabsPosition, ThemeChip, Tone, app_mode, apply_theme};
 
 /// Id of the font list in the shared select.
 const FONT_SELECT: &str = "font";
+/// Index of the Sync pill on the page.
+const SYNC_SECTION: i32 = 2;
 
 /// What the page's callbacks share: the settings being edited and where they are saved. While the vault is open they
 /// are saved in it; the file at `path` is only used before a vault exists.
@@ -26,11 +32,13 @@ pub struct Store {
     settings: Rc<RefCell<Settings>>,
     path: Option<PathBuf>,
     vault: VaultCell,
+    /// A server found holding another vault: not saved, kept only for "Replace this device's vault…".
+    other_vault: Rc<RefCell<Option<SyncConfig>>>,
 }
 
 impl Store {
     pub fn new(settings: Settings, path: Option<PathBuf>, vault: VaultCell) -> Store {
-        Store { settings: Rc::new(RefCell::new(settings)), path, vault }
+        Store { settings: Rc::new(RefCell::new(settings)), path, vault, other_vault: Rc::default() }
     }
 
     /// Changes the settings with `f` and saves them; a failed save is reported and the change stays for this run.
@@ -82,6 +90,141 @@ fn show(ui: &App, s: &Settings) {
     p.set_confirm_paste(s.confirm_multiline_paste);
     p.set_option_as_alt(s.option_as_alt);
     p.set_autoreconnect(s.autoreconnect);
+    // The saved token is never put back on screen; the field only takes a new one.
+    p.set_sync_url(s.sync.as_ref().map(|c| c.url.as_str()).unwrap_or_default().into());
+    p.set_sync_token("".into());
+    p.set_sync_token_saved(s.sync.as_ref().is_some_and(|c| !c.token.is_empty()));
+    p.set_sync_enabled(s.sync.is_some() && vault_ui::sync_enabled());
+}
+
+/// Shows the outcome of a save or a test under Test connection.
+fn sync_note(ui: &App, text: &str, tone: Tone) {
+    let p = ui.global::<Prefs>();
+    p.set_sync_note(text.into());
+    p.set_sync_note_tone(tone);
+}
+
+/// The server and token the page holds: the typed token, or the saved one when the field is empty.
+fn sync_config(store: &Store, url: &str, token: &str) -> Result<SyncConfig, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Enter the server URL.".to_owned());
+    }
+    sync::validate_url(url).map_err(|e| sync_problem(&e))?;
+    let token = match token.trim() {
+        "" => store.snapshot().sync.map(|c| c.token).unwrap_or_default(),
+        typed => typed.to_owned(),
+    };
+    if token.is_empty() {
+        return Err("Enter the access token.".to_owned());
+    }
+    Ok(SyncConfig { url: url.to_owned(), token })
+}
+
+/// What a failed save or test tells the user. Never includes the token.
+fn sync_problem(e: &SyncError) -> String {
+    match e {
+        SyncError::InvalidUrl(_) => "Use an https:// address (http:// only for this computer).".to_owned(),
+        SyncError::Unauthorized => "401 · the server refused the access token.".to_owned(),
+        SyncError::Offline(_) => "Unreachable · could not connect to the server.".to_owned(),
+        SyncError::Http { status, .. } => format!("The server answered {status}."),
+        other => format!("Could not check the server: {other}"),
+    }
+}
+
+/// Asks the server which vault it holds before anything is saved. None yet, or this one: the server is saved in
+/// the vault and sync (re)starts. Another one: nothing is saved, sync stops, and the Replace card shows.
+fn connect(ui: &App, store: &Store, url: &str, token: &str) {
+    let p = ui.global::<Prefs>();
+    if p.get_sync_busy() {
+        return;
+    }
+    let (cfg, local) = match (sync_config(store, url, token), vault_ui::vault_id()) {
+        (Ok(cfg), Some(local)) => (cfg, local),
+        (Err(why), _) => {
+            p.set_sync_enabled(vault_ui::sync_running());
+            sync_note(ui, &why, Tone::Danger);
+            return;
+        }
+        (_, None) => return,
+    };
+    p.set_sync_busy(true);
+    sync_note(ui, "Checking the server…", Tone::Neutral);
+    let (store, weak, probe) = (store.clone(), ui.as_weak(), cfg.clone());
+    let started = vault_ui::run_async(async move { SyncClient::new(&probe)?.server_vault_id().await }, move |held| {
+        let Some(ui) = weak.upgrade() else { return };
+        let p = ui.global::<Prefs>();
+        p.set_sync_busy(false);
+        match held {
+            Ok(held) if held.as_deref().is_none_or(|id| id == local) => {
+                let empty = held.is_none();
+                store.other_vault.borrow_mut().take();
+                store.update(|s| s.sync = Some(cfg));
+                if let Err(e) = vault_ui::set_sync_enabled(true) {
+                    overlay::toast_error(&format!("Could not turn sync on: {e}"));
+                }
+                p.set_sync_mismatch(false);
+                p.set_sync_token("".into());
+                p.set_sync_token_saved(true);
+                vault_ui::restart_sync(&ui);
+                p.set_sync_enabled(vault_ui::sync_running());
+                let done = if empty { "Saved · this vault is uploaded to the empty server." } else { "Saved · syncing with the server." };
+                sync_note(&ui, done, Tone::Ok);
+            }
+            Ok(_) => {
+                *store.other_vault.borrow_mut() = Some(cfg);
+                vault_ui::stop_sync(&ui);
+                p.set_sync_enabled(false);
+                p.set_sync_mismatch(true);
+                sync_note(&ui, "", Tone::Neutral);
+            }
+            Err(e) => {
+                p.set_sync_enabled(vault_ui::sync_running());
+                sync_note(&ui, &sync_problem(&e), Tone::Danger);
+            }
+        }
+    });
+    if let Err(e) = started {
+        p.set_sync_busy(false);
+        p.set_sync_enabled(vault_ui::sync_running());
+        sync_note(ui, &format!("Sync could not start: {e}"), Tone::Danger);
+    }
+}
+
+/// Test connection: the server answers (`/v1/health`) and takes the token (`GET /v1/vault`). Nothing is saved.
+fn test_connection(ui: &App, store: &Store, url: &str, token: &str) {
+    let p = ui.global::<Prefs>();
+    if p.get_sync_busy() {
+        return;
+    }
+    let cfg = match sync_config(store, url, token) {
+        Ok(cfg) => cfg,
+        Err(why) => return sync_note(ui, &why, Tone::Danger),
+    };
+    let local = vault_ui::vault_id();
+    p.set_sync_busy(true);
+    sync_note(ui, "Testing…", Tone::Neutral);
+    let weak = ui.as_weak();
+    let job = async move {
+        let client = SyncClient::new(&cfg)?;
+        client.health().await?;
+        client.server_vault_id().await
+    };
+    let started = vault_ui::run_async(job, move |held| {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.global::<Prefs>().set_sync_busy(false);
+        let (text, tone) = match held {
+            Ok(None) => ("OK · the server holds no vault yet.".to_owned(), Tone::Ok),
+            Ok(Some(id)) if Some(&id) == local.as_ref() => ("OK · the server holds this vault.".to_owned(), Tone::Ok),
+            Ok(Some(_)) => ("OK · but the server holds a different vault.".to_owned(), Tone::Warn),
+            Err(e) => (sync_problem(&e), Tone::Danger),
+        };
+        sync_note(&ui, &text, tone);
+    });
+    if let Err(e) = started {
+        p.set_sync_busy(false);
+        sync_note(ui, &format!("Sync could not start: {e}"), Tone::Danger);
+    }
 }
 
 /// Applies the app theme choice to the window.
@@ -189,6 +332,81 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
         move |on| {
             if let Some(ui) = weak.upgrade() {
                 vault_ui::set_remember(&ui, on);
+            }
+        }
+    });
+
+    // Sync.
+    p.on_sync_enable({
+        let (store, weak) = (store.clone(), ui.as_weak());
+        move |on, url, token| {
+            let Some(ui) = weak.upgrade() else { return };
+            let p = ui.global::<Prefs>();
+            if p.get_sync_busy() {
+                p.set_sync_enabled(!on);
+                return;
+            }
+            if on {
+                connect(&ui, &store, &url, &token);
+                return;
+            }
+            if let Err(e) = vault_ui::set_sync_enabled(false) {
+                overlay::toast_error(&format!("Could not turn sync off: {e}"));
+            }
+            vault_ui::stop_sync(&ui);
+            p.set_sync_mismatch(false);
+            sync_note(&ui, "Sync is off on this device. The server and token stay saved.", Tone::Neutral);
+        }
+    });
+    p.on_sync_save({
+        let (store, weak) = (store.clone(), ui.as_weak());
+        move |url, token| {
+            if let Some(ui) = weak.upgrade() {
+                connect(&ui, &store, &url, &token);
+            }
+        }
+    });
+    p.on_sync_test({
+        let (store, weak) = (store.clone(), ui.as_weak());
+        move |url, token| {
+            if let Some(ui) = weak.upgrade() {
+                test_connection(&ui, &store, &url, &token);
+            }
+        }
+    });
+    p.on_sync_now(vault_ui::sync_now);
+    p.on_sync_replace({
+        let (store, weak) = (store.clone(), ui.as_weak());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let cfg = store.other_vault.borrow().clone().or_else(|| store.snapshot().sync);
+            match cfg {
+                Some(cfg) => vault_ui::begin_replace(&ui, cfg),
+                None => sync_note(&ui, "Enter the server URL and token first.", Tone::Danger),
+            }
+        }
+    });
+    // The title-bar indicator.
+    p.on_sync_open({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_shown(true);
+                ui.global::<Prefs>().set_open_section(SYNC_SECTION);
+            }
+        }
+    });
+    // A pull changed the settings item (another device edited them): show and apply them; a changed server
+    // restarts sync with it.
+    vault_ui::on_items_changed({
+        let (store, shared) = (store.clone(), shared.clone());
+        move |ui, ids| {
+            if !ids.iter().any(|id| id == settings::VAULT_ITEM_ID) {
+                return;
+            }
+            let before = store.snapshot().sync;
+            if unlocked(ui, &shared, &store).sync != before {
+                vault_ui::restart_sync(ui);
             }
         }
     });

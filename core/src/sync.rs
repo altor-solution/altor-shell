@@ -30,6 +30,8 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 pub const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 /// Cap of the retry delay after failed cycles.
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Longest a stopping engine spends on its last cycle (lock, exit).
+pub const FINAL_PUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 const PUSH_BATCH_ITEMS: usize = 500;
 const PUSH_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -425,6 +427,27 @@ impl SyncClient {
         }
     }
 
+    /// `GET /v1/health`: the server answers at all. Sent without the token.
+    pub async fn health(&self) -> Result<(), SyncError> {
+        let resp = self
+            .http
+            .get(self.url("/v1/health"))
+            .send()
+            .await
+            .map_err(|e| SyncError::Offline(e.to_string()))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(Self::error_for(resp).await)
+        }
+    }
+
+    /// Id of the vault the server holds, `None` while it holds none. Needs a valid token; reads
+    /// and writes nothing else, so it is safe to call before deciding to sync.
+    pub async fn server_vault_id(&self) -> Result<Option<String>, SyncError> {
+        Ok(self.get_vault().await?.map(|doc| doc.vault_id))
+    }
+
     async fn put_vault(&self, doc: &VaultDoc) -> Result<PutVault, SyncError> {
         let resp = self.send(self.http.put(self.url("/v1/vault")).json(doc)).await?;
         let status = resp.status();
@@ -668,6 +691,7 @@ fn resolve_conflicts(
 enum Cmd {
     Changed,
     SyncNow,
+    Stop,
 }
 
 /// Background sync: a cycle on start, [`CHANGE_DEBOUNCE`] after the last local change, every
@@ -675,7 +699,8 @@ enum Cmd {
 /// backoff capped at [`MAX_RETRY_DELAY`]. Holds a copy of the vault key until dropped.
 pub struct SyncEngine {
     cmds: tokio_mpsc::UnboundedSender<Cmd>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    stopped: Option<Receiver<()>>,
 }
 
 impl fmt::Debug for SyncEngine {
@@ -696,8 +721,20 @@ impl SyncEngine {
         let client = SyncClient::new(cfg)?;
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = channel();
-        let task = runtime.spawn(run_engine(client, store, vault_key, cmd_rx, event_tx));
-        Ok((SyncEngine { cmds: cmd_tx, task }, event_rx))
+        let (stopped_tx, stopped_rx) = channel();
+        let release = Release { store, _stopped: stopped_tx };
+        let task = runtime.spawn(run_engine(client, release, vault_key, cmd_rx, event_tx));
+        Ok((SyncEngine { cmds: cmd_tx, task: Some(task), stopped: Some(stopped_rx) }, event_rx))
+    }
+
+    /// Stops the engine without cutting off local changes: when some are still waiting it first
+    /// runs one last cycle, for at most [`FINAL_PUSH_TIMEOUT`]. Returns at once; the receiver
+    /// disconnects once the engine has let go of its store handle and its copy of the key.
+    pub fn stop(mut self) -> Receiver<()> {
+        let _ = self.cmds.send(Cmd::Stop);
+        // Detached rather than aborted: the task ends on its own after the last cycle.
+        drop(self.task.take());
+        self.stopped.take().unwrap_or_else(|| channel().1)
     }
 
     /// Runs a cycle now.
@@ -721,8 +758,26 @@ impl SyncEngine {
 
 impl Drop for SyncEngine {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
+}
+
+/// The engine task's store handle. Fields drop in order, so the store is closed before the
+/// sender goes and [`SyncEngine::stop`]'s receiver disconnects, whether the task returned or
+/// was aborted.
+struct Release {
+    store: Store,
+    _stopped: Sender<()>,
+}
+
+/// True when this device holds edits (or a vault document) the server has not received.
+async fn has_local_changes(store: &Store) -> bool {
+    let s = store.clone();
+    blocking(move || Ok(!s.dirty_rows()?.is_empty() || s.vault_row()?.is_some_and(|v| v.dirty)))
+        .await
+        .unwrap_or(false)
 }
 
 /// Delay before retrying after `failures` consecutive failed cycles: 2 s, 4 s, ... up to
@@ -733,7 +788,7 @@ fn retry_delay(failures: u32) -> Duration {
 
 async fn run_engine(
     client: SyncClient,
-    store: Store,
+    release: Release,
     key: Arc<Zeroizing<[u8; KEY_LEN]>>,
     mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>,
     events: Sender<SyncEvent>,
@@ -741,6 +796,7 @@ async fn run_engine(
     let mut next_cycle = Instant::now();
     let mut change_due: Option<Instant> = None;
     let mut failures = 0u32;
+    let store = &release.store;
     loop {
         let due = change_due.map_or(next_cycle, |c| c.min(next_cycle));
         tokio::select! {
@@ -748,6 +804,13 @@ async fn run_engine(
                 None => return,
                 Some(Cmd::SyncNow) => next_cycle = Instant::now(),
                 Some(Cmd::Changed) => change_due = Some(Instant::now() + CHANGE_DEBOUNCE),
+                Some(Cmd::Stop) => {
+                    if has_local_changes(store).await {
+                        // Best effort: whatever does not make it stays dirty for the next start.
+                        let _ = tokio::time::timeout(FINAL_PUSH_TIMEOUT, client.sync(store, &key)).await;
+                    }
+                    return;
+                }
             },
             _ = tokio::time::sleep_until(due) => {
                 change_due = None;
@@ -755,7 +818,7 @@ async fn run_engine(
                     return;
                 }
                 let mut out = Vec::new();
-                match client.sync(&store, &key).await {
+                match client.sync(store, &key).await {
                     Ok(report) => {
                         failures = 0;
                         next_cycle = Instant::now() + SYNC_INTERVAL;
@@ -814,6 +877,39 @@ pub fn remove_stale_bootstrap(target: &Path) {
 /// failure deletes the temporary file, so no partial database ever exists at `target`. An
 /// existing `target` is refused: the caller moves it aside first.
 pub async fn bootstrap(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
+    let temp = build_from_server(cfg, password, target, false).await?;
+    let renamed = if target.exists() {
+        Err(SyncError::TargetExists(target.to_owned()))
+    } else {
+        std::fs::rename(&temp, target).map_err(SyncError::Io)
+    };
+    remove_db_files(&temp);
+    renamed
+}
+
+/// Where [`bootstrap_replacing`] keeps the database it replaced: `<target>.bak`.
+pub fn backup_path(target: &Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_owned();
+    name.push(".bak");
+    target.with_file_name(name)
+}
+
+/// Replaces this device's vault with the one on the server. Same checks as [`bootstrap`]; the
+/// current database is not touched until the new one is complete, then it is kept at
+/// [`backup_path`] (replacing an older backup) and the new one takes its place. Any failure
+/// leaves the current database where it was. Every handle on `target` must be closed first:
+/// Windows cannot rename an open file. Without a database at `target` this is [`bootstrap`].
+pub async fn bootstrap_replacing(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
+    let temp = build_from_server(cfg, password, target, true).await?;
+    let swapped = swap_in(&temp, target);
+    remove_db_files(&temp);
+    swapped
+}
+
+/// Checks `password` against the server's vault, then builds the database at
+/// [`bootstrap_path`]. Returns that path; on failure nothing is left there. An existing
+/// `target` is refused unless `replacing`.
+async fn build_from_server(cfg: &SyncConfig, password: &str, target: &Path, replacing: bool) -> Result<PathBuf, SyncError> {
     let client = SyncClient::new(cfg)?;
     let doc = client.get_vault().await?.ok_or(SyncError::NoVaultOnServer)?;
     let row = row_from_doc(&doc)
@@ -821,20 +917,56 @@ pub async fn bootstrap(cfg: &SyncConfig, password: &str, target: &Path) -> Resul
     let password = Zeroizing::new(password.to_owned());
     let unlock_row = row.clone();
     let key = blocking(move || Ok(open_vault_row(&unlock_row, &password)?)).await?;
-    if target.exists() {
+    if !replacing && target.exists() {
         return Err(SyncError::TargetExists(target.to_owned()));
     }
     let temp = bootstrap_path(target);
     remove_db_files(&temp);
-    let built = build_bootstrap_db(&client, &temp, row, key).await;
-    let renamed = built.and_then(|()| {
-        if target.exists() {
-            return Err(SyncError::TargetExists(target.to_owned()));
+    if let Err(e) = build_bootstrap_db(&client, &temp, row, key).await {
+        remove_db_files(&temp);
+        return Err(e);
+    }
+    Ok(temp)
+}
+
+/// Puts the complete database at `temp` onto `target`, moving a database already there to
+/// [`backup_path`]. When the new one cannot be renamed in, the old one is moved back.
+fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
+    if !target.exists() {
+        return std::fs::rename(temp, target).map_err(SyncError::Io);
+    }
+    let backup = backup_path(target);
+    remove_db_files(&backup);
+    move_db(target, &backup)?;
+    if let Err(e) = std::fs::rename(temp, target) {
+        let _ = move_db(&backup, target);
+        return Err(SyncError::Io(e));
+    }
+    Ok(())
+}
+
+/// Moves a closed database together with any WAL / shared-memory file it left. Either all of
+/// it moves or nothing does: a WAL left behind would be replayed into whatever database is
+/// renamed onto `from` next.
+fn move_db(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let (mut src, mut dst) = (from.as_os_str().to_owned(), to.as_os_str().to_owned());
+        src.push(suffix);
+        dst.push(suffix);
+        let (src, dst) = (PathBuf::from(src), PathBuf::from(dst));
+        if !suffix.is_empty() && !src.exists() {
+            continue;
         }
-        std::fs::rename(&temp, target).map_err(SyncError::Io)
-    });
-    remove_db_files(&temp);
-    renamed
+        if let Err(e) = std::fs::rename(&src, &dst) {
+            for (s, d) in moved.iter().rev() {
+                let _ = std::fs::rename(d, s);
+            }
+            return Err(e);
+        }
+        moved.push((src, dst));
+    }
+    Ok(())
 }
 
 async fn build_bootstrap_db(

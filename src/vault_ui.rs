@@ -4,19 +4,28 @@
 //! The open vault lives on the UI thread only. Key derivation runs on a worker thread and its result comes back
 //! through the event loop. Lock drops the open vault (its key and decrypted items are zeroized) and shows the Unlock
 //! screen; terminals, SSH connections and forwards are not touched and keep running behind it.
+//!
+//! Sync runs while the vault is open and its settings name a server: the engine gets a copy of the vault key, its
+//! events are drained on the UI thread, and lock or quit stop it after a last push of what is still waiting. "Set up
+//! from a sync server" builds this device's vault from the server's, replacing an existing one only behind a danger
+//! confirm and keeping it as a backup file.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use altor_shell_core::settings as core_settings;
 use altor_shell_core::store::{self, Store};
+use altor_shell_core::sync::{self, FINAL_PUSH_TIMEOUT, SyncConfig, SyncEngine, SyncError, SyncEvent, SyncStatus};
 use altor_shell_core::vault::{KEY_LEN, KIND_FORWARD, KIND_HOST, KIND_KEY, KdfParams, UnlockedVault, Vault, VaultError};
-use slint::{ComponentHandle, Weak};
+use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use zeroize::Zeroizing;
 
-use crate::{App, Ov, VaultUi, overlay};
+use crate::{App, Nav, Ov, Prefs, Tone, VaultUi, overlay};
 
 /// The open vault, `None` while locked. Shared with the screens that read and write items.
 pub type VaultCell = Rc<RefCell<Option<UnlockedVault>>>;
@@ -28,6 +37,12 @@ const META_REMEMBER: &str = "remember_device";
 /// Modal id of the change-password dialog in `ui/vault-unlock.slint`.
 const PASSWORD_MODAL: &str = "vault-password";
 pub const MIN_PASSWORD_CHARS: usize = 8;
+/// `meta` key: "0" when sync is turned off on this device; absent or "1" runs it whenever the vault names a server.
+const META_SYNC: &str = "sync_enabled";
+/// How often sync events are drained and the "Synced N min ago" text is refreshed.
+const SYNC_TICK: Duration = Duration::from_millis(250);
+/// What replacing this device's vault does, said before it happens.
+const REPLACE_WARNING: &str = "Items on this device that are not on the server will be removed from this device. The current vault is kept as a backup file next to it (altor.db.bak).";
 
 /// Where "Remember on this device" keeps the vault key. The OS implementation is [`OsKeychain`]; tests use an
 /// in-memory one so they never write to the real keychain.
@@ -219,10 +234,41 @@ struct Gate {
     settings_path: Option<PathBuf>,
     /// Runs after every unlock (also the silent one at launch), once the vault is in `vault`.
     on_unlocked: Box<dyn Fn(&App)>,
+    sync: RefCell<SyncSlot>,
+    /// Replacing the vault was already confirmed (from Settings → Sync): the set-up form does not ask again.
+    replace_confirmed: Cell<bool>,
 }
+
+/// The sync engine of the open vault and the runtime it runs on.
+#[derive(Default)]
+struct SyncSlot {
+    /// Created on first use; lives until the app quits.
+    runtime: Option<tokio::runtime::Runtime>,
+    engine: Option<SyncEngine>,
+    events: Option<Receiver<SyncEvent>>,
+    /// Server host shown in the sidebar footer while the engine runs.
+    host: String,
+    /// An engine stopped with a last push: its "stopped" signal, its event queue (kept so the push is not cut
+    /// short) and how long it may still take.
+    stopping: Option<(Receiver<()>, Receiver<SyncEvent>, Instant)>,
+    status: Option<SyncStatus>,
+    /// The last failure and when it happened (Unix ms).
+    last_error: Option<(String, i64)>,
+    /// Items a pull changed that the open vault has not re-read yet.
+    reload: Vec<String>,
+    timer: Timer,
+}
+
+type ItemsChanged = Rc<dyn Fn(&App, &[String])>;
 
 thread_local! {
     static GATE: RefCell<Option<Rc<Gate>>> = const { RefCell::new(None) };
+    static ITEMS_CHANGED: RefCell<Vec<ItemsChanged>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` after a sync pull changed vault items (`ids`), once the open vault has re-read them.
+pub fn on_items_changed(f: impl Fn(&App, &[String]) + 'static) {
+    ITEMS_CHANGED.with(|hooks| hooks.borrow_mut().push(Rc::new(f)));
 }
 
 fn gate() -> Option<Rc<Gate>> {
@@ -246,6 +292,9 @@ fn off_thread<T: Send + 'static>(weak: Weak<App>, job: impl FnOnce() -> T + Send
 /// `settings_path` is the pre-vault settings file; the database sits next to it.
 pub fn start(ui: &App, vault: VaultCell, settings_path: Option<PathBuf>, on_unlocked: impl Fn(&App) + 'static) {
     let db = settings_path.as_deref().and_then(Path::parent).map(store::db_path);
+    if let Some(db) = &db {
+        sync::remove_stale_bootstrap(db);
+    }
     let gate = Rc::new(Gate {
         vault,
         db,
@@ -253,6 +302,8 @@ pub fn start(ui: &App, vault: VaultCell, settings_path: Option<PathBuf>, on_unlo
         keys: Arc::new(OsKeychain),
         settings_path,
         on_unlocked: Box::new(on_unlocked),
+        sync: RefCell::default(),
+        replace_confirmed: Cell::new(false),
     });
     GATE.with(|g| *g.borrow_mut() = Some(gate.clone()));
 
@@ -287,9 +338,32 @@ pub fn start(ui: &App, vault: VaultCell, settings_path: Option<PathBuf>, on_unlo
             }
         }
     });
-    ui.on_lock_vault({
+    v.on_setup_submit({
+        let weak = ui.as_weak();
+        move |url, token, password, remember| {
+            if let Some(ui) = weak.upgrade() {
+                submit_setup(&ui, url.trim(), Zeroizing::new(token.trim().to_owned()), Zeroizing::new(password.to_string()), remember);
+            }
+        }
+    });
+    v.on_setup_back({
         let weak = ui.as_weak();
         move || {
+            let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) else { return };
+            gate.replace_confirmed.set(false);
+            let v = ui.global::<VaultUi>();
+            v.set_setup(false);
+            v.set_setup_token("".into());
+            v.set_password("".into());
+            v.set_error("".into());
+        }
+    });
+    ui.on_lock_vault({
+        let weak = ui.as_weak();
+        // Dropped with the window when the app quits.
+        let quit = QuitSync;
+        move || {
+            let _ = &quit;
             if let Some(ui) = weak.upgrade() {
                 lock(&ui);
             }
@@ -335,6 +409,9 @@ fn show_locked(ui: &App, gate: &Gate, creating: bool) {
     v.set_error("".into());
     v.set_password("".into());
     v.set_confirm("".into());
+    v.set_setup(false);
+    v.set_setup_token("".into());
+    gate.replace_confirmed.set(false);
     ui.set_locked(true);
 }
 
@@ -352,8 +429,11 @@ fn opened(ui: &App, gate: &Gate, mut vault: UnlockedVault) {
     v.set_confirm("".into());
     v.set_error("".into());
     v.set_remember(gate.store.borrow().as_ref().is_some_and(remembered));
+    v.set_setup(false);
+    v.set_setup_token("".into());
     ui.set_locked(false);
     (gate.on_unlocked)(ui);
+    start_engine(ui, gate);
 }
 
 fn submit_unlock(ui: &App, password: Zeroizing<String>, remember: bool) {
@@ -437,8 +517,11 @@ fn lock(ui: &App) {
     if ui.global::<VaultUi>().get_cp_busy() {
         return;
     }
+    // The engine's key copy goes with it, after a last push of what is still waiting.
+    stop_engine(&gate, true);
     // Dropping the vault zeroizes its key and decrypted secrets.
     drop(gate.vault.borrow_mut().take());
+    show_sync(ui, &gate);
     show_locked(ui, &gate, false);
 }
 
@@ -517,6 +600,447 @@ pub fn set_remember(ui: &App, on: bool) {
         overlay::toast_error(&format!("Could not change the remembered key: {e}"));
     }
     ui.global::<VaultUi>().set_remember(gate.store.borrow().as_ref().is_some_and(remembered));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sync
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+fn ago(ms: i64) -> String {
+    let mins = ms.max(0) / 60_000;
+    match mins {
+        0 => "just now".to_owned(),
+        1..60 => format!("{mins} min ago"),
+        60..1440 => format!("{} h ago", mins / 60),
+        _ => match mins / 1440 {
+            1 => "1 day ago".to_owned(),
+            days => format!("{days} days ago"),
+        },
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The sync runtime, started on first use: one worker for the HTTP traffic, store work on its blocking pool.
+fn runtime_handle(gate: &Gate) -> Result<tokio::runtime::Handle, String> {
+    let mut slot = gate.sync.borrow_mut();
+    if let Some(runtime) = &slot.runtime {
+        return Ok(runtime.handle().clone());
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("altor-sync")
+        .enable_all()
+        .build()
+        .map_err(|e| format!("sync could not start: {e}"))?;
+    let handle = runtime.handle().clone();
+    slot.runtime = Some(runtime);
+    Ok(handle)
+}
+
+/// Runs `job` on the sync runtime and `done` with its result on the UI thread.
+pub fn run_async<T: Send + 'static>(job: impl Future<Output = T> + Send + 'static, done: impl FnOnce(T) + 'static) -> Result<(), String> {
+    let gate = gate().ok_or("the vault is not ready")?;
+    let task = runtime_handle(&gate)?.spawn(job);
+    slint::spawn_local(async move {
+        if let Ok(value) = task.await {
+            done(value);
+        }
+    })
+    .map(drop)
+    .map_err(|e| e.to_string())
+}
+
+/// Id of the open vault, `None` while locked.
+pub fn vault_id() -> Option<String> {
+    gate()?.vault.borrow().as_ref().map(|v| v.vault_id().to_owned())
+}
+
+fn sync_allowed(store: &Store) -> bool {
+    store.meta(META_SYNC).ok().flatten().as_deref() != Some("0")
+}
+
+/// Whether sync runs on this device when the vault names a server (the Settings switch).
+pub fn sync_enabled() -> bool {
+    gate().and_then(|g| g.store.borrow().as_ref().map(sync_allowed)).unwrap_or(true)
+}
+
+/// Turns sync on or off for this device only; the server and token stay in the vault.
+pub fn set_sync_enabled(on: bool) -> Result<(), String> {
+    let gate = gate().ok_or("the vault is not ready")?;
+    let store = gate.store.borrow();
+    let store = store.as_ref().ok_or("the vault database is not available")?;
+    store.set_meta(META_SYNC, if on { "1" } else { "0" }).map_err(|e| e.to_string())
+}
+
+/// An engine is running for the open vault.
+pub fn sync_running() -> bool {
+    gate().is_some_and(|g| g.sync.borrow().engine.is_some())
+}
+
+/// Settings → Sync → Sync now.
+pub fn sync_now() {
+    if let Some(gate) = gate()
+        && let Some(engine) = &gate.sync.borrow().engine
+    {
+        engine.sync_now();
+    }
+}
+
+/// Starts sync for the open vault with the server its settings name, replacing an engine already running; stops it
+/// when no server is set or sync is off on this device.
+pub fn restart_sync(ui: &App) {
+    let Some(gate) = gate() else { return };
+    stop_engine(&gate, false);
+    start_engine(ui, &gate);
+}
+
+/// Stops sync after a last push of what is still waiting, until the next unlock or restart.
+pub fn stop_sync(ui: &App) {
+    let Some(gate) = gate() else { return };
+    stop_engine(&gate, true);
+    show_sync(ui, &gate);
+}
+
+/// Stops the running engine. With `final_push` it first sends what is still waiting (bounded by
+/// [`FINAL_PUSH_TIMEOUT`]) without blocking here; otherwise it is cut off and the next engine sends it.
+fn stop_engine(gate: &Gate, final_push: bool) {
+    if let Ok(mut vault) = gate.vault.try_borrow_mut()
+        && let Some(vault) = vault.as_mut()
+    {
+        vault.set_change_listener(None);
+    }
+    let mut slot = gate.sync.borrow_mut();
+    slot.timer.stop();
+    slot.status = None;
+    slot.reload.clear();
+    let engine = slot.engine.take();
+    let events = slot.events.take();
+    if let (true, Some(engine), Some(events)) = (final_push, engine, events) {
+        slot.stopping = Some((engine.stop(), events, Instant::now() + FINAL_PUSH_TIMEOUT));
+    }
+}
+
+/// Waits, at most until its deadline, for an engine stopped with a last push to let go of the store.
+fn wait_stopped(gate: &Gate) {
+    let stopping = gate.sync.borrow_mut().stopping.take();
+    if let Some((stopped, _events, deadline)) = stopping {
+        let _ = stopped.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+/// Starts the engine when the open vault names a server and sync is on for this device.
+fn start_engine(ui: &App, gate: &Gate) {
+    let cfg = gate.vault.borrow().as_ref().and_then(core_settings::load_from_vault).and_then(|s| s.sync);
+    let store = gate.store.borrow().clone();
+    let key = gate.vault.borrow().as_ref().map(|v| Arc::new(v.export_key()));
+    if let (Some(cfg), Some(store), Some(key)) = (cfg, store, key)
+        && sync_allowed(&store)
+    {
+        // Two engines on one store would push the same rows twice.
+        wait_stopped(gate);
+        let started = runtime_handle(gate).and_then(|rt| SyncEngine::start(&rt, &cfg, store, key).map_err(|e| e.to_string()));
+        match started {
+            Ok((engine, events)) => {
+                if let Some(vault) = gate.vault.borrow_mut().as_mut() {
+                    vault.set_change_listener(Some(engine.change_notifier()));
+                }
+                let mut slot = gate.sync.borrow_mut();
+                slot.host = sync::validate_url(&cfg.url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+                slot.engine = Some(engine);
+                slot.events = Some(events);
+                slot.status = Some(SyncStatus::Idle);
+                let weak = ui.as_weak();
+                slot.timer.start(TimerMode::Repeated, SYNC_TICK, move || {
+                    if let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) {
+                        drain_sync(&ui, &gate);
+                    }
+                });
+            }
+            Err(e) => gate.sync.borrow_mut().last_error = Some((e, now_ms())),
+        }
+    }
+    show_sync(ui, gate);
+}
+
+/// Applies what the engine reported: the status, items a pull changed (re-read by the open vault, then handed to
+/// the pages), and a password changed on another device.
+fn drain_sync(ui: &App, gate: &Gate) {
+    let events: Vec<SyncEvent> = match &gate.sync.borrow().events {
+        Some(events) => events.try_iter().collect(),
+        None => return,
+    };
+    let mut vault_pending = false;
+    let mut changed = Vec::new();
+    {
+        let mut slot = gate.sync.borrow_mut();
+        for event in events {
+            match event {
+                SyncEvent::Status(status) => {
+                    match &status {
+                        SyncStatus::Error(why) => slot.last_error = Some((why.clone(), now_ms())),
+                        SyncStatus::Offline => slot.last_error = Some(("the sync server could not be reached".to_owned(), now_ms())),
+                        _ => {}
+                    }
+                    slot.status = Some(status);
+                }
+                SyncEvent::ItemsChanged(ids) => slot.reload.extend(ids),
+                SyncEvent::VaultPending => vault_pending = true,
+            }
+        }
+        // A callback holding the vault right now: the ids wait for the next tick.
+        if !slot.reload.is_empty()
+            && let Ok(mut vault) = gate.vault.try_borrow_mut()
+            && let Some(vault) = vault.as_mut()
+        {
+            changed = std::mem::take(&mut slot.reload);
+            changed.sort();
+            changed.dedup();
+            if let Err(e) = vault.reload(&changed) {
+                overlay::toast_error(&format!("Could not read the synced items: {e}"));
+            }
+        }
+    }
+    if vault_pending {
+        overlay::toast("The master password was changed on another device. Use the new one next time you unlock.", None);
+    }
+    if !changed.is_empty() {
+        let hooks: Vec<ItemsChanged> = ITEMS_CHANGED.with(|h| h.borrow().clone());
+        for hook in hooks {
+            hook(ui, &changed);
+        }
+    }
+    show_sync(ui, gate);
+}
+
+/// Puts the sync state on the title bar, Settings → Sync and the sidebar footer; only what changed is set.
+fn show_sync(ui: &App, gate: &Gate) {
+    let slot = gate.sync.borrow();
+    let running = slot.engine.is_some();
+    let now = now_ms();
+    let (label, status, tone, spinning) = match &slot.status {
+        _ if !running => {
+            let configured = gate.vault.borrow().as_ref().and_then(core_settings::load_from_vault).is_some_and(|s| s.sync.is_some());
+            ("", if configured { "Off on this device" } else { "Not set up" }.to_owned(), Tone::Neutral, false)
+        }
+        None | Some(SyncStatus::Idle) | Some(SyncStatus::Syncing) => ("Syncing", "Syncing…".to_owned(), Tone::Accent, true),
+        Some(SyncStatus::Synced(at)) => ("Synced", format!("Synced {}", ago(now - at)), Tone::Ok, false),
+        Some(SyncStatus::Offline) => ("Offline", "Offline".to_owned(), Tone::Neutral, false),
+        Some(SyncStatus::Error(why)) => ("Error", capitalized(why), Tone::Danger, false),
+    };
+    let last_error = match (&slot.last_error, &slot.status) {
+        // The status row already reads the error itself.
+        (Some(_), Some(SyncStatus::Error(_))) => String::new(),
+        (Some((why, at)), _) => format!("Last error {}: {why}", ago(now - at)),
+        (None, _) => String::new(),
+    };
+    let mismatch = matches!(&slot.status, Some(SyncStatus::Error(why)) if *why == SyncError::VaultMismatch.to_string());
+    let subline = if running && !slot.host.is_empty() { slot.host.clone() } else { "Local only".to_owned() };
+    drop(slot);
+
+    let p = ui.global::<Prefs>();
+    if p.get_sync_on() != running {
+        p.set_sync_on(running);
+    }
+    if p.get_sync_label() != label {
+        p.set_sync_label(label.into());
+    }
+    if p.get_sync_status() != status.as_str() {
+        p.set_sync_status(status.into());
+    }
+    if p.get_sync_tone() != tone {
+        p.set_sync_tone(tone);
+    }
+    if p.get_sync_spinning() != spinning {
+        p.set_sync_spinning(spinning);
+    }
+    if p.get_sync_last_error() != last_error.as_str() {
+        p.set_sync_last_error(last_error.into());
+    }
+    // Only raised here: Settings lowers it once the user resolves it.
+    if mismatch && !p.get_sync_mismatch() {
+        p.set_sync_mismatch(true);
+    }
+    let nav = ui.global::<Nav>();
+    if nav.get_vault_subline() != subline.as_str() {
+        nav.set_vault_subline(subline.into());
+    }
+}
+
+/// Stops sync for good when the app quits, after a last push of what is still waiting. Dropped together with the
+/// window's callbacks.
+struct QuitSync;
+
+impl Drop for QuitSync {
+    fn drop(&mut self) {
+        if let Some(gate) = GATE.try_with(|g| g.borrow().clone()).ok().flatten() {
+            stop_engine(&gate, true);
+            wait_stopped(&gate);
+        }
+    }
+}
+
+/// What a failed set-up from a sync server tells the user.
+fn setup_error(e: &SyncError) -> String {
+    match e {
+        SyncError::InvalidUrl(_) => "Use an https:// address (http:// only for this computer).".to_owned(),
+        SyncError::NoVaultOnServer => "No vault on the server yet. Turn on sync on the device that has your vault first.".to_owned(),
+        SyncError::Vault(VaultError::WrongPassword) => "Wrong master password for the vault on the server.".to_owned(),
+        SyncError::Unauthorized => "Unauthorized: the server refused the access token.".to_owned(),
+        SyncError::Offline(_) => "Unreachable: could not connect to the sync server.".to_owned(),
+        SyncError::Integrity(_) => "Verification failed: the server sent data that does not belong to this vault. Nothing was changed.".to_owned(),
+        SyncError::Io(err) => format!("Could not replace the vault file: {err}. This device's vault is unchanged."),
+        other => format!("Set-up failed: {other}"),
+    }
+}
+
+/// Settings → Sync → "Replace this device's vault…": after the danger confirm, locks the vault (sync stops) and
+/// opens the set-up form with this server filled in; the server vault's master password is asked there.
+pub fn begin_replace(ui: &App, cfg: SyncConfig) {
+    let weak = ui.as_weak();
+    let pending = RefCell::new(Some(cfg));
+    let body = format!("{REPLACE_WARNING} Next, enter the master password of the vault on the server.");
+    overlay::show_confirm(ui, "Replace this device's vault?", &body, "Continue", "Cancel", true, move || {
+        let (Some(ui), Some(gate), Some(cfg)) = (weak.upgrade(), gate(), pending.borrow_mut().take()) else { return };
+        lock(&ui);
+        if !ui.get_locked() {
+            return;
+        }
+        gate.replace_confirmed.set(true);
+        let v = ui.global::<VaultUi>();
+        v.set_setup_url(cfg.url.into());
+        v.set_setup_token(cfg.token.into());
+        v.set_setup(true);
+    });
+}
+
+/// The set-up form's button. Over an existing vault it first asks for the danger confirm (unless Settings already
+/// did).
+fn submit_setup(ui: &App, url: &str, token: Zeroizing<String>, password: Zeroizing<String>, remember: bool) {
+    let Some(gate) = gate() else { return };
+    let v = ui.global::<VaultUi>();
+    if v.get_busy() {
+        return;
+    }
+    let problem = if url.is_empty() {
+        Some("Enter the server URL.".to_owned())
+    } else if let Err(e) = sync::validate_url(url) {
+        Some(setup_error(&e))
+    } else if token.is_empty() {
+        Some("Enter the access token.".to_owned())
+    } else if password.is_empty() {
+        Some("Enter the master password of the vault on the server.".to_owned())
+    } else if gate.db.is_none() {
+        Some("No home directory: the vault cannot be stored.".to_owned())
+    } else {
+        None
+    };
+    if let Some(why) = problem {
+        v.set_error(why.into());
+        return;
+    }
+    let cfg = SyncConfig { url: url.to_owned(), token: token.to_string() };
+    let has_vault = gate.store.borrow().as_ref().is_some_and(|s| s.vault_row().ok().flatten().is_some());
+    if has_vault && !gate.replace_confirmed.get() {
+        let weak = ui.as_weak();
+        let pending = RefCell::new(Some((cfg, password)));
+        overlay::show_confirm(ui, "Replace this device's vault?", REPLACE_WARNING, "Replace vault", "Cancel", true, move || {
+            if let (Some(ui), Some((cfg, password))) = (weak.upgrade(), pending.borrow_mut().take()) {
+                run_setup(&ui, cfg, password, remember);
+            }
+        });
+        return;
+    }
+    run_setup(ui, cfg, password, remember);
+}
+
+/// Builds this device's vault from the server's next to the current database, swaps it in (the old one kept as
+/// `altor.db.bak`) and opens it with the same password. Any failure leaves the current database as it was.
+fn run_setup(ui: &App, cfg: SyncConfig, password: Zeroizing<String>, remember: bool) {
+    let Some(gate) = gate() else { return };
+    let Some(db) = gate.db.clone() else { return };
+    let v = ui.global::<VaultUi>();
+    if v.get_busy() {
+        return;
+    }
+    v.set_password("".into());
+    v.set_error("".into());
+    v.set_busy(true);
+    // The file is renamed: every handle on it is closed first (Windows refuses otherwise), the engine's included.
+    stop_engine(&gate, true);
+    wait_stopped(&gate);
+    drop(gate.vault.borrow_mut().take());
+    drop(gate.store.borrow_mut().take());
+
+    let keys = gate.keys.clone();
+    let saved = cfg.clone();
+    let weak = ui.as_weak();
+    let job = async move {
+        sync::bootstrap_replacing(&cfg, &password, &db).await.map_err(|e| setup_error(&e))?;
+        // Key derivation is slow: kept off the runtime's only worker.
+        tokio::task::spawn_blocking(move || {
+            let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
+            let (vault, warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;
+            Ok((store, vault, warning))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    let started = run_async(job, move |result: Result<(Store, UnlockedVault, Option<String>), String>| {
+        if let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) {
+            setup_done(&ui, &gate, saved, result);
+        }
+    });
+    if let Err(e) = started {
+        setup_done(ui, &gate, SyncConfig { url: String::new(), token: String::new() }, Err(e));
+    }
+}
+
+fn setup_done(ui: &App, gate: &Gate, cfg: SyncConfig, result: Result<(Store, UnlockedVault, Option<String>), String>) {
+    match result {
+        Ok((store, mut vault, warning)) => {
+            gate.replace_confirmed.set(false);
+            // A settings file from before any vault existed moves in first, as on any first unlock.
+            if let Some(path) = &gate.settings_path {
+                let _ = core_settings::import_into_vault(&mut vault, path);
+            }
+            // This device reached the server with `cfg`: it is kept, so sync starts at once.
+            let mut s = core_settings::load_from_vault(&vault).unwrap_or_default();
+            if s.sync.as_ref() != Some(&cfg) {
+                s.sync = Some(cfg);
+                if let Err(e) = core_settings::save_to_vault(&mut vault, &s) {
+                    overlay::toast_error(&format!("Could not save the sync server: {e}"));
+                }
+            }
+            *gate.store.borrow_mut() = Some(store);
+            ui.global::<VaultUi>().set_creating(false);
+            opened(ui, gate, vault);
+            if let Some(w) = warning {
+                overlay::toast_error(&w);
+            }
+        }
+        Err(why) => {
+            // The set-up left the database as it was, or absent: open whatever is there again.
+            if let Some(db) = &gate.db
+                && db.exists()
+            {
+                match Store::open(db) {
+                    Ok(store) => *gate.store.borrow_mut() = Some(store),
+                    Err(e) => overlay::toast_error(&format!("Could not open the vault database: {e}")),
+                }
+            }
+            let v = ui.global::<VaultUi>();
+            v.set_busy(false);
+            v.set_error(why.into());
+        }
+    }
 }
 
 #[cfg(test)]

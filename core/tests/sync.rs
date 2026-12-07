@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use altor_shell_core::store::{RawRow, Store, db_path};
 use altor_shell_core::sync::{
-    SyncClient, SyncConfig, SyncEngine, SyncError, SyncEvent, SyncReport, SyncStatus, bootstrap,
-    bootstrap_path, validate_url,
+    SyncClient, SyncConfig, SyncEngine, SyncError, SyncEvent, SyncReport, SyncStatus, backup_path,
+    bootstrap, bootstrap_path, bootstrap_replacing, validate_url,
 };
 use altor_shell_core::vault::{
     AuthMethod, Host, Item, ItemData, KdfParams, UnlockedVault, Vault, VaultError,
@@ -794,4 +794,86 @@ async fn bootstrap_interrupted_by_the_server_leaves_no_database_and_can_be_retri
     assert!(!bootstrap_path(&target).exists());
     let b = Vault::unlock(Store::open(&target).unwrap(), PW).unwrap();
     assert_eq!(b.items().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replacing_this_device_vault_keeps_it_as_a_backup_and_leaves_the_server_untouched() {
+    let server = Server::start().await;
+    let a = Device::create(&server.cfg());
+    a.put(&host("on-server"));
+    a.sync_ok().await;
+    let server_items = server.item_count();
+
+    // This device holds a vault of its own, with its own password.
+    let dir = TempDir::new().unwrap();
+    let target = db_path(dir.path());
+    let mine = host("only-here");
+    {
+        let mut local = Vault::create(Store::open(&target).unwrap(), "local password", cheap()).unwrap();
+        local.put(mine.clone()).unwrap();
+    }
+
+    // The server vault's password is checked before anything moves.
+    let err = bootstrap_replacing(&server.cfg(), "local password", &target).await.unwrap_err();
+    assert!(matches!(err, SyncError::Vault(VaultError::WrongPassword)), "{err:?}");
+    assert!(!backup_path(&target).exists());
+    assert!(!bootstrap_path(&target).exists());
+    let local = Vault::unlock(Store::open(&target).unwrap(), "local password").unwrap();
+    assert_eq!(local.get(&mine.id).unwrap(), Some(&mine));
+    drop(local);
+
+    bootstrap_replacing(&server.cfg(), PW, &target).await.unwrap();
+    assert!(!bootstrap_path(&target).exists());
+    let replaced = Vault::unlock(Store::open(&target).unwrap(), PW).unwrap();
+    let server_vault: Vec<Item> = a.vault.lock().unwrap().items().cloned().collect();
+    assert_eq!(replaced.items().cloned().collect::<Vec<_>>(), server_vault);
+    let backup = Vault::unlock(Store::open(&backup_path(&target)).unwrap(), "local password").unwrap();
+    assert_eq!(backup.get(&mine.id).unwrap(), Some(&mine));
+    assert_eq!(server.item_count(), server_items);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probing_a_server_reports_whose_vault_it_holds_and_moves_nothing() {
+    let server = Server::start().await;
+    let client = SyncClient::new(&server.cfg()).unwrap();
+    client.health().await.unwrap();
+    assert_eq!(client.server_vault_id().await.unwrap(), None);
+
+    let a = Device::create(&server.cfg());
+    a.put(&host("x"));
+    a.sync_ok().await;
+    let b = Device::create(&server.cfg());
+    b.put(&host("y"));
+    let server_items = server.item_count();
+
+    let held = client.server_vault_id().await.unwrap();
+    assert_eq!(held.as_deref(), Some(a.vault.lock().unwrap().vault_id()));
+    assert_ne!(held.as_deref(), Some(b.vault.lock().unwrap().vault_id()));
+    assert_eq!(server.item_count(), server_items);
+    assert_eq!(b.dirty_count(), 1);
+
+    let wrong = SyncConfig { url: server.cfg().url, token: "not the token".into() };
+    let err = SyncClient::new(&wrong).unwrap().server_vault_id().await.unwrap_err();
+    assert!(matches!(err, SyncError::Unauthorized), "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_the_engine_still_pushes_an_edit_made_just_before() {
+    let server = Server::start().await;
+    let (a, b, _x) = pair_with_item(&server).await;
+    let (engine, events) =
+        SyncEngine::start(&tokio::runtime::Handle::current(), &server.cfg(), a.store.clone(), a.key.clone()).unwrap();
+    wait_status(&events, |s| matches!(s, SyncStatus::Synced(_))).await;
+
+    // Saved and stopped at once, long before the change debounce would have pushed it.
+    let late = host("late");
+    a.put(&late);
+    let stopped = engine.stop();
+    let ended = tokio::task::spawn_blocking(move || stopped.recv_timeout(Duration::from_secs(10))).await.unwrap();
+    assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    drop(events);
+
+    assert_eq!(a.dirty_count(), 0);
+    b.sync_ok().await;
+    assert_eq!(b.get(&late.id), Some(late));
 }
