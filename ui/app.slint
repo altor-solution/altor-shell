@@ -282,9 +282,8 @@ export component App inherits Window {
         }
     }
 
-    // Overlays sit above everything else, in this order.
-    PopHost { width: parent.width; height: parent.height; }
-    SelectHost { width: parent.width; height: parent.height; }
+    // Overlays sit above everything else, in this order. Menus and selects come after the modal so a dialog can
+    // open one of its own (a dropdown inside a dialog) and see it drawn on top.
     ModalHost {
         width: parent.width;
         height: parent.height;
@@ -299,5 +298,7 @@ export component App inherits Window {
         if Ov.modal == "forwards": ForwardsDialogs { }
         if Ov.modal == "known-hosts": KnownHostsDialogs { }
     }
+    PopHost { width: parent.width; height: parent.height; }
+    SelectHost { width: parent.width; height: parent.height; }
     ToastHost { width: parent.width; height: parent.height; }
 }

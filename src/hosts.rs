@@ -793,7 +793,29 @@ fn fill_group_dialog(ctx: &Rc<AppCtx>) {
         let label = format!("{}{}", "\u{2003}".repeat(depth), groups[i].name);
         rows.push(choice(&groups[i].id, label, parent.as_deref() == Some(groups[i].id.as_str())));
     }
-    ui.global::<HostsBridge>().set_gd_parents(ModelRc::new(VecModel::from(rows)));
+    // The box shows the plain name; the menu keeps the indentation that shows nesting.
+    let name = rows.iter().find(|r| r.checked).map(|r| r.label.trim_start_matches('\u{2003}').to_string()).unwrap_or_else(|| "Top level".into());
+    let b = ui.global::<HostsBridge>();
+    b.set_gd_parent_name(name.into());
+    b.set_gd_parents(ModelRc::new(VecModel::from(rows)));
+}
+
+/// Opens the parent-group choices of the group dialog as a menu under the box.
+fn pick_parent_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let choices = ui.global::<HostsBridge>().get_gd_parents();
+    let rows: Vec<MenuRow> = choices
+        .iter()
+        .map(|c| MenuRow { id: c.id, label: c.label, hint: "".into(), check: c.checked, sep: false, danger: false, head: false })
+        .collect();
+    ui.global::<Ov>().set_pop_w(w);
+    overlay::show_menu(&ui, Anchor { x, y, right: false }, rows, {
+        let ctx = ctx.clone();
+        move |id| {
+            with_state(|s| s.group_dialog.parent = (!id.is_empty()).then(|| id.to_string()));
+            fill_group_dialog(&ctx);
+        }
+    });
 }
 
 fn open_group_dialog(ctx: &Rc<AppCtx>, id: Option<String>) {
@@ -985,6 +1007,10 @@ pub fn install(ctx: &Rc<AppCtx>) {
             with_state(|s| s.group_dialog.parent = (!id.is_empty()).then(|| id.to_string()));
             fill_group_dialog(&ctx);
         }
+    });
+    b.on_gd_open_parents({
+        let ctx = ctx.clone();
+        move |x, y, w| pick_parent_menu(&ctx, x, y, w)
     });
 
     b.on_side_toggle({

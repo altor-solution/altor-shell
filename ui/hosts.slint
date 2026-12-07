@@ -76,6 +76,8 @@ export global HostsBridge {
     callback gd-cancel();
     callback gd-delete();
     callback gd-pick-parent(string);
+    in property <string> gd-parent-name;
+    callback gd-open-parents(length, length, length);
 
     // Sidebar.
     in property <string> side-summary;
@@ -284,31 +286,10 @@ export component HostsDialogs inherits VerticalLayout {
     spacing: 14px;
     Text { text: HostsBridge.gd-editing ? "Edit group" : "New group"; color: Theme.text; font-size: Theme.font-lg + 2px; font-weight: 600; }
     Field { label: "Name"; text <=> HostsBridge.gd-name; accepted => { HostsBridge.gd-save(); } }
-    VerticalLayout {
-        spacing: 5px;
-        Text { text: "Parent group"; color: Theme.muted; font-size: 12px; }
-        Rectangle {
-            height: min(156px, HostsBridge.gd-parents.length * 28px + 8px);
-            border-radius: Theme.radius-field;
-            background: Theme.field;
-            border-width: 1px;
-            border-color: Theme.field-border;
-            Flickable {
-                y: 4px;
-                height: parent.height - 8px;
-                content-height: choices.preferred-height;
-                choices := VerticalLayout {
-                    width: parent.width;
-                    for p in HostsBridge.gd-parents: Rectangle {
-                        height: 28px;
-                        background: p.checked ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
-                        Text { x: 10px; width: parent.width - 36px; text: p.label; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
-                        if p.checked: Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.check; width: 13px; height: 13px; tint: Theme.accent; }
-                        ta := TouchArea { mouse-cursor: pointer; clicked => { HostsBridge.gd-pick-parent(p.id); } }
-                    }
-                }
-            }
-        }
+    PickBox {
+        label: "Parent group";
+        value: HostsBridge.gd-parent-name;
+        open(x, y, w) => { HostsBridge.gd-open-parents(x, y, w); }
     }
     if HostsBridge.gd-error != "": Note { text: HostsBridge.gd-error; tone: Tone.danger; }
     HorizontalLayout {
