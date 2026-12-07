@@ -97,6 +97,8 @@ fn main() -> Result<(), slint::PlatformError> {
         .select()?;
 
     let ui = App::new()?;
+    // Before anything lays the window out: the sidebar's binding calls it and would keep a default answer.
+    ui.on_sidebar_shown(tabs::sidebar_shown);
     #[cfg(debug_assertions)]
     screenshot_harness::size_window(&ui);
     apply_theme(&ui, app_mode(&ui, settings.app_theme));

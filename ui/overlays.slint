@@ -2,16 +2,88 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "primitives.slint";
 import { Btn } from "controls.slint";
-import { MenuRow, Ov } from "state.slint";
+import { MenuRow, MenuPlace, Ov } from "state.slint";
 
 export component MenuItemRow inherits Rectangle {
     in property <MenuRow> r;
     in property <bool> cur;
+    // Context-menu look (see MenuEntry): an icon column, a key cap, a note or a submenu arrow on the right. Select lists
+    // and plain menus leave it off.
+    in property <bool> context;
+    in property <image> icon;
+    in property <string> kbd;
+    in property <string> note;
+    in property <bool> disabled;
+    in property <bool> submenu;
     callback picked;
-    height: r.sep ? 9px : r.head ? 26px : (r.hint != "" ? 44px : 30px);
-    if r.sep: Rectangle { y: 4px; height: 1px; background: Theme.line; }
-    if r.head: Text { x: 9px; text: r.label; color: Theme.faint; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
-    if !r.sep && !r.head: Rectangle {
+    // The pointer entered (true) or left the row; a menu opens or closes child menus on it.
+    callback hover(bool);
+    height: r.sep ? (context ? 11px : 9px) : r.head ? 26px : (r.hint != "" && !context ? 44px : 30px);
+    if r.sep: Rectangle { x: context ? 4px : 0px; width: parent.width - 2 * self.x; y: context ? 5px : 4px; height: 1px; background: Theme.line; }
+    if r.head: Text { x: 9px; text: r.label; color: context ? Theme.muted : Theme.faint; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
+    if context && !r.sep && !r.head: Rectangle {
+        border-radius: 4px;
+        background: !root.disabled && (cta.has-hover || cur) ? Theme.hover : transparent;
+        animate background { duration: Theme.d-hover; }
+        opacity: root.disabled ? 0.45 : 1.0;
+        HorizontalLayout {
+            padding-left: 9px;
+            padding-right: 9px;
+            spacing: 10px;
+            Rectangle {
+                width: 15px;
+                if root.icon.width > 0: Icon {
+                    y: (parent.height - self.height) / 2;
+                    source: root.icon;
+                    width: 15px;
+                    height: 15px;
+                    tint: r.danger ? Theme.danger : Theme.muted;
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: r.label;
+                color: r.danger ? Theme.danger : Theme.text;
+                font-size: Theme.font-md;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if r.check: Rectangle {
+                width: 14px;
+                Icon { source: Icons.check; width: 14px; height: 14px; tint: Theme.accent; y: (parent.height - self.height) / 2; }
+            }
+            if root.submenu: Rectangle {
+                width: 13px;
+                Icon { source: Icons.chevron-right; width: 13px; height: 13px; tint: Theme.dim; y: (parent.height - self.height) / 2; }
+            }
+            if !root.submenu && root.kbd != "": Rectangle {
+                width: cap.preferred-width + 12px;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Theme.line;
+                    cap := Text { text: root.kbd; color: Theme.dim; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+            if !root.submenu && root.kbd == "" && root.note != "": Text {
+                text: root.note;
+                color: Theme.dim;
+                font-size: 11.5px;
+                vertical-alignment: center;
+            }
+        }
+        cta := TouchArea {
+            enabled: !root.disabled;
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: r.label;
+            accessible-description: root.disabled ? root.note : root.kbd;
+            changed has-hover => { root.hover(self.has-hover); }
+            clicked => { root.picked(); }
+        }
+    }
+    if !context && !r.sep && !r.head: Rectangle {
         border-radius: Theme.radius-control;
         background: ta.has-hover || cur ? Theme.hover : transparent;
         animate background { duration: Theme.d-hover; }
@@ -41,19 +113,42 @@ export component MenuItemRow inherits Rectangle {
     }
 }
 
-// Menu anchored to a point. Enter: translateY -4px, scale .98, fade.
+// Menu anchored to a point, or a context menu opened at the pointer with one level of child menus. Enter:
+// translateY -4px, scale .98, fade.
 export component PopHost inherits Rectangle {
     property <float> p: Ov.pop-open ? 1.0 : 0.0;
     animate p { duration: Theme.d-pop; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
-    property <length> bw: Ov.pop-w;
+    property <length> bw: Ov.pop-context ? root.context-w : Ov.pop-w;
     property <length> bh: col.preferred-height + 10px;
+    property <length> context-w: 236px;
+    property <MenuPlace> at: Ov.place-at-pointer(Ov.pop-x, Ov.pop-y, bw, bh, root.width, root.height);
+    // Top of the parent row of the open child menu, and whether that menu is about to close (the pointer moved on to
+    // a plain row; the delay lets it cross other rows on its way into the child menu).
+    property <length> sub-row-y;
+    property <bool> sub-closing;
+    function open-sub(i: int, row-y: length) {
+        root.sub-closing = false;
+        if Ov.sub-parent != i {
+            root.sub-row-y = row-y;
+            Ov.sub-parent = i;
+            Ov.submenu-open(i);
+        }
+    }
     visible: Ov.pop-open || p > 0.01;
     if Ov.pop-open: TouchArea { clicked => { Ov.pop-open = false; } }
+    Timer {
+        interval: 300ms;
+        running: root.sub-closing;
+        triggered => {
+            root.sub-closing = false;
+            Ov.sub-parent = -1;
+        }
+    }
     box := Rectangle {
         width: bw;
         height: bh;
-        x: clamp(Ov.pop-right ? Ov.pop-x - bw : Ov.pop-x, 8px, root.width - bw - 8px);
-        y: min(Ov.pop-y + 4px, root.height - bh - 8px) - (1 - p) * 4px;
+        x: Ov.pop-context ? root.at.x : clamp(Ov.pop-right ? Ov.pop-x - bw : Ov.pop-x, 8px, root.width - bw - 8px);
+        y: (Ov.pop-context ? root.at.y : min(Ov.pop-y + 4px, root.height - bh - 8px)) - (1 - p) * 4px;
         opacity: clamp(p, 0.0, 1.0);
         transform-scale: 0.98 + 0.02 * p;
         background: Theme.surface-overlay;
@@ -63,11 +158,81 @@ export component PopHost inherits Rectangle {
         drop-shadow-blur: 24px;
         drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.5 : 0.2);
         drop-shadow-offset-y: 8px;
+        // A dark ring just outside the light border keeps the edge visible over any background.
+        if Ov.pop-context: Rectangle {
+            x: -1px;
+            y: -1px;
+            width: parent.width + 2px;
+            height: parent.height + 2px;
+            border-radius: Theme.radius-card + 1px;
+            border-width: 1px;
+            border-color: Theme.scrim.with-alpha(Theme.dark ? 0.4 : 0.08);
+        }
         TouchArea { }
         col := VerticalLayout {
             padding: 5px;
-            spacing: 1px;
-            for r in Ov.menu: MenuItemRow { r: r; picked => { Ov.menu-pick(r.id); } }
+            spacing: Ov.pop-context ? 0px : 1px;
+            for e[i] in Ov.menu: MenuItemRow {
+                r: e.row;
+                context: Ov.pop-context;
+                icon: e.icon;
+                kbd: e.kbd;
+                note: e.note;
+                disabled: e.disabled;
+                submenu: e.submenu;
+                cur: Ov.sub-parent == i;
+                picked => {
+                    if e.submenu { root.open-sub(i, self.absolute-position.y); } else { Ov.menu-pick(e.row.id); }
+                }
+                hover(on) => {
+                    if on && e.submenu && !e.disabled {
+                        root.open-sub(i, self.absolute-position.y);
+                    } else if on && Ov.sub-parent >= 0 && Ov.sub-parent != i {
+                        root.sub-closing = true;
+                    }
+                }
+            }
+        }
+    }
+    // Child menu: beside the parent menu, its first row level with the parent row.
+    if Ov.pop-open && Ov.sub-parent >= 0: sub := Rectangle {
+        property <length> sh: subcol.preferred-height + 10px;
+        property <MenuPlace> place: Ov.place-submenu(box.x, box.x + bw, root.sub-row-y - 5px, root.context-w, self.sh, root.width, root.height);
+        x: self.place.x;
+        y: self.place.y;
+        width: root.context-w;
+        height: self.sh;
+        background: Theme.surface-overlay;
+        border-radius: Theme.radius-card;
+        border-width: 1px;
+        border-color: Theme.overlay-border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: Theme.scrim.with-alpha(Theme.dark ? 0.5 : 0.2);
+        drop-shadow-offset-y: 8px;
+        Rectangle {
+            x: -1px;
+            y: -1px;
+            width: parent.width + 2px;
+            height: parent.height + 2px;
+            border-radius: Theme.radius-card + 1px;
+            border-width: 1px;
+            border-color: Theme.scrim.with-alpha(Theme.dark ? 0.4 : 0.08);
+        }
+        TouchArea {
+            changed has-hover => { if self.has-hover { root.sub-closing = false; } }
+        }
+        subcol := VerticalLayout {
+            padding: 5px;
+            for e in Ov.sub-menu: MenuItemRow {
+                r: e.row;
+                context: true;
+                icon: e.icon;
+                kbd: e.kbd;
+                note: e.note;
+                disabled: e.disabled;
+                picked => { Ov.menu-pick(e.row.id); }
+                hover(on) => { if on { root.sub-closing = false; } }
+            }
         }
     }
 }
