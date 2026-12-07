@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::mpsc::{self as std_mpsc, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -18,10 +19,11 @@ use std::time::Duration;
 use russh::client::{self, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::ssh_key::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
-use russh::{ChannelMsg, Disconnect, Preferred};
+use russh::{Channel, ChannelMsg, ChannelStream, Disconnect, Preferred};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
+use crate::forward::{ChannelOpener, ForwardManager, ForwardSpec, ForwardTransport, ForwardUpdate, RemoteRoutes};
 use crate::known_hosts::HostKeyMismatch;
 use crate::term::{PtyEvent, Transport};
 
@@ -190,6 +192,19 @@ pub enum Cmd {
     /// Drops `holder`'s claim. `generation: Some` releases only when it is the current connection's generation; `None` is for a
     /// holder that closes before its `Connected` arrived.
     Release { key: ConnKey, holder: HolderId, generation: Option<u64> },
+    /// Runs port-forwarding rule `spec` on the connection for `key`, joining or opening it as holder
+    /// `HolderId::Forward(spec.rule)`; a rule already running is restarted. `target`, `auth` and `known_key_algs` are
+    /// as for `Connect`. Its status changes go to `updates`; host-key checks and sign-in prompts arrive as events.
+    StartForward {
+        key: ConnKey,
+        target: Target,
+        auth: Auth,
+        known_key_algs: Vec<Algorithm>,
+        spec: ForwardSpec,
+        updates: Sender<ForwardUpdate>,
+    },
+    /// Stops the rule, ends its connections and gives its claim on the connection back.
+    StopForward { rule: RuleId },
 }
 
 /// Notifications from the runtime to the caller.
@@ -259,11 +274,22 @@ pub fn should_retry(kind: LostKind, attempt: u32, autoreconnect: bool) -> bool {
     autoreconnect && kind == LostKind::Network && attempt < MAX_RECONNECT_ATTEMPTS
 }
 
+/// The runtime started last, held weakly so it still stops when its owner drops its sender.
+static LATEST_RUNTIME: Mutex<Option<tokio_mpsc::WeakUnboundedSender<Cmd>>> = Mutex::new(None);
+
+/// A command sender for the runtime started last, while it runs. The Port Forwarding page reaches the pool shared
+/// with the terminal tabs through it, so forwards and tabs to one host use one connection.
+pub fn runtime_commands() -> Option<tokio_mpsc::UnboundedSender<Cmd>> {
+    let latest = LATEST_RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    latest.as_ref().and_then(tokio_mpsc::WeakUnboundedSender::upgrade).filter(|cmds| !cmds.is_closed())
+}
+
 /// Starts the SSH runtime thread. It stops once every command sender is dropped.
 pub fn spawn_runtime(options: RuntimeOptions) -> io::Result<(tokio_mpsc::UnboundedSender<Cmd>, Receiver<Event>)> {
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("ssh-worker").enable_all().build()?;
     let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+    *LATEST_RUNTIME.lock().unwrap_or_else(PoisonError::into_inner) = Some(cmd_tx.downgrade());
     let (event_tx, event_rx) = std_mpsc::channel();
     std::thread::Builder::new().name("ssh-runtime".into()).spawn(move || {
         runtime.block_on(command_loop(cmd_rx, event_tx, options));
@@ -274,6 +300,7 @@ pub fn spawn_runtime(options: RuntimeOptions) -> io::Result<(tokio_mpsc::Unbound
 
 async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Sender<Event>, options: RuntimeOptions) {
     let pool: Pool<SshConnection> = Pool::default();
+    let mut forwards = ForwardManager::new(pool.clone());
     while let Some(cmd) = cmds.recv().await {
         match cmd {
             Cmd::Connect { key, holder, target, auth, known_key_algs } => {
@@ -324,6 +351,24 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
                 });
             }
             Cmd::Release { key, holder, generation } => pool.release(&key, &holder, generation),
+            Cmd::StartForward { key, target, auth, known_key_algs, spec, updates } => {
+                // Stopped before the rule registers again, so the old run's release cannot drop the new claim.
+                forwards.stop(&spec.rule).await;
+                let request =
+                    ConnectRequest { key: key.clone(), target, auth, known_key_algs, events: events.clone(), options };
+                let holder = HolderId::Forward(spec.rule.clone());
+                let pending = pool.begin(key.clone(), holder, move || connect_ssh(request));
+                let (pool, events) = (pool.clone(), events.clone());
+                let connected = async move {
+                    let (lease, conn) = pending.wait().await?;
+                    if pool.claim_watch(&lease) {
+                        tokio::spawn(watch_connection(pool, lease.clone(), conn.lost.clone(), events));
+                    }
+                    Ok((lease, conn))
+                };
+                forwards.start(key, spec, connected, updates);
+            }
+            Cmd::StopForward { rule } => forwards.stop(&rule).await,
         }
     }
 }
@@ -580,6 +625,8 @@ pub struct SshConnection {
     handle: client::Handle<SshHandler>,
     /// Set by the handler with the reason when the session ends; closed unset when the session is simply gone.
     lost: watch::Receiver<Option<String>>,
+    /// Remote forwards running on this connection, shared with its handler.
+    routes: Arc<RemoteRoutes>,
 }
 
 impl Connection for SshConnection {
@@ -588,6 +635,59 @@ impl Connection for SshConnection {
             runtime.spawn(async move {
                 let _ = self.handle.disconnect(Disconnect::ByApplication, "", "en").await;
             });
+        }
+    }
+}
+
+impl ChannelOpener for SshConnection {
+    type Stream = ChannelStream<client::Msg>;
+
+    fn open_direct_tcpip(
+        &self,
+        host: &str,
+        port: u16,
+        origin: SocketAddr,
+    ) -> impl Future<Output = Result<Self::Stream, String>> + Send {
+        let (host, origin_ip) = (host.to_owned(), origin.ip().to_string());
+        async move {
+            self.handle
+                .channel_open_direct_tcpip(host, u32::from(port), origin_ip, u32::from(origin.port()))
+                .await
+                .map(Channel::into_stream)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+impl ForwardTransport for SshConnection {
+    fn routes(&self) -> &RemoteRoutes {
+        &self.routes
+    }
+
+    fn listen_remote(&self, address: &str, port: u16) -> impl Future<Output = Result<u32, String>> + Send {
+        let address = address.to_owned();
+        async move {
+            match self.handle.tcpip_forward(address, u32::from(port)).await {
+                // The server reports the port only when it picked one.
+                Ok(picked) => Ok(if port == 0 { picked } else { u32::from(port) }),
+                Err(russh::Error::RequestDenied) => Err("the server refused the remote forward".into()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+
+    fn unlisten_remote(self: Arc<Self>, address: String, port: u32) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = self.handle.cancel_tcpip_forward(address, port).await;
+            });
+        }
+    }
+
+    fn lost(&self) -> impl Future<Output = ()> + Send {
+        let mut lost = self.lost.clone();
+        async move {
+            let _ = lost.wait_for(Option::is_some).await;
         }
     }
 }
@@ -610,6 +710,8 @@ pub struct SshHandler {
     /// Why the host key was refused, read back after the connect fails.
     refusal: Arc<Mutex<Option<ConnError>>>,
     lost: watch::Sender<Option<String>>,
+    /// Where connections the server forwards back to us go.
+    routes: Arc<RemoteRoutes>,
 }
 
 impl SshHandler {
@@ -647,6 +749,25 @@ impl client::Handler for SshHandler {
             DisconnectReason::ReceivedDisconnect(_) => Ok(()),
             DisconnectReason::Error(e) => Err(e),
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        // A port no running rule asked for is refused: the dropped `reply` rejects the channel.
+        let accept = async move {
+            reply.accept().await;
+            channel.into_stream()
+        };
+        self.routes.dispatch(connected_address, connected_port, accept);
+        Ok(())
     }
 }
 
@@ -691,6 +812,7 @@ fn client_config(known_key_algs: &[Algorithm]) -> client::Config {
 async fn connect_ssh(request: ConnectRequest) -> Result<SshConnection, ConnError> {
     let refusal = Arc::new(Mutex::new(None));
     let (lost_tx, lost) = watch::channel(None);
+    let routes = Arc::new(RemoteRoutes::default());
     let handler = SshHandler {
         host: request.target.host.clone(),
         port: request.target.port,
@@ -698,6 +820,7 @@ async fn connect_ssh(request: ConnectRequest) -> Result<SshConnection, ConnError
         timeout: request.options.prompt_timeout,
         refusal: refusal.clone(),
         lost: lost_tx,
+        routes: routes.clone(),
     };
     let config = Arc::new(client_config(&request.known_key_algs));
     let addr = (request.target.host.as_str(), request.target.port);
@@ -712,7 +835,7 @@ async fn connect_ssh(request: ConnectRequest) -> Result<SshConnection, ConnError
         let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
         return Err(e);
     }
-    Ok(SshConnection { handle, lost })
+    Ok(SshConnection { handle, lost, routes })
 }
 
 fn network(e: russh::Error) -> ConnError {
@@ -1146,6 +1269,8 @@ mod tests {
     #[derive(Clone)]
     struct ShellServer {
         client_key: Option<PublicKey>,
+        /// The server side of the last session that asked for a remote forward, to forward connections through.
+        remote: Arc<Mutex<Option<server::Handle>>>,
     }
 
     impl server::Handler for ShellServer {
@@ -1208,11 +1333,42 @@ mod tests {
             session.close(channel)?;
             Ok(())
         }
+
+        /// Echoes whatever a `direct-tcpip` channel carries, standing in for its destination.
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: Channel<Msg>,
+            _host_to_connect: &str,
+            _port_to_connect: u32,
+            _originator_address: &str,
+            _originator_port: u32,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            tokio::spawn(async move {
+                let (mut read, mut write) = tokio::io::split(channel.into_stream());
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+            Ok(())
+        }
+
+        async fn tcpip_forward(&mut self, _address: &str, _port: &mut u32, session: &mut Session) -> Result<bool, Self::Error> {
+            *self.remote.lock().unwrap() = Some(session.handle());
+            Ok(true)
+        }
+
+        async fn cancel_tcpip_forward(&mut self, _address: &str, _port: u32, _session: &mut Session) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
     }
 
     struct TestServer {
         port: u16,
         connections: Arc<AtomicUsize>,
+        /// Sessions that have ended.
+        ended: Arc<AtomicUsize>,
+        remote: Arc<Mutex<Option<server::Handle>>>,
         _runtime: tokio::runtime::Runtime,
     }
 
@@ -1227,20 +1383,23 @@ mod tests {
             ..Default::default()
         });
         let connections = Arc::new(AtomicUsize::new(0));
-        let accepted = connections.clone();
+        let ended = Arc::new(AtomicUsize::new(0));
+        let remote = Arc::new(Mutex::new(None));
+        let (accepted, finished, forwards) = (connections.clone(), ended.clone(), remote.clone());
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
-                let handler = ShellServer { client_key: client_key.clone() };
-                let config = config.clone();
+                let handler = ShellServer { client_key: client_key.clone(), remote: forwards.clone() };
+                let (config, finished) = (config.clone(), finished.clone());
                 tokio::spawn(async move {
                     if let Ok(session) = server::run_stream(config, stream, handler).await {
                         let _ = session.await;
                     }
+                    finished.fetch_add(1, Ordering::SeqCst);
                 });
             }
         });
-        TestServer { port, connections, _runtime: runtime }
+        TestServer { port, connections, ended, remote, _runtime: runtime }
     }
 
     // ---- the caller's side, standing in for the UI
@@ -1879,6 +2038,144 @@ mod tests {
         let second_loss = std::iter::from_fn(|| c.events.recv_timeout(Duration::from_millis(300)).ok())
             .any(|e| matches!(e, Event::Lost { .. }));
         assert!(!second_loss, "one Lost per connection");
+    }
+
+    // ---- port forwarding over the pool
+
+    use crate::forward::ForwardStatus;
+    use crate::vault::ForwardKind;
+
+    fn forward_spec(rule: &str, kind: ForwardKind, bind_port: u16, dest_port: u16) -> ForwardSpec {
+        ForwardSpec {
+            rule: rule.into(),
+            kind,
+            bind_addr: "127.0.0.1".into(),
+            bind_port,
+            dest_host: "127.0.0.1".into(),
+            dest_port,
+        }
+    }
+
+    fn start_forward(c: &Caller, key: ConnKey, port: u16, spec: ForwardSpec, updates: &Sender<ForwardUpdate>) {
+        let target = Target { host: "127.0.0.1".into(), port, user: "alice".into() };
+        let auth = Auth::Password(None);
+        c.send(Cmd::StartForward { key, target, auth, known_key_algs: vec![], spec, updates: updates.clone() });
+    }
+
+    /// The next settled status of `rule`, answering any prompt the way a user would: trust the key, type the password.
+    fn forward_status(c: &Caller, updates: &Receiver<ForwardUpdate>, rule: &str) -> ForwardStatus {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            for event in c.events.try_iter() {
+                match event {
+                    Event::HostKeyCheck { reply, .. } => {
+                        let _ = reply.send(HostKeyVerdict::Accept);
+                    }
+                    Event::AuthPrompt { reply, .. } => {
+                        let _ = reply.send(Some(vec![Zeroizing::new(PASSWORD.to_owned())]));
+                    }
+                    _ => {}
+                }
+            }
+            match updates.recv_timeout(Duration::from_millis(20)) {
+                Ok(update) if update.rule == rule && update.status != ForwardStatus::Starting => return update.status,
+                _ => assert!(Instant::now() < deadline, "no status for {rule}"),
+            }
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn echo_through(port: u16, bytes: &[u8]) {
+        use std::io::{Read, Write};
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client.write_all(bytes).unwrap();
+        let mut back = vec![0u8; bytes.len()];
+        client.read_exact(&mut back).unwrap();
+        assert_eq!(back, bytes);
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn ssh_forward_keeps_its_connection_after_the_last_tab_closes_and_stopping_it_disconnects() {
+        let server = start_server(private_key(1), None);
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = store_in(&dir);
+        let mut c = caller(WAIT);
+        let key = adhoc(server.port);
+        c.send(connect_cmd(key.clone(), 1, server.port, stored_password(PASSWORD), vec![]));
+        let generation = c.settle(1, &mut store, OnUnknown::Trust, &mut vec![]).unwrap();
+        let (updates_tx, updates) = std_mpsc::channel();
+        let local = free_port();
+
+        start_forward(&c, key.clone(), server.port, forward_spec("pg", ForwardKind::Local, local, 5432), &updates_tx);
+        assert_eq!(forward_status(&c, &updates, "pg"), ForwardStatus::Running);
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1, "the forward joined the tab's connection");
+        assert_eq!(c.decisions.len(), 1, "joining asked nothing again");
+
+        c.send(Cmd::Release { key: key.clone(), holder: tab(1), generation: Some(generation) });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(server.ended.load(Ordering::SeqCst), 0, "the running forward keeps the connection");
+        echo_through(local, b"through the tunnel");
+
+        c.send(Cmd::StopForward { rule: "pg".into() });
+        assert_eq!(forward_status(&c, &updates, "pg"), ForwardStatus::Stopped);
+        wait_until("the connection is closed", || server.ended.load(Ordering::SeqCst) == 1);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", local)).is_ok(), "the listener is gone");
+    }
+
+    #[test]
+    fn ssh_forward_remote_routes_its_own_port_and_refuses_others() {
+        use std::io::{Read, Write};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = start_server(private_key(1), None);
+        let dest = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dest_port = dest.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut tcp in dest.incoming().flatten() {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = tcp.read(&mut buf) {
+                    let _ = tcp.write_all(&buf[..n]);
+                }
+            }
+        });
+        let c = caller(WAIT);
+        let (updates_tx, updates) = std_mpsc::channel();
+
+        // No tab: the forward opens the connection itself and its prompts are answered without one.
+        start_forward(&c, adhoc(server.port), server.port, forward_spec("hook", ForwardKind::Remote, 8080, dest_port), &updates_tx);
+        assert_eq!(forward_status(&c, &updates, "hook"), ForwardStatus::Running);
+        let remote = server.remote.lock().unwrap().clone().expect("the server was asked to listen");
+        let forward = |address: &'static str, port: u32| {
+            server._runtime.block_on(remote.channel_open_forwarded_tcpip(address, port, "203.0.113.9", 40000))
+        };
+
+        assert!(forward("127.0.0.1", 9999).is_err(), "a port no rule asked for is refused");
+        assert!(forward("0.0.0.0", 8080).is_err(), "another address is refused");
+        let channel = forward("127.0.0.1", 8080).expect("the rule's port is accepted");
+        let echoed = server._runtime.block_on(async move {
+            let mut stream = channel.into_stream();
+            stream.write_all(b"webhook").await.unwrap();
+            let mut back = [0u8; 7];
+            tokio::time::timeout(WAIT, stream.read_exact(&mut back)).await.unwrap().unwrap();
+            back
+        });
+        assert_eq!(&echoed, b"webhook", "the connection reached the local destination");
+
+        c.send(Cmd::StopForward { rule: "hook".into() });
+        assert_eq!(forward_status(&c, &updates, "hook"), ForwardStatus::Stopped);
+        assert!(forward("127.0.0.1", 8080).is_err(), "a stopped rule accepts nothing");
     }
 
     // ---- pure parsers
