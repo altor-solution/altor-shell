@@ -95,24 +95,16 @@ impl Os {
 pub enum Action {
     Copy,
     Paste,
-    /// Flips where open terminals are listed; the app takes it, the terminal never sees it.
-    ToggleTabsPlacement,
     /// Goes to the program through `key_bytes`.
     Key,
 }
 
 /// Routes copy and paste shortcuts. Windows/Linux: Ctrl+C copies only while something is selected (otherwise it is the
 /// interrupt), Ctrl+Shift+C always copies, Ctrl+V and Ctrl+Shift+V paste. macOS: Cmd+C and Cmd+V; Ctrl+C always
-/// interrupts. Ctrl+Shift+L (Cmd+Shift+L on macOS) flips the terminal tabs placement.
+/// interrupts.
 pub fn shortcut(os: Os, text: &str, mods: i32, has_selection: bool) -> Action {
     let c = text.chars().next().unwrap_or('\0');
     let (is_c, is_v) = (matches!(c, 'c' | 'C' | '\u{3}'), matches!(c, 'v' | 'V' | '\u{16}'));
-    // Ctrl+L may arrive as the form feed it would type.
-    let is_l = matches!(c, 'l' | 'L' | '\u{c}');
-    let main = if os == Os::Mac { CMD } else { CTRL };
-    if is_l && mods & main != 0 && mods & SHIFT != 0 {
-        return Action::ToggleTabsPlacement;
-    }
     match os {
         Os::Mac if mods & CMD != 0 && is_c => Action::Copy,
         Os::Mac if mods & CMD != 0 && is_v => Action::Paste,
@@ -924,7 +916,6 @@ impl TermView {
                 }
                 return true;
             }
-            Action::ToggleTabsPlacement => return true,
             Action::Key => {}
         }
         let c = text.chars().next().unwrap_or('\0');
@@ -1113,11 +1104,11 @@ mod tests {
     }
 
     #[test]
-    fn tabs_placement_shortcut_is_ctrl_shift_l_or_cmd_shift_l_and_paste_is_untouched() {
-        assert_eq!(shortcut(Os::Other, "L", CTRL | SHIFT, false), Action::ToggleTabsPlacement);
-        assert_eq!(shortcut(Os::Other, "\u{c}", CTRL | SHIFT, false), Action::ToggleTabsPlacement);
+    fn ctrl_shift_l_reaches_the_shell_and_paste_is_untouched() {
+        assert_eq!(shortcut(Os::Other, "L", CTRL | SHIFT, false), Action::Key);
+        assert_eq!(shortcut(Os::Other, "\u{c}", CTRL | SHIFT, false), Action::Key);
         assert_eq!(shortcut(Os::Other, "l", CTRL, false), Action::Key, "Ctrl+L still clears the screen");
-        assert_eq!(shortcut(Os::Mac, "L", CMD | SHIFT, false), Action::ToggleTabsPlacement);
+        assert_eq!(shortcut(Os::Mac, "L", CMD | SHIFT, false), Action::Key);
         assert_eq!(shortcut(Os::Mac, "L", CTRL | SHIFT, false), Action::Key, "physical Ctrl reaches the shell on macOS");
         assert_eq!(shortcut(Os::Other, "V", CTRL | SHIFT, false), Action::Paste);
         assert_eq!(shortcut(Os::Mac, "v", CMD, false), Action::Paste);

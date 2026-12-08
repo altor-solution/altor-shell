@@ -28,6 +28,8 @@ export component Btn inherits Rectangle {
     in property <bool> small;
     in property <bool> large;
     in property <length> icon-size: 13px;
+    // The icon in the accent colour while the label keeps the text colour (a secondary button's action glyph).
+    in property <bool> accent-icon;
     in property <bool> enabled: true;
     // Key-cap after the label, e.g. "Ctrl+S".
     in property <string> hint;
@@ -84,7 +86,7 @@ export component Btn inherits Rectangle {
         padding-right: label == "" && hint == "" ? 0px : small ? 10px : large ? 16px : 12px;
         spacing: small ? 6px : 7px;
         alignment: center;
-        if icon.width > 0: IconSlot { source: root.icon; size: root.icon-size; tint: root.ink; }
+        if icon.width > 0: IconSlot { source: root.icon; size: root.icon-size; tint: root.accent-icon && root.enabled ? Theme.accent : root.ink; }
         if label != "": Text {
             text: root.label;
             color: root.ink;
@@ -419,32 +421,32 @@ export component NavLink inherits Rectangle {
     in property <bool> count-ok;
     in property <bool> active;
     callback clicked;
-    height: 32px;
-    border-radius: 4px;
+    height: 34px;
+    border-radius: Theme.radius-control;
     background: active ? Theme.selected : ta.has-hover ? Theme.hover.with-alpha(0.05) : transparent;
     animate background { duration: Theme.d-hover; }
     if active: Rectangle {
         x: 0px;
-        y: 8px;
+        y: 9px;
         width: 3px;
-        height: parent.height - 16px;
+        height: parent.height - 18px;
         border-radius: 2px;
         background: Theme.accent;
     }
     HorizontalLayout {
-        padding-left: 14px;
+        padding-left: 12px;
         padding-right: 12px;
-        padding-top: 7px;
-        padding-bottom: 7px;
-        spacing: 10px;
-        IconSlot { source: root.icon; size: 17px; tint: root.icon-tint; }
-        Text { text: root.text; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-        if count != "": Text { text: root.count; color: count-ok ? Theme.ok : Theme.faint; font-size: 11px; vertical-alignment: center; }
+        spacing: 12px;
+        IconSlot { source: root.icon; size: 18px; tint: root.icon-tint; }
+        Text { text: root.text; color: root.active ? Theme.text : Theme.bucket; font-size: 13.5px; font-weight: root.active ? 600 : 400; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        if count != "": Text { text: root.count; color: count-ok ? Theme.ok : Theme.dim; font-size: 11.5px; vertical-alignment: center; }
     }
     ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
 
-// Session list row: rail bar, avatar with status badge, name, sub-line or status text, right meta.
+// Session list row: the group's guide line (with the accent bar on the active row), avatar with status badge, name,
+// sub-line or status text, right meta. The owner's pointer area handles presses on the row and reports `hovered`; the
+// pin and close buttons are the row's own.
 export component SessionRow inherits Rectangle {
     in property <string> name;
     in property <string> sub;
@@ -457,32 +459,43 @@ export component SessionRow inherits Rectangle {
     in property <string> meta;
     in property <image> meta-icon;
     in property <bool> active;
-    callback clicked;
-    callback double-clicked;
+    // A small pin after the name.
+    in property <bool> pinned;
+    // The row offers pin and close buttons; they take the place of `meta` while the pointer is over the row.
+    in property <bool> show-actions;
+    // Opacity of the whole row; the source row of a drag is left behind as a faint ghost.
+    in property <float> ghost: 1.0;
+    // The pointer is over the row.
+    in property <bool> hovered;
+    callback pin-clicked;
+    callback close-clicked;
     // Opaque colour of the row's own background, for the avatar badge ring.
-    property <color> ring: active ? Theme.app-bg.mix(Theme.text, 0.075) : Theme.app-bg;
+    property <color> ring: active ? Theme.text.mix(Theme.app-bg, 0.075) : Theme.app-bg;
+    property <bool> hot: root.show-actions && (root.hovered || pin-ta.has-hover || close-ta.has-hover);
     height: max(42px, body.preferred-height);
-    Rectangle {
-        x: 10px;
-        y: active ? 7px : 3px;
+    opacity: root.ghost;
+    // The group's 1px guide; consecutive rows join it into one line.
+    Rectangle { x: 17px; width: 1px; background: Theme.line; }
+    if active: Rectangle {
+        x: 16px;
+        y: (parent.height - self.height) / 2;
         width: 3px;
-        height: parent.height - (active ? 14px : 6px);
-        border-radius: 3px;
-        background: active ? Theme.accent : Theme.line;
-        animate y, height { duration: Theme.d-hover; }
+        height: 16px;
+        border-radius: 2px;
+        background: Theme.accent;
     }
     Rectangle {
-        x: 21px;
-        width: parent.width - 21px;
+        x: 22px;
+        width: parent.width - 22px;
         border-radius: Theme.radius-control;
-        background: active ? Theme.selected : ta.has-hover ? Theme.hover.with-alpha(0.05) : transparent;
+        background: active ? Theme.selected : root.hovered ? Theme.hover.with-alpha(0.05) : transparent;
         animate background { duration: Theme.d-hover; }
         body := HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
+            padding-left: 10px;
+            padding-right: 6px;
             padding-top: 5px;
             padding-bottom: 5px;
-            spacing: 9px;
+            spacing: 10px;
             Rectangle {
                 width: Theme.avatar-sm;
                 Rectangle {
@@ -491,18 +504,18 @@ export component SessionRow inherits Rectangle {
                     width: Theme.avatar-sm;
                     border-radius: Theme.radius-avatar-sm;
                     background: root.avatar-bg;
-                    Text { text: root.monogram; color: root.avatar-fg; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    Text { text: root.monogram; color: root.avatar-fg; font-size: 10.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                     // The dot pulses while connecting; the ring stays put on top so only the fill breathes.
                     PulseDot {
-                        x: parent.width - 12px + 3px;
-                        y: parent.height - 12px + 3px;
+                        x: parent.width - 12px + 2px;
+                        y: parent.height - 12px + 2px;
                         size: 12px;
                         tone: ToneColor.dot(root.status);
                         pulse: root.status == Tone.warn;
                     }
                     Rectangle {
-                        x: parent.width - 12px + 3px;
-                        y: parent.height - 12px + 3px;
+                        x: parent.width - 12px + 2px;
+                        y: parent.height - 12px + 2px;
                         width: 12px;
                         height: 12px;
                         border-radius: 6px;
@@ -514,18 +527,59 @@ export component SessionRow inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
-                Text { text: root.name; color: root.active ? Theme.text : Theme.text-nav; font-size: Theme.font-md; font-weight: root.active ? 600 : 400; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Text { text: root.name; color: root.active ? Theme.text : Theme.bucket; font-size: Theme.font-md; font-weight: root.active ? 600 : 400; overflow: elide; }
+                    if root.pinned: Icon { source: Icons.pin; width: 11px; height: 11px; tint: Theme.dim; y: (parent.height - self.height) / 2; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
                 if status-text != "" && root.status != Tone.warn: Text { text: root.status-text; color: root.status == Tone.neutral ? Theme.dim : ToneColor.ink(root.status); font-size: 11px; overflow: elide; }
                 // Only a connecting / reconnecting line shimmers: the shimmer reads the animation clock, which repaints
                 // the window every frame for as long as one is on screen, so steady rows stay plain.
                 if status-text != "" && root.status == Tone.warn: ShimmerText { text: root.status-text; base: ToneColor.ink(root.status); peak: Theme.text; font-size: 11px; overflow: elide; }
-                if status-text == "" && sub != "": Text { text: root.sub; color: Theme.dim; font-size: 12px; font-family: Theme.mono; overflow: elide; }
+                if status-text == "" && sub != "": Text { text: root.sub; color: Theme.dim; font-size: 11px; overflow: elide; }
             }
-            if meta != "": Text { text: root.meta; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
-            if meta == "" && meta-icon.width > 0: IconSlot { source: root.meta-icon; size: 13px; tint: Theme.dim; }
+            if meta != "" && !root.hot: Text { text: root.meta; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+            if meta == "" && meta-icon.width > 0 && !root.hot: IconSlot { source: root.meta-icon; size: 13px; tint: Theme.dim; }
+            // The room the action buttons take over the end of the row.
+            if root.hot: Rectangle { width: 50px; }
         }
     }
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } double-clicked => { root.double-clicked(); } }
+    // Hidden (and so unreachable) unless the pointer is over the row.
+    HorizontalLayout {
+        visible: root.hot;
+        x: parent.width - 6px - 50px;
+        y: (parent.height - 24px) / 2;
+        width: 50px;
+        height: 24px;
+        spacing: 2px;
+        Rectangle {
+            width: 24px;
+            border-radius: 4px;
+            background: pin-ta.pressed ? Theme.btn-ghost-pressed : pin-ta.has-hover ? Theme.btn-ghost-hover : transparent;
+            animate background { duration: Theme.d-hover; }
+            Icon { source: root.pinned ? Icons.pin-off : Icons.pin; width: 13px; height: 13px; tint: pin-ta.has-hover ? Theme.text : Theme.text-secondary; }
+            pin-ta := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: root.pinned ? "Unpin terminal" : "Pin terminal";
+                clicked => { root.pin-clicked(); }
+            }
+        }
+        Rectangle {
+            width: 24px;
+            border-radius: 4px;
+            background: close-ta.pressed ? Theme.btn-ghost-pressed : close-ta.has-hover ? Theme.btn-ghost-hover : transparent;
+            animate background { duration: Theme.d-hover; }
+            Icon { source: Icons.close; width: 13px; height: 13px; tint: close-ta.has-hover ? Theme.text : Theme.text-secondary; }
+            close-ta := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Close terminal";
+                clicked => { root.close-clicked(); }
+            }
+        }
+    }
 }
 
 // Vault bucket header: `#` icon, name, collapse chevron, count, add button.
@@ -576,16 +630,17 @@ export component SectionHead inherits Rectangle {
     in property <image> icon;
     in property <color> icon-tint: Theme.accent;
     callback add;
-    height: 13px + 4px + 22px;
+    // 20px above a 16px line of text, 8px under it; the add button sits on the text line.
+    height: 20px + 16px + 8px;
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 12px;
         padding-right: 4px;
-        padding-top: 13px;
-        padding-bottom: 4px;
+        padding-top: 17px;
+        padding-bottom: 5px;
         spacing: 6px;
         if root.icon.width > 0: IconSlot { source: root.icon; size: 14px; tint: root.icon-tint; }
-        Text { text: root.title; color: Theme.muted; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
-        Text { text: root.summary; color: Theme.faint; font-size: 11.5px; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
+        Text { text: root.title; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+        Text { text: root.summary; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
         if show-add: IconButton { size: 22px; icon-size: 13px; icon: Icons.plus; radius: 5px; clicked => { root.add(); } }
     }
 }
@@ -618,40 +673,40 @@ export component Seg inherits Rectangle {
     in-out property <int> current;
     in property <bool> compact;
     callback selected(int);
-    height: compact ? 28px : 32px;
+    // The track: 26px items in compact rows (sidebar), 28px elsewhere; a 2 / 3px inset and the hairline around them.
+    height: compact ? 26px + 2 * 2px + 2px : 28px + 2 * 3px + 2px;
     // Spans the width it is given, items sharing it equally (editor panels); otherwise as wide as its items.
     in property <bool> fill;
     min-width: row.min-width;
     preferred-width: row.preferred-width;
     max-width: fill ? 100000px : row.preferred-width;
     horizontal-stretch: fill ? 1 : 0;
-    border-radius: 8px;
+    border-radius: Theme.radius-control;
     border-width: 1px;
     border-color: Theme.input-border;
     background: Theme.seg-track;
+    // One look everywhere: the picked item is a neutral raised fill with bold text, not an accent chip.
     row := HorizontalLayout {
-        padding: 3px;
+        padding: root.compact ? 2px : 3px;
         spacing: 2px;
         for item[i] in root.items: Rectangle {
-            min-width: content.preferred-width + 20px;
+            min-width: content.preferred-width + (root.compact ? 18px : 28px);
             horizontal-stretch: root.fill ? 1 : 0;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: i == root.current ? Theme.accent.with-alpha(0.45) : transparent;
-            background: i == root.current ? Theme.accent.with-alpha(0.16) : ta.has-hover ? Theme.seg-hover : transparent;
+            border-radius: Theme.radius-btn;
+            background: i == root.current ? Theme.seg-on : ta.has-hover ? Theme.seg-hover : transparent;
             animate background { duration: Theme.d-hover; }
             content := HorizontalLayout {
                 alignment: center;
-                spacing: 6px;
+                spacing: 5px;
                 if root.icons[i].width > 0: IconSlot {
                     source: root.icons[i];
-                    size: 13px;
-                    tint: i == root.current ? Theme.accent : ta.has-hover ? Theme.text : Theme.muted;
+                    size: 12px;
+                    tint: i == root.current || ta.has-hover ? Theme.text : Theme.muted;
                 }
                 Text {
                     text: item;
-                    color: i == root.current ? Theme.accent : ta.has-hover ? Theme.text : Theme.muted;
-                    font-size: 12px;
+                    color: i == root.current || ta.has-hover ? Theme.text : Theme.muted;
+                    font-size: root.compact ? 12px : 12.5px;
                     font-weight: i == root.current ? 600 : 400;
                     vertical-alignment: center;
                 }
@@ -734,5 +789,104 @@ export component Banner inherits Rectangle {
         spacing: 10px;
         if icon.width > 0: Icon { source: root.icon; width: 15px; height: 15px; tint: ToneColor.ink(root.tone); }
         Text { text: root.text; color: Theme.text; font-size: 12.5px; wrap: word-wrap; horizontal-stretch: 1; }
+    }
+}
+
+// A 1 px dashed outline (Slint borders are solid): 3 px dashes, 3 px gaps, straight runs between the rounded corners.
+export component DashedFrame inherits Rectangle {
+    in property <color> stroke;
+    in property <length> radius: 10px;
+    property <int> nx: max(0, floor((root.width - 2 * radius) / 6px));
+    property <int> ny: max(0, floor((root.height - 2 * radius) / 6px));
+    for i in nx: Rectangle { x: root.radius + i * 6px + 1.5px; y: 0px; width: 3px; height: 1px; background: root.stroke; }
+    for i in nx: Rectangle { x: root.radius + i * 6px + 1.5px; y: root.height - 1px; width: 3px; height: 1px; background: root.stroke; }
+    for i in ny: Rectangle { x: 0px; y: root.radius + i * 6px + 1.5px; width: 1px; height: 3px; background: root.stroke; }
+    for i in ny: Rectangle { x: root.width - 1px; y: root.radius + i * 6px + 1.5px; width: 1px; height: 3px; background: root.stroke; }
+    // Corners: a solid quarter ring each.
+    Rectangle { clip: true; width: root.radius; height: root.radius; Rectangle { width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
+    Rectangle { clip: true; x: root.width - root.radius; width: root.radius; height: root.radius; Rectangle { x: -root.radius; width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
+    Rectangle { clip: true; y: root.height - root.radius; width: root.radius; height: root.radius; Rectangle { y: -root.radius; width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
+    Rectangle { clip: true; x: root.width - root.radius; y: root.height - root.radius; width: root.radius; height: root.radius; Rectangle { x: -root.radius; y: -root.radius; width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
+}
+
+// Where a dragged terminal can be dropped into an empty group: a dashed box with a hint, in the accent while the drag
+// would land here (`target`).
+export component DropZone inherits Rectangle {
+    in property <string> text;
+    in property <bool> target;
+    border-radius: 6px;
+    background: root.target ? Theme.drop-zone-target-bg : transparent;
+    animate background { duration: Theme.d-hover; }
+    DashedFrame {
+        radius: 6px;
+        stroke: root.target ? Theme.accent : Theme.drop-zone-border;
+    }
+    Text {
+        text: root.text;
+        color: root.target ? Theme.accent : Theme.dim;
+        font-size: Theme.font-sm;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Breadcrumb: every part but the last is a link; the last is where you are. A "·" sits between the parts.
+export component Crumb inherits HorizontalLayout {
+    in property <[string]> trail;
+    in property <int> here-weight: 600;
+    callback clicked(int);
+    spacing: 8px;
+    alignment: start;
+    for part[i] in root.trail: HorizontalLayout {
+        spacing: 8px;
+        if i < root.trail.length - 1: Rectangle {
+            height: 25px;
+            width: lt.preferred-width + 12px;
+            Rectangle {
+                border-radius: 5px;
+                background: ta.has-hover ? Theme.hover : transparent;
+                animate background { duration: Theme.d-hover; }
+                lt := Text { x: 6px; text: part; color: Theme.text-secondary; font-size: Theme.font-md; vertical-alignment: center; }
+                ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(i); } }
+            }
+        }
+        if i < root.trail.length - 1: Text { text: "·"; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
+        if i == root.trail.length - 1: Text {
+            text: part;
+            color: Theme.text;
+            font-size: Theme.font-md;
+            font-weight: root.here-weight;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// The 64 px band at the foot of a dialog card, a hairline over it, its buttons (the children) at the right.
+export component DialogFooter inherits Rectangle {
+    height: 64px;
+    // The card's 1 px border stays visible around the band.
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        background: Theme.dialog-footer;
+        border-bottom-left-radius: Theme.radius-overlay - 1px;
+        border-bottom-right-radius: Theme.radius-overlay - 1px;
+    }
+    Rectangle { x: 1px; y: 0px; width: parent.width - 2px; height: 1px; background: Theme.dialog-rule; }
+    VerticalLayout {
+        x: 1px;
+        width: parent.width - 2px;
+        alignment: center;
+        HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            spacing: 8px;
+            alignment: end;
+            @children
+        }
     }
 }

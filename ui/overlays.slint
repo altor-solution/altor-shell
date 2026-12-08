@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "primitives.slint";
-import { Btn } from "controls.slint";
+import { Btn, DialogFooter } from "controls.slint";
 import { MenuRow, MenuPlace, Ov } from "state.slint";
 
 export component MenuItemRow inherits Rectangle {
@@ -394,15 +394,13 @@ export component SelectHost inherits Rectangle {
     }
 }
 
-// Scrim plus a centred card. Children are laid out vertically inside the card (pad 22 24, gap 14, or none with flush,
-// for a dialog that draws edge-to-edge bands itself); the card is card-w wide and as tall as its content unless card-h
-// is set.
+// Scrim plus a centred card. Children are laid out vertically inside the card with no padding: a dialog pads its own
+// body and ends in a DialogFooter band; the card is card-w wide and as tall as its content unless card-h is set.
 export component OverlayFrame inherits Rectangle {
     in property <bool> open;
     in property <length> card-w: 420px;
     in property <length> card-h: -1px;
     in property <brush> card-border: Theme.fly-border;
-    in property <bool> flush;
     callback dismiss;
     property <float> p: open ? 1.0 : 0.0;
     animate p { duration: Theme.d-overlay; easing: cubic-bezier(0.2, 0.9, 0.3, 1); }
@@ -435,11 +433,6 @@ export component OverlayFrame inherits Rectangle {
             drop-shadow-offset-y: 24px;
             TouchArea { }
             body := VerticalLayout {
-                padding-left: root.flush ? 0px : 24px;
-                padding-right: root.flush ? 0px : 24px;
-                padding-top: root.flush ? 0px : 22px;
-                padding-bottom: root.flush ? 0px : 22px;
-                spacing: root.flush ? 0px : 14px;
                 @children
             }
         }
@@ -449,10 +442,9 @@ export component OverlayFrame inherits Rectangle {
 // Generic modal: feature dialogs are its children, each shown while Ov.modal holds its id.
 export component ModalHost inherits OverlayFrame {
     open: Ov.modal != "";
-    // A 500 px body plus the card's padding and border, as the boards draw a dialog; the text confirm is narrower and
-    // lays out its own bands.
+    // A 500 px body plus the dialog's 24 px side padding and the card's border, as the boards draw a dialog; the text
+    // confirm is narrower.
     card-w: Ov.modal == "confirm" ? 402px : 500px + 2 * 24px + 2px;
-    flush: Ov.modal == "confirm";
     card-border: Ov.modal-danger ? Theme.danger-tint-border : Theme.fly-border;
     dismiss => { Ov.modal = ""; }
 }
@@ -499,38 +491,14 @@ export component ConfirmModal inherits FocusScope {
                 Text { text: Ov.modal-body; color: Theme.text; font-size: 14px; wrap: word-wrap; }
             }
         }
-        Rectangle {
-            height: 60px;
-            // The card's 1 px border stays visible around the band.
-            Rectangle {
-                x: 1px;
-                y: 1px;
-                width: parent.width - 2px;
-                height: parent.height - 2px;
-                background: Theme.dialog-footer;
-                border-bottom-left-radius: Theme.radius-overlay - 1px;
-                border-bottom-right-radius: Theme.radius-overlay - 1px;
-            }
-            Rectangle { x: 1px; y: 0px; width: parent.width - 2px; height: 1px; background: Theme.dialog-rule; }
-            HorizontalLayout {
-                padding-left: 25px;
-                padding-right: 25px;
-                spacing: 8px;
-                alignment: end;
-                VerticalLayout {
-                    alignment: center;
-                    Btn { width: max(96px, cancel-m.width); label: Ov.modal-cancel; kind: 4; clicked => { Ov.modal = ""; } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Btn {
-                        width: max(96px, confirm-m.width);
-                        label: Ov.modal-confirm;
-                        kind: Ov.modal-danger ? 5 : 1;
-                        init => { self.grab-focus(); }
-                        clicked => { Ov.modal = ""; Ov.modal-accept(); }
-                    }
-                }
+        DialogFooter {
+            Btn { width: max(96px, cancel-m.width); label: Ov.modal-cancel; kind: 4; clicked => { Ov.modal = ""; } }
+            Btn {
+                width: max(96px, confirm-m.width);
+                label: Ov.modal-confirm;
+                kind: Ov.modal-danger ? 5 : 1;
+                init => { self.grab-focus(); }
+                clicked => { Ov.modal = ""; Ov.modal-accept(); }
             }
         }
     }

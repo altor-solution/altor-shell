@@ -1,0 +1,56 @@
+// The sidebar's Terminals section as Rust lays it out: one flat list of rows, each with its place in the list.
+
+import { Tone } from "controls.slint";
+
+// kind: 0 group head, 1 terminal, 2 the line after a group's pinned terminals, 3 an empty group's drop zone.
+// id: the terminal (kind 1), else the custom group behind the row (-1 for none).
+// bucket: key of the group the row belongs to. icon-kind (heads): 0 none, 1 hash, 2 folder. tint -1: none.
+// count / folded (heads): terminals in the group, folded. drop-target (drop zone): the drag would land here.
+export struct TermRow {
+    kind: int,
+    id: int,
+    bucket: string,
+    title: string,
+    sub: string,
+    monogram: string,
+    tint: int,
+    local: bool,
+    status: Tone,
+    active: bool,
+    pinned: bool,
+    shortcut: string,
+    count: int,
+    folded: bool,
+    icon-kind: int,
+    drop-target: bool,
+    y: length,
+    h: length,
+}
+
+export global Terms {
+    in property <[TermRow]> rows;
+    in property <length> list-height;
+    // Custom mode (the user's own groups, drag allowed); Group mode otherwise.
+    in property <bool> mode-custom;
+    // A terminal row is being dragged: which one, and the top of its row under the pointer.
+    in property <bool> dragging;
+    in property <int> drag-id;
+    in property <length> drag-y;
+    // The custom group whose name is being edited; -1 for none.
+    in-out property <int> renaming-group: -1;
+
+    // Left button on the list at y (list space), moved with it held, released.
+    callback press(length);
+    callback move(length);
+    callback release();
+    callback set-mode(bool);
+    callback toggle-fold(string);
+    callback fold-all();
+    callback toggle-pin(int);
+    callback new-group();
+    // A group head's "+": a terminal that joins that custom group.
+    callback new-in-group(int);
+    // Context menu of a custom group's head, at window point (x, y).
+    callback group-menu(int, length, length);
+    callback rename-group(int, string);
+}

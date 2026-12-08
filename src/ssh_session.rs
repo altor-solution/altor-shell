@@ -582,6 +582,9 @@ pub fn saved_key(
 fn show_link(ui: &App, tabs: &Tabs) {
     let link = tabs.active_link();
     let l = ui.global::<TermLink>();
+    l.set_tab_id(link.id.into());
+    l.set_title(link.title.into());
+    l.set_state(link.state.into());
     l.set_tone(link.tone);
     l.set_notice(link.notice.into());
     l.set_can_reconnect(link.can_reconnect);

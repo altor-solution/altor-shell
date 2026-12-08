@@ -1,10 +1,10 @@
-//! The Hosts page and the sidebar Groups list: list, search, editor and connect, over the hosts and groups kept in
-//! the open vault. The hooks below are called by `main`, `ssh_session` and `app_ctx`.
+//! The Hosts page: group column, host list, search, editor and connect, over the hosts and groups kept in the open
+//! vault. The hooks below are called by `main`, `ssh_session` and `app_ctx`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use altor_shell_core::ssh::{ConnKey, HostId, OsId, Target, parse_quick_connect};
 use altor_shell_core::vault::{AuthMethod, Group, Host, Item, ItemData, VaultError};
@@ -16,7 +16,7 @@ use crate::keychain;
 use crate::overlay::{self, Anchor, Item as MenuItem};
 use crate::ssh_session::{self, ConnectSpec, HostAuth};
 use crate::tabs::Status;
-use crate::{GroupChoice, HostCard, HostSection, HostsBridge, Icons, MenuRow, Nav, Page, SideRow, StatItem, Tone};
+use crate::{GroupChoice, GroupColRow, HostListRow, HostsBridge, Icons, MenuRow, Nav, Page, Tone};
 
 /// How long a rebuild skipped because the vault or the tabs were busy waits before trying again.
 const RETRY: Duration = Duration::from_millis(500);
@@ -43,6 +43,8 @@ struct HostRec {
     user: String,
     group: Option<String>,
     os: String,
+    /// How the host signs in, as the list words it ("password", "key laptop-2026").
+    auth: String,
 }
 
 /// Avatar tints, as the integers the `.slint` side maps to theme colours.
@@ -262,26 +264,6 @@ fn parent_candidates(groups: &[GroupRec], id: &str) -> Vec<(usize, usize)> {
     tree.order().into_iter().filter(|(_, i)| !banned.contains(i)).collect()
 }
 
-/// Fold state of each group listed in tree order (depth, index), `open` telling whether a group itself is unfolded:
-/// whether its sidebar bucket is folded away (it sits inside a folded group), and whether its hosts are (that, or the
-/// group itself is folded). Folded rows stay in the list so the fold can animate.
-fn fold_states(order: &[(usize, usize)], open: impl Fn(usize) -> bool) -> Vec<(bool, bool)> {
-    let mut folded_at: Option<usize> = None;
-    order
-        .iter()
-        .map(|&(depth, i)| {
-            if folded_at.is_some_and(|d| depth <= d) {
-                folded_at = None;
-            }
-            let inside_folded = folded_at.is_some();
-            if !inside_folded && !open(i) {
-                folded_at = Some(depth);
-            }
-            (inside_folded, inside_folded || !open(i))
-        })
-        .collect()
-}
-
 /// Puts `rows` on screen through `set`, or, when `current` already lists the same items in the same order, writes the
 /// changed rows into it: the rows on screen are kept, so a fold animates instead of the list being redrawn.
 fn update_rows<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>, same: impl Fn(&T, &T) -> bool, set: impl FnOnce(ModelRc<T>)) {
@@ -326,10 +308,6 @@ fn status_look(status: Option<Status>) -> (Tone, &'static str) {
     }
 }
 
-fn needs_attention(status: Option<Status>) -> bool {
-    matches!(status, Some(Status::Failed | Status::Disconnected | Status::Reconnecting))
-}
-
 /// Hosts of `group` (None: those without a known group) that pass the search, by label.
 fn hosts_in<'a>(hosts: &'a [HostRec], known: &HashSet<&str>, group: Option<&str>, query: &str) -> Vec<&'a HostRec> {
     let mut out: Vec<&HostRec> = hosts
@@ -345,6 +323,110 @@ fn hosts_in<'a>(hosts: &'a [HostRec], known: &HashSet<&str>, group: Option<&str>
     out.sort_by_key(|h| (h.label.to_lowercase(), h.id.clone()));
     out
 }
+
+/// Which hosts the page lists: every host, one group's, or those without a known group.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum GroupPick {
+    #[default]
+    All,
+    Group(String),
+    Ungrouped,
+}
+
+/// Row ids of the group column's two fixed rows; any other id is a group's.
+const PICK_ALL: &str = "@all";
+const PICK_UNGROUPED: &str = "@ungrouped";
+
+impl GroupPick {
+    fn from_row(id: &str) -> GroupPick {
+        match id {
+            PICK_ALL => GroupPick::All,
+            PICK_UNGROUPED => GroupPick::Ungrouped,
+            group => GroupPick::Group(group.to_string()),
+        }
+    }
+}
+
+/// Hosts of the picked group that pass the search, by label.
+fn hosts_picked<'a>(hosts: &'a [HostRec], known: &HashSet<&str>, pick: &GroupPick, query: &str) -> Vec<&'a HostRec> {
+    match pick {
+        GroupPick::Group(id) => hosts_in(hosts, known, Some(id), query),
+        GroupPick::Ungrouped => hosts_in(hosts, known, None, query),
+        GroupPick::All => {
+            let mut out: Vec<&HostRec> = hosts.iter().filter(|h| matches(h, query)).collect();
+            out.sort_by_key(|h| (h.label.to_lowercase(), h.id.clone()));
+            out
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sort {
+    Recent,
+    Name,
+}
+
+/// The order in use: the one picked, else most recent first once a host has been used this session, else by name.
+fn effective_sort(chosen: Option<Sort>, used: &HashMap<String, Instant>) -> Sort {
+    chosen.unwrap_or(if used.is_empty() { Sort::Name } else { Sort::Recent })
+}
+
+/// Orders hosts by name, or by when they were last connected this session (newest first, those never used after, by
+/// name).
+fn sort_hosts(hosts: &mut [&HostRec], sort: Sort, used: &HashMap<String, Instant>) {
+    match sort {
+        Sort::Name => hosts.sort_by_key(|h| (h.label.to_lowercase(), h.id.clone())),
+        Sort::Recent => hosts.sort_by_key(|h| (std::cmp::Reverse(used.get(&h.id).copied()), h.label.to_lowercase(), h.id.clone())),
+    }
+}
+
+/// How long ago something happened, as the list words it.
+fn ago(elapsed: Duration) -> String {
+    match elapsed.as_secs() {
+        0..=59 => "now".to_string(),
+        60..=3599 => format!("{} min ago", elapsed.as_secs() / 60),
+        3600..=86399 => format!("{} h ago", elapsed.as_secs() / 3600),
+        secs => format!("{} d ago", secs / 86400),
+    }
+}
+
+/// The line under a group's title: how many hosts it has, how many are connected, and when one was last used.
+fn summary_for(hosts: &[&HostRec], status: &HashMap<&str, Status>, used: &HashMap<String, Instant>, now: Instant) -> String {
+    let connected = hosts.iter().filter(|h| status.get(h.id.as_str()) == Some(&Status::Running)).count();
+    let mut line = format!("{} host{} · {connected} connected", hosts.len(), if hosts.len() == 1 { "" } else { "s" });
+    if let Some(last) = hosts.iter().filter_map(|h| used.get(&h.id)).max() {
+        line.push_str(&format!(" · last used {}", ago(now.saturating_duration_since(*last))));
+    }
+    line
+}
+
+/// A host's tab state as its list row shows it: tone and text.
+fn row_state(status: Option<Status>, tabs: usize) -> (Tone, String) {
+    match status {
+        Some(Status::Running) => (Tone::Ok, format!("Connected · {} tab{}", tabs.max(1), if tabs > 1 { "s" } else { "" })),
+        other => {
+            let (tone, text) = status_look(other);
+            (tone, text.to_string())
+        }
+    }
+}
+
+/// How a saved host signs in, for its list row.
+fn auth_text(auth: &AuthMethod, key_label: Option<&str>) -> String {
+    match (auth, key_label) {
+        (AuthMethod::Password, _) => "password".to_string(),
+        (AuthMethod::KeyboardInteractive, _) => "interactive".to_string(),
+        (AuthMethod::Key, Some(label)) => format!("key {label}"),
+        (AuthMethod::Key, None) => "key".to_string(),
+    }
+}
+
+/// `user@host · port N · key X` under a host's name.
+fn host_detail(h: &HostRec) -> String {
+    let target = if h.user.is_empty() { h.address.clone() } else { format!("{}@{}", h.user, h.address) };
+    format!("{target} · port {} · {}", h.port, h.auth)
+}
+
 
 // ---------------------------------------------------------------------------------------------
 // State
@@ -366,7 +448,14 @@ struct State {
     /// Key chosen in the editor.
     editor_key: Option<String>,
     group_dialog: GroupDialog,
-    collapsed: HashSet<String>,
+    /// Group the page lists.
+    pick: GroupPick,
+    /// Order picked from the sort menu; `None` until then.
+    sort: Option<Sort>,
+    /// When each host was last connected from this window; not kept across runs.
+    used_at: HashMap<String, Instant>,
+    /// Title-bar crumb of the page as last built.
+    crumb: String,
     /// Tab states the lists were last built from.
     live: Vec<(String, Status, usize)>,
     /// A rebuild was skipped because the vault or the tabs were busy.
@@ -386,6 +475,13 @@ fn read_vault(ctx: &AppCtx) -> Result<Option<(Vec<GroupRec>, Vec<HostRec>)>, ()>
     let guard = ctx.vault.try_borrow().map_err(|_| ())?;
     let Some(vault) = guard.as_ref() else { return Ok(None) };
     let (mut groups, mut hosts) = (Vec::new(), Vec::new());
+    let key_labels: HashMap<&str, &str> = vault
+        .items()
+        .filter_map(|item| match &item.data {
+            ItemData::Key(k) => Some((item.id.as_str(), k.label.as_str())),
+            _ => None,
+        })
+        .collect();
     for item in vault.items() {
         match &item.data {
             ItemData::Group(g) => groups.push(GroupRec { id: item.id.clone(), name: g.name.clone(), parent: g.parent_id.clone() }),
@@ -397,6 +493,7 @@ fn read_vault(ctx: &AppCtx) -> Result<Option<(Vec<GroupRec>, Vec<HostRec>)>, ()>
                 user: h.user.clone(),
                 group: h.group_id.clone(),
                 os: h.os.clone(),
+                auth: auth_text(&h.auth, h.key_id.as_deref().and_then(|k| key_labels.get(k).copied())),
             }),
             _ => {}
         }
@@ -431,29 +528,48 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     let bridge = ui.global::<HostsBridge>();
     let nav = ui.global::<Nav>();
     let Some((groups, hosts)) = vault else {
-        bridge.set_sections(ModelRc::default());
-        bridge.set_side_rows(ModelRc::default());
-        bridge.set_stats(ModelRc::default());
-        bridge.set_connected("".into());
+        bridge.set_group_rows(ModelRc::default());
+        bridge.set_rows(ModelRc::default());
+        bridge.set_title("".into());
+        bridge.set_summary("".into());
+        bridge.set_host_count("".into());
         bridge.set_empty_text("".into());
-        bridge.set_side_summary("".into());
         nav.set_hosts_count("".into());
-        with_state(|s| s.dirty = false);
+        with_state(|s| {
+            s.crumb.clear();
+            s.dirty = false;
+        });
         return;
     };
 
-    let (query, selected, collapsed, editor_group) =
-        with_state(|s| (s.search.trim().to_string(), s.selected.clone(), s.collapsed.clone(), s.editor_group.clone()));
-    let filtering = !query.is_empty();
+    let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+    let (query, selected, editor_group, pick, chosen_sort, used) =
+        with_state(|s| (s.search.trim().to_string(), s.selected.clone(), s.editor_group.clone(), s.pick.clone(), s.sort, s.used_at.clone()));
+    // A group deleted while it was picked leaves the page on every host.
+    let pick = match pick {
+        GroupPick::Group(id) if !known.contains(id.as_str()) => GroupPick::All,
+        other => other,
+    };
     let editor_open = bridge.get_ed_open();
     let status: HashMap<&str, Status> = live.iter().map(|(id, st, _)| (id.as_str(), *st)).collect();
     let tab_count: HashMap<&str, usize> = live.iter().map(|(id, _, n)| (id.as_str(), *n)).collect();
-    let badges = ctx.forward_badges.borrow().clone();
 
     let tree = build_tree(&groups);
     let order = tree.order();
-    let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
     let tint_of: HashMap<usize, usize> = order.iter().enumerate().map(|(pos, &(_, i))| (i, pos % GROUP_TINTS)).collect();
+
+    // The sidebar's Terminals section groups saved hosts' terminals by the host's own group, in that group's tint.
+    if let Ok(mut tabs) = ctx.tabs.try_borrow_mut() {
+        let by_host = hosts
+            .iter()
+            .filter_map(|h| {
+                let i = groups.iter().position(|g| h.group.as_deref() == Some(g.id.as_str()))?;
+                let tint = tint_of.get(&i).map_or(0, |t| *t as i32);
+                Some((h.id.clone(), (groups[i].id.clone(), groups[i].name.clone(), tint)))
+            })
+            .collect();
+        tabs.set_host_groups(by_host);
+    }
 
     // Editor header and group icon, which follow the host's tabs and the group list.
     if editor_open {
@@ -470,144 +586,106 @@ fn rebuild(ctx: &Rc<AppCtx>) {
         bridge.set_ed_group_tint(group_tint);
     }
 
-    let card = |h: &HostRec| {
-        let (monogram, tint) = avatar(&h.os, &h.label);
-        let (tone, text) = status_look(status.get(h.id.as_str()).copied());
-        HostCard {
-            id: h.id.as_str().into(),
-            name: h.label.as_str().into(),
-            sub: address_line(h).into(),
-            status_text: text.into(),
-            monogram: monogram.into(),
-            tint,
-            status: tone,
-            selected: editor_open && selected.as_deref() == Some(h.id.as_str()),
-        }
+    // Group column: every host, each group in tree order, then the hosts without a group.
+    let count_in = |p: &GroupPick| hosts_picked(&hosts, &known, p, "").len().to_string();
+    let group_row = |id: &str, name: &str, kind: i32, depth: usize, tint: usize, p: GroupPick| GroupColRow {
+        id: id.into(),
+        name: name.into(),
+        count: count_in(&p).into(),
+        depth: depth as i32,
+        tint: tint as i32,
+        kind,
+        selected: pick == p,
     };
+    let mut group_rows = vec![group_row(PICK_ALL, "All hosts", 0, 0, 0, GroupPick::All)];
+    for &(depth, i) in &order {
+        group_rows.push(group_row(&groups[i].id, &groups[i].name, 1, depth, tint_of[&i], GroupPick::Group(groups[i].id.clone())));
+    }
+    group_rows.push(group_row(PICK_UNGROUPED, "Ungrouped", 2, 0, 0, GroupPick::Ungrouped));
+    update_rows(bridge.get_group_rows(), group_rows, |a, b| a.id == b.id, |m| bridge.set_group_rows(m));
 
-    // Page sections: tree order, then the hosts without a group.
-    let mut sections = Vec::new();
-    for &(_, i) in &order {
-        let members = hosts_in(&hosts, &known, Some(&groups[i].id), &query);
-        if filtering && members.is_empty() {
-            continue;
-        }
-        sections.push(HostSection {
-            id: groups[i].id.as_str().into(),
-            name: group_path(&groups, i).into(),
-            count: members.len().to_string().into(),
-            tint: tint_of[&i] as i32,
-            folded: !filtering && collapsed.contains(&groups[i].id),
-            cards: ModelRc::new(VecModel::from(members.iter().map(|h| card(h)).collect::<Vec<_>>())),
-        });
-    }
-    let loose = hosts_in(&hosts, &known, None, &query);
-    if !loose.is_empty() {
-        sections.push(HostSection {
-            id: "".into(),
-            name: "Ungrouped".into(),
-            count: loose.len().to_string().into(),
-            tint: 0,
-            folded: !filtering && collapsed.contains(""),
-            cards: ModelRc::new(VecModel::from(loose.iter().map(|h| card(h)).collect::<Vec<_>>())),
-        });
-    }
-    let shown = sections.iter().map(|s| s.cards.row_count()).sum::<usize>();
-    update_rows(bridge.get_sections(), sections, |a, b| a.id == b.id, |m| bridge.set_sections(m));
+    // Title, summary and list of the picked group.
+    let title = match &pick {
+        GroupPick::All => "All hosts".to_string(),
+        GroupPick::Ungrouped => "Ungrouped".to_string(),
+        GroupPick::Group(id) => groups.iter().position(|g| g.id == *id).map_or_else(String::new, |i| group_path(&groups, i)),
+    };
+    let now = Instant::now();
+    let in_group = hosts_picked(&hosts, &known, &pick, "");
+    let mut shown = hosts_picked(&hosts, &known, &pick, &query);
+    let sort = effective_sort(chosen_sort, &used);
+    sort_hosts(&mut shown, sort, &used);
+    bridge.set_title(title.as_str().into());
+    bridge.set_summary(summary_for(&in_group, &status, &used, now).into());
+    bridge.set_host_count(shown.len().to_string().into());
+    bridge.set_sort_label(if sort == Sort::Recent { "Recent" } else { "Name" }.into());
+
+    let list_rows: Vec<HostListRow> = shown
+        .iter()
+        .map(|h| {
+            let (monogram, tint) = avatar(&h.os, &h.label);
+            let state = status.get(h.id.as_str()).copied();
+            let tabs = tab_count.get(h.id.as_str()).copied().unwrap_or(0);
+            let (tone, state_text) = row_state(state, tabs);
+            HostListRow {
+                id: h.id.as_str().into(),
+                name: h.label.as_str().into(),
+                os: os_name(&h.os).into(),
+                state: state_text.into(),
+                status: tone,
+                address: host_detail(h).into(),
+                last_used: used.get(&h.id).map(|t| ago(now.saturating_duration_since(*t))).unwrap_or_default().into(),
+                monogram: monogram.into(),
+                tint,
+                selected: editor_open && selected.as_deref() == Some(h.id.as_str()),
+                has_tab: tabs > 0,
+            }
+        })
+        .collect();
+    update_rows(bridge.get_rows(), list_rows, |a, b| a.id == b.id, |m| bridge.set_rows(m));
     bridge.set_empty_text(
         if hosts.is_empty() {
             "No hosts yet. Add one with New host.".to_string()
-        } else if shown == 0 {
-            format!("No host matches \"{query}\".")
-        } else {
+        } else if !shown.is_empty() {
             String::new()
+        } else if query.is_empty() {
+            "No hosts in this group.".to_string()
+        } else {
+            format!("No host matches \"{query}\".")
         }
         .into(),
     );
-
-    // Stats.
-    let connected = status.values().filter(|s| **s == Status::Running).count();
-    let open_sessions: usize = tab_count.values().sum();
-    let forwards_running = badges.values().filter(|b| b.running).count();
-    let attention = hosts.iter().filter(|h| needs_attention(status.get(h.id.as_str()).copied()) || badges.get(&h.id).is_some_and(|b| b.error)).count();
-    let stat = |label: &str, value: usize, tone: Tone| StatItem { label: label.into(), value: value.to_string().into(), tone };
-    bridge.set_stats(ModelRc::new(VecModel::from(vec![
-        stat("Hosts", hosts.len(), Tone::Neutral),
-        stat("Open sessions", open_sessions, Tone::Accent),
-        stat("Forwards running", forwards_running, Tone::Ok),
-        stat("Needs attention", attention, Tone::Warn),
-    ])));
-    bridge.set_connected(if connected > 0 { format!("{connected} connected") } else { String::new() }.into());
-
-    // Sidebar.
-    let mut rows: Vec<SideRow> = Vec::new();
-    let host_row = |h: &HostRec, depth: usize, folded: bool| {
-        let (monogram, avatar_tint) = avatar(&h.os, &h.label);
-        let (tone, text) = status_look(status.get(h.id.as_str()).copied());
-        SideRow {
-            kind: 1,
-            id: h.id.as_str().into(),
-            depth: depth as i32,
-            name: h.label.as_str().into(),
-            count: "".into(),
-            tint: 0,
-            open: true,
-            avatar: avatar_tint,
-            sub: address_line(h).into(),
-            status_text: text.into(),
-            monogram: monogram.into(),
-            status: tone,
-            // A host row is a directory entry: open terminals are listed in one place only (tab strip or Terminals).
-            meta: "".into(),
-            forward: badges.get(&h.id).is_some_and(|b| b.running),
-            active: false,
-            folded,
-        }
-    };
-    let bucket = |id: &str, name: &str, depth: usize, count: usize, tint: usize, open: bool, folded: bool| SideRow {
-        kind: 0,
-        id: id.into(),
-        depth: depth as i32,
-        name: name.into(),
-        count: count.to_string().into(),
-        tint: tint as i32,
-        open,
-        avatar: 0,
-        sub: "".into(),
-        status_text: "".into(),
-        monogram: "".into(),
-        status: Tone::Neutral,
-        meta: "".into(),
-        forward: false,
-        active: false,
-        folded,
-    };
-    // Hosts under a group, counting subgroups when the search is on so a group with matches below it stays visible.
-    let below = |i: usize| -> usize { tree.subtree(i).iter().map(|&j| hosts_in(&hosts, &known, Some(&groups[j].id), &query).len()).sum() };
-    let open = |i: usize| filtering || !collapsed.contains(&groups[i].id);
-    let folds = fold_states(&order, open);
-    for (&(depth, i), &(bucket_folded, hosts_folded)) in order.iter().zip(&folds) {
-        let members = hosts_in(&hosts, &known, Some(&groups[i].id), &query);
-        if filtering && below(i) == 0 {
-            continue;
-        }
-        rows.push(bucket(&groups[i].id, &groups[i].name, depth, members.len(), tint_of[&i], open(i), bucket_folded));
-        rows.extend(members.iter().map(|h| host_row(h, depth, hosts_folded)));
-    }
-    if !loose.is_empty() {
-        let open = filtering || !collapsed.contains("");
-        rows.push(bucket("", "Ungrouped", 0, loose.len(), 0, open, false));
-        rows.extend(loose.iter().map(|h| host_row(h, 0, !open)));
-    }
-    update_rows(bridge.get_side_rows(), rows, |a, b| a.kind == b.kind && a.id == b.id, |m| bridge.set_side_rows(m));
-    bridge.set_side_summary(format!("{} · {} hosts", groups.len(), hosts.len()).into());
     nav.set_hosts_count(hosts.len().to_string().into());
 
+    let crumb = if !editor_open {
+        title
+    } else if bridge.get_ed_new() {
+        format!("{title} · New host")
+    } else {
+        match selected.as_deref().and_then(|id| hosts.iter().find(|h| h.id == id)) {
+            Some(h) => format!("{title} · {}", h.label),
+            None => title,
+        }
+    };
     with_state(|s| {
+        s.crumb = crumb;
         s.live = live;
         s.dirty = false;
     });
+    publish_crumb(ctx);
 }
+
+/// The title-bar crumb follows the Hosts page while it is the page shown; any other vault page has none. Settings, when
+/// shown over the page, writes its own.
+fn publish_crumb(ctx: &AppCtx) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    if ui.get_settings_shown() {
+        return;
+    }
+    let crumb = if ctx.page() == Page::Hosts { with_state(|s| s.crumb.clone()) } else { String::new() };
+    ui.global::<Nav>().set_crumb(crumb.into());
+}
+
 
 /// A saved host's tab changed state, or a tab on one opened or closed: the lists follow when it differs from what
 /// they were built from.
@@ -852,8 +930,12 @@ pub fn connect(ctx: &Rc<AppCtx>, id: &str) {
             auth,
         }
     };
-    if let Err(e) = ssh_session::connect_host(ctx, id.to_string(), spec) {
-        overlay::toast_error(&e);
+    match ssh_session::connect_host(ctx, id.to_string(), spec) {
+        Ok(()) => {
+            with_state(|s| s.used_at.insert(id.to_string(), Instant::now()));
+            rebuild(ctx);
+        }
+        Err(e) => overlay::toast_error(&e),
     }
 }
 
@@ -970,7 +1052,7 @@ fn editor_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
     });
 }
 
-/// A host's context menu, on its card or its sidebar row.
+/// A host's context menu, on its list row.
 fn host_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let Ok(Some((groups, hosts))) = read_vault(ctx) else { return };
@@ -985,8 +1067,8 @@ fn host_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
     };
     let command_note = if h.user.is_empty() { "ssh …".to_string() } else { format!("ssh {}@…", h.user) };
     let items = vec![
-        MenuItem::new(HOST_SHOW, "Connect").icon(icons.get_terminal()),
-        MenuItem::new(MENU_CONNECT, "Connect in new tab").icon(icons.get_tab_plus()),
+        MenuItem::new(HOST_SHOW, "Connect").icon(icons.get_play()),
+        MenuItem::new(MENU_CONNECT, "Open in new tab").icon(icons.get_tab_plus()),
         MenuItem::separator(),
         MenuItem::new(HOST_EDIT, "Edit host").icon(icons.get_edit()),
         MenuItem::new(MENU_DUPLICATE, "Duplicate").icon(icons.get_copy()),
@@ -1076,6 +1158,26 @@ fn duplicate_host(ctx: &Rc<AppCtx>, id: &str) {
     }
 }
 
+/// Menu row ids of the sort button.
+const SORT_RECENT: &str = "recent";
+const SORT_NAME: &str = "name";
+
+fn sort_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let current = with_state(|s| effective_sort(s.sort, &s.used_at));
+    let items = vec![
+        MenuItem::new(SORT_RECENT, "Recent").check(current == Sort::Recent),
+        MenuItem::new(SORT_NAME, "Name").check(current == Sort::Name),
+    ];
+    overlay::show_item_menu(&ui, Anchor { x, y, right: true }, items, {
+        let ctx = ctx.clone();
+        move |id| {
+            with_state(|s| s.sort = Some(if id == SORT_RECENT { Sort::Recent } else { Sort::Name }));
+            rebuild(&ctx);
+        }
+    });
+}
+
 /// Menu row ids of the New host split button's arrow.
 const NEW_HOST: &str = "host";
 const NEW_GROUP: &str = "group";
@@ -1152,7 +1254,7 @@ const GROUP_NEW_SUB: &str = "new-subgroup";
 const GROUP_RENAME: &str = "rename";
 const GROUP_DELETE: &str = "delete";
 
-/// A group's context menu, on its sidebar bucket or its section header. The "Ungrouped" bucket (id "") has none.
+/// A group's context menu, on its row in the group column.
 fn group_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let Ok(Some((groups, _))) = read_vault(ctx) else { return };
@@ -1373,9 +1475,28 @@ pub fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move || open_group_dialog(&ctx, None)
     });
-    b.on_edit_group({
+    b.on_pick_group({
         let ctx = ctx.clone();
-        move |id| open_group_dialog(&ctx, Some(id.to_string()))
+        move |id| {
+            with_state(|s| s.pick = GroupPick::from_row(&id));
+            rebuild(&ctx);
+        }
+    });
+    b.on_sort_menu({
+        let ctx = ctx.clone();
+        move |x, y| sort_menu(&ctx, x, y)
+    });
+    b.on_filter_edited({
+        let ctx = ctx.clone();
+        move |text| on_search(&ctx, &text)
+    });
+    b.on_open_host({
+        let ctx = ctx.clone();
+        move |id| {
+            if !show_open_tab(&ctx, &id) {
+                connect(&ctx, &id);
+            }
+        }
     });
     b.on_new_local({
         let ctx = ctx.clone();
@@ -1388,7 +1509,6 @@ pub fn install(ctx: &Rc<AppCtx>) {
         }
     });
 
-    b.set_save_hint(if cfg!(target_os = "macos") { "\u{2318}S" } else { "Ctrl+S" }.into());
     b.on_new_host_menu({
         let ctx = ctx.clone();
         move |x, y| new_host_menu(&ctx, x, y)
@@ -1473,26 +1593,6 @@ pub fn install(ctx: &Rc<AppCtx>) {
         move |x, y, w| pick_parent_menu(&ctx, x, y, w)
     });
 
-    b.on_side_toggle({
-        let ctx = ctx.clone();
-        move |id| {
-            with_state(|s| {
-                if !s.collapsed.remove(id.as_str()) {
-                    s.collapsed.insert(id.to_string());
-                }
-            });
-            rebuild(&ctx);
-        }
-    });
-    b.on_side_click({
-        let ctx = ctx.clone();
-        move |id| {
-            if !show_open_tab(&ctx, &id) {
-                open_editor(&ctx, &id);
-            }
-        }
-    });
-
     overlay::on_context_menu("host", {
         let ctx = ctx.clone();
         move |id, x, y| host_menu(&ctx, id, x, y)
@@ -1500,6 +1600,11 @@ pub fn install(ctx: &Rc<AppCtx>) {
     overlay::on_context_menu("group", {
         let ctx = ctx.clone();
         move |id, x, y| group_menu(&ctx, id, x, y)
+    });
+    // Moving between pages: the title-bar crumb belongs to the Hosts page only.
+    ui.global::<Nav>().on_navigate({
+        let ctx = ctx.clone();
+        move |_| publish_crumb(&ctx)
     });
 }
 
@@ -1518,9 +1623,16 @@ pub fn refresh(ctx: &Rc<AppCtx>, _ids: &[String]) {
     rebuild(ctx);
 }
 
-/// The title-bar search text changed while the Hosts page is the shown page.
+/// The title-bar search text, or the list's filter field, changed.
 pub fn on_search(ctx: &Rc<AppCtx>, text: &str) {
     with_state(|s| s.search = text.to_string());
+    // The list's own filter field shows the same text.
+    if let Some(ui) = ctx.app.upgrade() {
+        let b = ui.global::<HostsBridge>();
+        if b.get_query() != text {
+            b.set_query(text.into());
+        }
+    }
     rebuild(ctx);
 }
 
@@ -1583,7 +1695,7 @@ mod tests {
     }
 
     fn host(label: &str, address: &str, user: &str) -> HostRec {
-        HostRec { id: label.into(), label: label.into(), address: address.into(), port: 22, user: user.into(), group: None, os: String::new() }
+        HostRec { id: label.into(), label: label.into(), address: address.into(), port: 22, user: user.into(), group: None, os: String::new(), auth: "password".into() }
     }
 
     #[test]
@@ -1677,19 +1789,6 @@ mod tests {
     }
 
     #[test]
-    fn folding_a_group_folds_its_hosts_and_subgroups_and_nothing_after_it() {
-        // alpha > (Apple > Pip), Beta
-        let groups = vec![group("a", "alpha", None), group("a1", "Apple", Some("a")), group("a1x", "Pip", Some("a1")), group("b", "Beta", None)];
-        let order = build_tree(&groups).order();
-        let folds = |closed: &[&str]| -> Vec<(bool, bool)> { fold_states(&order, |i| !closed.contains(&groups[i].id.as_str())) };
-        assert_eq!(folds(&[]), vec![(false, false); 4]);
-        assert_eq!(folds(&["a"]), vec![(false, true), (true, true), (true, true), (false, false)]);
-        assert_eq!(folds(&["a1"]), vec![(false, false), (false, true), (true, true), (false, false)]);
-        // A subgroup keeps its own fold while its parent is folded: unfolding the parent shows it still folded.
-        assert_eq!(folds(&["a", "a1"]), vec![(false, true), (true, true), (true, true), (false, false)]);
-    }
-
-    #[test]
     fn a_group_with_a_missing_parent_or_in_a_loop_still_shows() {
         let groups = vec![group("x", "Orphan", Some("gone")), group("p", "P", Some("q")), group("q", "Q", Some("p"))];
         let shown: HashSet<usize> = build_tree(&groups).order().into_iter().map(|(_, i)| i).collect();
@@ -1753,13 +1852,53 @@ mod tests {
         assert!(hosts_in(&hosts, &known, Some("g"), "nomatch").is_empty());
     }
 
+    fn grouped(label: &str, group: Option<&str>) -> HostRec {
+        HostRec { group: group.map(str::to_string), ..host(label, "h", "u") }
+    }
+
     #[test]
-    fn broken_and_reconnecting_tabs_need_attention_running_ones_do_not() {
-        assert!(needs_attention(Some(Status::Failed)));
-        assert!(needs_attention(Some(Status::Disconnected)));
-        assert!(needs_attention(Some(Status::Reconnecting)));
-        assert!(!needs_attention(Some(Status::Running)));
-        assert!(!needs_attention(Some(Status::Connecting)));
-        assert!(!needs_attention(None));
+    fn picking_a_group_lists_only_its_hosts_and_all_hosts_lists_every_host() {
+        let hosts = vec![grouped("web", Some("prod")), grouped("db", Some("prod")), grouped("nas", Some("home")), grouped("stray", Some("deleted")), grouped("loose", None)];
+        let known: HashSet<&str> = ["prod", "home"].into_iter().collect();
+        let names = |pick: GroupPick, query: &str| hosts_picked(&hosts, &known, &pick, query).iter().map(|h| h.label.clone()).collect::<Vec<_>>();
+        assert_eq!(names(GroupPick::Group("prod".into()), ""), ["db", "web"]);
+        assert_eq!(names(GroupPick::Group("home".into()), ""), ["nas"]);
+        assert_eq!(names(GroupPick::Ungrouped, ""), ["loose", "stray"]);
+        assert_eq!(names(GroupPick::All, ""), ["db", "loose", "nas", "stray", "web"]);
+        // The filter narrows whichever group is picked.
+        assert_eq!(names(GroupPick::Group("prod".into()), "we"), ["web"]);
+        assert_eq!(names(GroupPick::All, "nas"), ["nas"]);
+    }
+
+    #[test]
+    fn recent_sort_puts_hosts_used_this_session_first_newest_first_then_by_name() {
+        let hosts = vec![host("delta", "h", "u"), host("alpha", "h", "u"), host("charlie", "h", "u"), host("bravo", "h", "u")];
+        let now = Instant::now();
+        let used: HashMap<String, Instant> = [("charlie".to_string(), now), ("delta".to_string(), now - Duration::from_secs(120))].into_iter().collect();
+        let order = |sort: Sort| {
+            let mut list: Vec<&HostRec> = hosts.iter().collect();
+            sort_hosts(&mut list, sort, &used);
+            list.iter().map(|h| h.label.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(Sort::Recent), ["charlie", "delta", "alpha", "bravo"]);
+        assert_eq!(order(Sort::Name), ["alpha", "bravo", "charlie", "delta"]);
+        // Until something is used, the list is by name; a pick from the menu always wins.
+        assert_eq!(effective_sort(None, &HashMap::new()), Sort::Name);
+        assert_eq!(effective_sort(None, &used), Sort::Recent);
+        assert_eq!(effective_sort(Some(Sort::Name), &used), Sort::Name);
+    }
+
+    #[test]
+    fn the_summary_counts_hosts_and_connected_hosts_of_the_selected_group() {
+        let hosts = vec![host("web", "h", "u"), host("db", "h", "u"), host("nas", "h", "u")];
+        let now = Instant::now();
+        let status: HashMap<&str, Status> = [("web", Status::Running), ("db", Status::Failed), ("nas", Status::Running)].into_iter().collect();
+        let none = HashMap::new();
+        let prod: Vec<&HostRec> = hosts[..2].iter().collect();
+        assert_eq!(summary_for(&prod, &status, &none, now), "2 hosts · 1 connected");
+        let nas: Vec<&HostRec> = hosts[2..].iter().collect();
+        assert_eq!(summary_for(&nas, &status, &none, now), "1 host · 1 connected");
+        let used: HashMap<String, Instant> = [("web".to_string(), now - Duration::from_secs(60)), ("db".to_string(), now - Duration::from_secs(3 * 3600))].into_iter().collect();
+        assert_eq!(summary_for(&prod, &status, &used, now), "2 hosts · 1 connected · last used 1 min ago");
     }
 }

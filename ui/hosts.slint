@@ -1,23 +1,17 @@
 import { Theme, Ease } from "theme.slint";
-import { Icon, IconSlot, Icons, IconButton, ScrollThumb, Collapse, CollapseChevron } from "primitives.slint";
-import { Btn, Badge, Field, Seg, Sw, Card, Note, StatCard, PulseDot, SessionRow, BucketHead, SectionHead, Tone, ToneColor } from "controls.slint";
+import { Icon, IconSlot, Icons, IconButton, ScrollThumb } from "primitives.slint";
+import { Btn, Field, Seg, Sw, Card, Note, PulseDot, DialogFooter, Tone, ToneColor } from "controls.slint";
 import { Ov } from "state.slint";
 
-// Host card on the Hosts page.
-export struct HostCard { id: string, name: string, sub: string, status-text: string, monogram: string, tint: int, status: Tone, selected: bool }
+// One row of the Hosts page's group column. `kind`: 0 every host, 1 a group, 2 the hosts without a group; `depth` is a
+// group's nesting level.
+export struct GroupColRow { id: string, name: string, count: string, depth: int, tint: int, kind: int, selected: bool }
 
-// One group (or the trailing "Ungrouped" bucket, id "") with its cards.
-// `folded`: its cards are folded away under the header (they stay in the list so the fold can animate).
-export struct HostSection { id: string, name: string, count: string, tint: int, folded: bool, cards: [HostCard] }
+// One host row of the Hosts page. `has-tab`: a session is open on the host, so the row offers Open rather than Connect.
+export struct HostListRow { id: string, name: string, os: string, state: string, status: Tone, address: string, last-used: string, monogram: string, tint: int, selected: bool, has-tab: bool }
 
 // One candidate parent in the group dialog.
 export struct GroupChoice { id: string, label: string, checked: bool }
-
-export struct StatItem { label: string, value: string, tone: Tone }
-
-// Flat sidebar row: kind 0 is a group bucket, kind 1 a host under it. `depth` is the group's nesting level. `folded`:
-// the row sits inside a folded group; it stays in the list, folded to no height, so folding animates.
-export struct SideRow { kind: int, id: string, depth: int, name: string, count: string, tint: int, open: bool, avatar: int, sub: string, status-text: string, monogram: string, status: Tone, meta: string, forward: bool, active: bool, folded: bool }
 
 // Tints chosen in Rust as small integers: avatars 0 slate, 1 orange, 2 pink, 3 accent; group icons cycle 0..3.
 export global HostsStyle {
@@ -30,28 +24,33 @@ export global HostsStyle {
     pure public function group-ink(t: int) -> color {
         return t == 1 ? Theme.violet : t == 2 ? Theme.ok : t == 3 ? Theme.warn : Theme.accent;
     }
-    // Columns of a wrapping grid with cells at least `min` wide.
-    pure public function cols(w: length, min: length, gap: length) -> int {
-        return max(1, floor((w + gap) / (min + gap)));
-    }
 }
 
 // Set from Rust.
 export global HostsBridge {
     in property <bool> ready;
-    // Hosts page.
-    in property <string> connected;
-    in property <[StatItem]> stats;
-    in property <[HostSection]> sections;
+    // Hosts page: the group column, the picked group's title and summary, and its host rows.
+    in property <[GroupColRow]> group-rows;
+    in property <string> title;
+    in property <string> summary;
+    in property <string> host-count;
+    in property <[HostListRow]> rows;
     in property <string> empty-text;
+    // The filter field's text; the title-bar search writes the same text.
+    in-out property <string> query;
+    in property <string> sort-label;
+    callback pick-group(string);
+    callback filter-edited(string);
+    // The sort button's menu, opened with (x, y) as its top-right corner.
+    callback sort-menu(length, length);
     callback select-host(string);
     callback connect-host(string);
+    // Shows the host's open session, or connects when it has none.
+    callback open-host(string);
     callback new-host(string);
     callback new-group();
-    callback edit-group(string);
     callback new-local();
-    // The arrow half of the New host split button: a menu with New host and New group, opened with (x, y) as its
-    // top-right corner.
+    // The ⋯ menu of the page header: New host and New group, opened with (x, y) as its top-right corner.
     callback new-host-menu(length, length);
 
     // Host editor.
@@ -76,8 +75,6 @@ export global HostsBridge {
     in property <string> ed-detail;
     // Tint of the chosen group's icon; -1 for no group.
     in property <int> ed-group-tint: -1;
-    // Key-cap of the Save button ("Ctrl+S", "⌘S").
-    in property <string> save-hint;
     // Unsaved changes: the fields differ from the snapshot Rust took when it loaded or saved them. The password is
     // not part of the snapshot (no extra copy of it is kept); typing in it sets ed-password-edited instead.
     out property <string> ed-sig: ed-label + "\n" + ed-user + "\n" + ed-address + "\n" + ed-port + "\n" + ed-auth + "\n" + ed-group-name + "\n" + ed-key-name + "\n" + (ed-ask ? "ask" : "");
@@ -108,64 +105,57 @@ export global HostsBridge {
     callback gd-pick-parent(string);
     in property <string> gd-parent-name;
     callback gd-open-parents(length, length, length);
-
-    // Sidebar.
-    in property <string> side-summary;
-    in property <[SideRow]> side-rows;
-    callback side-toggle(string);
-    callback side-click(string);
 }
 
-// Label above a box that opens a menu: an optional icon, the current value and a chevron.
-component PickBox inherits VerticalLayout {
-    in property <string> label;
+// Label above a form control: 12px semibold, the control (the children) 6px under it.
+component FormLabel inherits VerticalLayout {
+    in property <string> text;
+    spacing: 6px;
+    vertical-stretch: 0;
+    Text { text: root.text; color: Theme.text-secondary; font-size: 12px; font-weight: 600; }
+    @children
+}
+
+// A box that opens a menu: an optional icon, the current value and a chevron.
+component PickBox inherits Rectangle {
     in property <string> value;
     in property <bool> enabled: true;
     in property <image> icon;
     in property <color> icon-tint: Theme.dim;
     callback open(length, length, length);
     property <length> lead: root.icon.width > 0 ? 24px : 0px;
-    spacing: 6px;
-    vertical-stretch: 0;
-    Text { text: root.label; color: Theme.muted; font-size: 12px; }
-    box := Rectangle {
-        height: Theme.control-height;
-        border-radius: Theme.radius-input;
-        background: Theme.input;
-        border-width: 1px;
-        border-color: Theme.input-border;
-        opacity: root.enabled ? 1.0 : 0.45;
-        clip: true;
-        Rectangle { y: parent.height - self.height; height: 1px; background: Theme.input-stroke; }
-        if root.icon.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2; source: root.icon; width: 14px; height: 14px; tint: root.icon-tint; }
-        Text { x: 10px + root.lead; width: parent.width - 36px - root.lead; text: root.value; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
-        Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 13px; height: 13px; tint: Theme.dim; }
-        TouchArea {
-            enabled: root.enabled;
-            mouse-cursor: pointer;
-            clicked => { root.open(box.absolute-position.x, box.absolute-position.y + box.height, box.width); }
-        }
+    height: Theme.control-height;
+    border-radius: Theme.radius-input;
+    background: Theme.input;
+    border-width: 1px;
+    border-color: Theme.input-border;
+    opacity: root.enabled ? 1.0 : 0.45;
+    clip: true;
+    Rectangle { y: parent.height - self.height; height: 1px; background: Theme.input-stroke; }
+    if root.icon.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2; source: root.icon; width: 14px; height: 14px; tint: root.icon-tint; }
+    Text { x: 10px + root.lead; width: parent.width - 36px - root.lead; text: root.value; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
+    Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 12px; height: 12px; tint: Theme.muted; }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.open(root.absolute-position.x, root.absolute-position.y + root.height, root.width); }
     }
 }
 
-// Small capitals title of a form section, with a hairline to its right.
+// Title of a form section, with a hairline to its right.
 component SectionTitle inherits HorizontalLayout {
     in property <string> text;
-    spacing: 8px;
-    Text { text: root.text; color: Theme.dim; font-size: 11px; font-weight: 600; letter-spacing: 0.7px; vertical-alignment: center; }
+    spacing: 10px;
+    Text { text: root.text; color: Theme.text; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
     Rectangle {
         horizontal-stretch: 1;
         Rectangle { y: parent.height / 2; height: 1px; background: Theme.line; }
     }
 }
 
-// "user @ host : port" as one control. Typing "@" in the user part moves on to the host, ":" in the host part to the
-// port (unless the host is a bracketed IPv6 address still being typed); a whole "user@host:port" pasted into any part
-// is split by Rust.
-component SshTarget inherits Rectangle {
-    property <bool> focused: user.has-focus || host.has-focus || port.has-focus;
-    // Nothing typed and not being edited: one placeholder instead of three empty parts.
-    property <bool> blank: HostsBridge.ed-user == "" && HostsBridge.ed-address == "" && HostsBridge.ed-port == "" && !focused;
+// One part of the SSH target: a box with the input's bottom stroke, turning accent and 2px while it has focus.
+component TargetBox inherits Rectangle {
+    in property <bool> focused;
     height: Theme.control-height;
     border-radius: Theme.radius-input;
     background: focused ? Theme.input-focus : Theme.input;
@@ -177,10 +167,18 @@ component SshTarget inherits Rectangle {
         height: root.focused ? 2px : 1px;
         background: root.focused ? Theme.accent : Theme.input-stroke;
     }
-    measure := Text { visible: false; text: HostsBridge.ed-user; font-family: Theme.mono; font-size: 12.5px; }
-    HorizontalLayout {
+    @children
+}
+
+// User, host and port as three boxes. Typing "@" in the user box moves on to the host, ":" in the host box to the port
+// (unless the host is a bracketed IPv6 address still being typed); a whole "user@host:port" pasted into any box is
+// split by Rust. The address text is mono, regular weight.
+component SshTarget inherits HorizontalLayout {
+    spacing: 8px;
+    TargetBox {
+        width: 96px;
+        focused: user.has-focus;
         FocusScope {
-            width: clamp(measure.preferred-width + 22px, 56px, 140px);
             focus-on-click: false;
             focus-on-tab-navigation: false;
             capture-key-pressed(e) => {
@@ -191,8 +189,8 @@ component SshTarget inherits Rectangle {
                 return reject;
             }
             user := TextInput {
-                x: 11px;
-                width: parent.width - 15px;
+                x: 10px;
+                width: parent.width - 20px;
                 height: parent.height;
                 vertical-alignment: center;
                 single-line: true;
@@ -200,6 +198,7 @@ component SshTarget inherits Rectangle {
                 font-size: 12.5px;
                 font-family: Theme.mono;
                 selection-background-color: Theme.selection;
+                accessible-label: "User";
                 text <=> HostsBridge.ed-user;
                 edited => {
                     if self.text.replace-all("@", "") != self.text || self.text.replace-all(":", "") != self.text {
@@ -207,10 +206,13 @@ component SshTarget inherits Rectangle {
                     }
                 }
             }
+            if user.text == "": Text { x: 10px; text: "user"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
         }
-        Text { text: "@"; visible: !root.blank; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+    }
+    TargetBox {
+        horizontal-stretch: 1;
+        focused: host.has-focus;
         FocusScope {
-            horizontal-stretch: 1;
             focus-on-click: false;
             focus-on-tab-navigation: false;
             capture-key-pressed(e) => {
@@ -221,8 +223,8 @@ component SshTarget inherits Rectangle {
                 return reject;
             }
             host := TextInput {
-                x: 9px;
-                width: parent.width - 18px;
+                x: 10px;
+                width: parent.width - 20px;
                 height: parent.height;
                 vertical-alignment: center;
                 single-line: true;
@@ -230,6 +232,7 @@ component SshTarget inherits Rectangle {
                 font-size: 12.5px;
                 font-family: Theme.mono;
                 selection-background-color: Theme.selection;
+                accessible-label: "Host";
                 text <=> HostsBridge.ed-address;
                 edited => {
                     if self.text.replace-all("@", "") != self.text || self.text.replace-all(":", "") != self.text {
@@ -237,20 +240,18 @@ component SshTarget inherits Rectangle {
                     }
                 }
             }
+            if host.text == "": Text { x: 10px; text: "hostname or IP"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
         }
-        Rectangle { width: 1px; visible: !root.blank; background: Theme.input-divider; }
-        Rectangle {
-            width: 14px;
-            visible: !root.blank;
-            Text { x: 9px; text: ":"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
-        }
+    }
+    TargetBox {
+        width: 64px;
+        focused: port.has-focus;
         FocusScope {
-            width: 50px;
             focus-on-click: false;
             focus-on-tab-navigation: false;
             port := TextInput {
-                x: 4px;
-                width: parent.width - 14px;
+                x: 10px;
+                width: parent.width - 20px;
                 height: parent.height;
                 vertical-alignment: center;
                 single-line: true;
@@ -258,6 +259,7 @@ component SshTarget inherits Rectangle {
                 font-size: 12.5px;
                 font-family: Theme.mono;
                 selection-background-color: Theme.selection;
+                accessible-label: "Port";
                 text <=> HostsBridge.ed-port;
                 edited => {
                     if self.text.replace-all("@", "") != self.text || self.text.replace-all(":", "") != self.text {
@@ -265,23 +267,13 @@ component SshTarget inherits Rectangle {
                     }
                 }
             }
-            if port.text == "" && !root.blank: Text { x: 4px; text: "22"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+            if port.text == "": Text { x: 10px; text: "22"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
         }
-    }
-    if root.blank: Text {
-        x: 11px;
-        text: "user@host:port";
-        color: Theme.faint;
-        font-family: Theme.mono;
-        font-size: 12.5px;
-        vertical-alignment: center;
     }
 }
 
-// Right-hand host editor. Esc closes it (or the menu it opened), Ctrl/Cmd+S saves.
+// Right-hand host editor, a column beside the list. Esc closes it (or the menu it opened), Ctrl/Cmd+S saves.
 component HostDrawer inherits FocusScope {
-    // Over the list rather than beside it: a shorter, darker shadow lifts it off the cards.
-    in property <bool> floating;
     init => { self.focus(); }
     capture-key-pressed(e) => {
         if e.text == Key.Escape {
@@ -304,50 +296,35 @@ component HostDrawer inherits FocusScope {
         }
         return reject;
     }
-    Rectangle {
-        background: Theme.drawer-bg;
-        drop-shadow-blur: root.floating ? 32px : 48px;
-        drop-shadow-offset-x: root.floating ? -12px : -24px;
-        drop-shadow-color: root.floating ? Theme.drawer-float-shadow : Theme.scrim.with-alpha(Theme.dark ? 0.4 : 0.12);
-    }
+    Rectangle { background: Theme.drawer-bg; }
     Rectangle { x: 0px; width: 1px; background: Theme.line; }
     VerticalLayout {
         // Header.
         HorizontalLayout {
             padding-left: 20px;
-            padding-right: 14px;
-            padding-top: 16px;
-            padding-bottom: 14px;
+            padding-right: 16px;
+            padding-top: 20px;
+            padding-bottom: 18px;
             spacing: 12px;
             Rectangle {
-                width: Theme.avatar-xl;
-                height: Theme.avatar-xl;
+                width: 40px;
+                height: 40px;
                 if HostsBridge.ed-new: Rectangle {
-                    border-radius: 11px;
+                    border-radius: Theme.radius-avatar-lg;
                     background: Theme.placeholder-fill;
                     border-width: 1px;
                     border-color: Theme.placeholder-border;
                     Icon { source: Icons.plus; width: 18px; height: 18px; tint: Theme.dim; }
                 }
                 if !HostsBridge.ed-new: Rectangle {
-                    border-radius: 11px;
+                    border-radius: Theme.radius-avatar-lg;
                     background: HostsStyle.avatar-bg(HostsBridge.ed-tint);
                     Text { text: HostsBridge.ed-monogram; color: HostsStyle.avatar-fg(HostsBridge.ed-tint); font-size: 15px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                    Rectangle {
-                        x: parent.width - 11px + 3px;
-                        y: parent.height - 11px + 3px;
-                        width: 11px;
-                        height: 11px;
-                        border-radius: 5.5px;
-                        border-width: 2.5px;
-                        border-color: Theme.drawer-bg;
-                        background: HostsBridge.ed-status == Tone.neutral ? Theme.faint : ToneColor.ink(HostsBridge.ed-status);
-                    }
                 }
             }
             VerticalLayout {
                 alignment: center;
-                spacing: 3px;
+                spacing: 2px;
                 horizontal-stretch: 1;
                 Text {
                     text: HostsBridge.ed-new ? "New host" : HostsBridge.ed-label != "" ? HostsBridge.ed-label : HostsBridge.ed-address;
@@ -356,31 +333,35 @@ component HostDrawer inherits FocusScope {
                     font-weight: 600;
                     overflow: elide;
                 }
-                if HostsBridge.ed-new: Text { text: "OS icon is detected on first connect"; color: Theme.dim; font-size: 11.5px; overflow: elide; }
+                if HostsBridge.ed-new: Text { text: "OS icon is detected on first connect"; color: Theme.muted; font-size: 12px; overflow: elide; }
                 if !HostsBridge.ed-new: HorizontalLayout {
-                    spacing: 7px;
+                    spacing: 6px;
                     alignment: start;
-                    Text {
-                        text: HostsBridge.ed-status-text;
-                        color: HostsBridge.ed-status == Tone.neutral ? Theme.dim : ToneColor.ink(HostsBridge.ed-status);
-                        font-size: 11.5px;
+                    Rectangle {
+                        width: 7px;
+                        Rectangle {
+                            y: (parent.height - self.height) / 2;
+                            width: 7px;
+                            height: 7px;
+                            border-radius: 3.5px;
+                            background: ToneColor.dot(HostsBridge.ed-status);
+                        }
                     }
-                    if HostsBridge.ed-detail != "": Text { text: "·"; color: Theme.dim; font-size: 11.5px; }
-                    if HostsBridge.ed-detail != "": Text { text: HostsBridge.ed-detail; color: Theme.dim; font-size: 11.5px; overflow: elide; }
+                    Text {
+                        text: HostsBridge.ed-detail != "" ? HostsBridge.ed-status-text + " · " + HostsBridge.ed-detail : HostsBridge.ed-status-text;
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
             }
-            if !HostsBridge.ed-new: Btn {
-                kind: 4;
-                small: true;
+            if !HostsBridge.ed-new: IconButton {
                 icon: Icons.more;
-                icon-size: 15px;
                 clicked => { HostsBridge.ed-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
             }
-            Btn {
-                kind: 4;
-                small: true;
+            IconButton {
                 icon: Icons.close;
-                icon-size: 13px;
                 clicked => { HostsBridge.ed-close(); }
             }
         }
@@ -393,12 +374,14 @@ component HostDrawer inherits FocusScope {
                 padding-left: 20px;
                 padding-right: 20px;
                 padding-top: 4px;
-                padding-bottom: 18px;
-                spacing: 14px;
-                Field { label: "Label"; placeholder: HostsBridge.ed-new ? "e.g. Home server" : ""; text <=> HostsBridge.ed-label; }
-                VerticalLayout {
-                    spacing: 6px;
-                    Text { text: "SSH target"; color: Theme.muted; font-size: 12px; }
+                padding-bottom: 20px;
+                spacing: 18px;
+                FormLabel {
+                    text: "Label";
+                    Field { placeholder: HostsBridge.ed-new ? "e.g. Home server" : ""; text <=> HostsBridge.ed-label; }
+                }
+                FormLabel {
+                    text: "SSH target";
                     SshTarget { }
                     if HostsBridge.ed-new: Text {
                         text: "Paste root@10.0.0.5:2222 — user and port are split out for you.";
@@ -407,34 +390,40 @@ component HostDrawer inherits FocusScope {
                         wrap: word-wrap;
                     }
                 }
-                PickBox {
-                    label: "Group";
-                    value: HostsBridge.ed-group-name;
-                    icon: Icons.hash;
-                    icon-tint: HostsBridge.ed-group-tint >= 0 ? HostsStyle.group-ink(HostsBridge.ed-group-tint) : Theme.dim;
-                    open(x, y, w) => { HostsBridge.ed-pick-group(x, y, w); }
+                FormLabel {
+                    text: "Group";
+                    PickBox {
+                        value: HostsBridge.ed-group-name;
+                        icon: Icons.hash;
+                        icon-tint: HostsBridge.ed-group-tint >= 0 ? HostsStyle.group-ink(HostsBridge.ed-group-tint) : Theme.dim;
+                        open(x, y, w) => { HostsBridge.ed-pick-group(x, y, w); }
+                    }
                 }
-                SectionTitle { text: "AUTHENTICATION"; }
+                SectionTitle { text: "Authentication"; padding-top: 4px; }
                 Seg {
                     fill: true;
                     items: ["Password", "Key", "Interactive"];
-                    icons: [Icons.lock, Icons.key, Icons.chat];
                     current <=> HostsBridge.ed-auth;
                 }
-                if HostsBridge.ed-auth == 0: Field {
-                    label: "Password";
-                    password: true;
-                    revealable: true;
-                    enabled: !HostsBridge.ed-ask;
-                    placeholder: HostsBridge.ed-ask ? "Asked when connecting" : "";
-                    text <=> HostsBridge.ed-password;
-                    edited => { HostsBridge.ed-password-edited = true; }
+                if HostsBridge.ed-auth == 0: FormLabel {
+                    text: "Password";
+                    Field {
+                        password: true;
+                        revealable: true;
+                        enabled: !HostsBridge.ed-ask;
+                        placeholder: HostsBridge.ed-ask ? "Asked when connecting" : "";
+                        text <=> HostsBridge.ed-password;
+                        edited => { HostsBridge.ed-password-edited = true; }
+                    }
                 }
-                if HostsBridge.ed-auth == 1: PickBox {
-                    label: "Key";
-                    value: HostsBridge.ed-key-name;
-                    icon: Icons.key;
-                    open(x, y, w) => { HostsBridge.ed-pick-key(x, y, w); }
+                if HostsBridge.ed-auth == 1: FormLabel {
+                    text: "Key";
+                    PickBox {
+                        value: HostsBridge.ed-key-name;
+                        icon: Icons.key;
+                        icon-tint: Theme.warn;
+                        open(x, y, w) => { HostsBridge.ed-pick-key(x, y, w); }
+                    }
                 }
                 if HostsBridge.ed-auth == 0: Rectangle {
                     border-radius: Theme.radius-card;
@@ -468,23 +457,21 @@ component HostDrawer inherits FocusScope {
                     }
                 }
                 HorizontalLayout {
-                    spacing: 7px;
+                    spacing: 6px;
                     IconSlot { source: Icons.lock; size: 12px; tint: Theme.ok; }
-                    Text { text: "Encrypted end-to-end in your vault"; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
+                    Text { text: "Encrypted end-to-end in your vault"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
                 }
                 if HostsBridge.ed-error != "": Note { text: HostsBridge.ed-error; tone: Tone.danger; }
             }
         }
-        // Footer.
+        // Footer: a 64px band, its buttons at the right.
         Rectangle {
             background: Theme.drawer-footer;
-            height: foot.preferred-height;
+            height: 64px;
             Rectangle { y: 0px; height: 1px; background: Theme.line; }
-            foot := HorizontalLayout {
+            HorizontalLayout {
                 padding-left: 20px;
-                padding-right: 16px;
-                padding-top: 12px;
-                padding-bottom: 14px;
+                padding-right: 20px;
                 spacing: 8px;
                 HorizontalLayout {
                     horizontal-stretch: 1;
@@ -497,16 +484,172 @@ component HostDrawer inherits FocusScope {
                     // Keeps the buttons right-aligned while the mark is hidden and this row would otherwise be empty.
                     Rectangle { horizontal-stretch: 1; }
                 }
-                if HostsBridge.ed-new: Btn { kind: 4; label: "Cancel"; clicked => { HostsBridge.ed-close(); } }
-                if !HostsBridge.ed-new: Btn { kind: 4; label: "Discard"; enabled: HostsBridge.ed-dirty; clicked => { HostsBridge.ed-discard(); } }
-                Btn { label: "Save"; hint: HostsBridge.ed-new ? "" : HostsBridge.save-hint; clicked => { HostsBridge.ed-save(); } }
-                Btn {
-                    kind: 1;
-                    label: HostsBridge.ed-new ? "Save & connect" : "Connect";
-                    icon: Icons.play;
-                    icon-size: 11px;
-                    clicked => { HostsBridge.ed-connect(); }
+                VerticalLayout {
+                    alignment: center;
+                    if HostsBridge.ed-new: Btn { kind: 4; label: "Cancel"; clicked => { HostsBridge.ed-close(); } }
+                    if !HostsBridge.ed-new: Btn { kind: 4; label: "Discard"; enabled: HostsBridge.ed-dirty; clicked => { HostsBridge.ed-discard(); } }
                 }
+                VerticalLayout {
+                    alignment: center;
+                    Btn { label: "Save"; clicked => { HostsBridge.ed-save(); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        kind: 1;
+                        label: HostsBridge.ed-new ? "Save & connect" : HostsBridge.ed-status == Tone.ok ? "Open terminal" : "Connect";
+                        icon: Icons.play;
+                        icon-size: 11px;
+                        clicked => { HostsBridge.ed-connect(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One row of the group column: icon, name and count; the picked row has a fill and an accent bar.
+component GroupColItem inherits Rectangle {
+    in property <GroupColRow> item;
+    callback clicked;
+    height: 34px;
+    border-radius: Theme.radius-control;
+    background: item.selected ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.d-hover; }
+    if item.selected: Rectangle {
+        x: 0px;
+        y: 9px;
+        width: 3px;
+        height: parent.height - 18px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+    HorizontalLayout {
+        padding-left: 10px + item.depth * 12px;
+        padding-right: 10px;
+        spacing: 10px;
+        Rectangle {
+            width: 15px;
+            if item.kind == 0: Icon { y: (parent.height - self.height) / 2; source: Icons.stack; width: 15px; height: 15px; tint: Theme.muted; }
+            if item.kind == 1: Icon { y: (parent.height - self.height) / 2; source: Icons.hash; width: 15px; height: 15px; tint: HostsStyle.group-ink(item.tint); }
+            if item.kind == 2: Rectangle {
+                x: 1px;
+                y: (parent.height - self.height) / 2;
+                width: 13px;
+                height: 13px;
+                border-radius: 6.5px;
+                border-width: 1.75px;
+                border-color: Theme.faint;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: item.name;
+            color: item.selected ? Theme.text : item.kind == 2 ? Theme.muted : Theme.text-secondary;
+            font-size: Theme.font-md;
+            font-weight: item.selected ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text { text: item.count; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if item.kind == 1 && Ov.is-menu-press(e) {
+                Ov.context-menu("group", item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+}
+
+// One host row of the list card: avatar with its status dot, name with system and state, the address line, when it was
+// last used and Connect / Open (both left out while the drawer is open), and the row's ⋯ menu. A click picks the host
+// for the drawer, a double click connects.
+component HostListItem inherits Rectangle {
+    in property <HostListRow> item;
+    // The drawer is open: the list gives up its last-used and Connect columns.
+    in property <bool> compact;
+    // The first row has no hairline over it.
+    in property <bool> first;
+    // Never set: an empty image where the button has no icon.
+    property <image> none;
+    height: Theme.host-row-height;
+    background: item.selected ? Theme.selected : ta.has-hover ? Theme.hover : transparent;
+    animate background { duration: Theme.d-hover; }
+    if !root.first: Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { HostsBridge.select-host(item.id); }
+        double-clicked => { HostsBridge.connect-host(item.id); }
+        pointer-event(e) => {
+            if Ov.is-menu-press(e) {
+                Ov.context-menu("host", item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 14px;
+        Rectangle {
+            width: Theme.avatar-lg;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                width: Theme.avatar-lg;
+                height: Theme.avatar-lg;
+                border-radius: Theme.radius-avatar-lg;
+                background: HostsStyle.avatar-bg(item.tint);
+                Text { text: item.monogram; color: HostsStyle.avatar-fg(item.tint); font-size: 13px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                // The dot sits in a ring of the page colour so it reads against the avatar.
+                Rectangle {
+                    x: parent.width - 11px;
+                    y: parent.height - 11px;
+                    width: 13px;
+                    height: 13px;
+                    border-radius: 6.5px;
+                    background: Theme.app-bg;
+                    PulseDot { x: 2px; y: 2px; size: 9px; tone: ToneColor.dot(item.status); pulse: item.status == Tone.warn; }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: item.name; color: Theme.text; font-size: 13.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                if item.os != "": Rectangle {
+                    width: os.preferred-width + 14px;
+                    height: 20px;
+                    border-radius: Theme.radius-btn;
+                    background: Theme.hover;
+                    os := Text { x: 7px; text: item.os; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
+                }
+                if item.state != "": Text { text: item.state; color: ToneColor.ink(item.status); font-size: 12px; vertical-alignment: center; overflow: elide; }
+            }
+            Text { text: item.address; color: Theme.dim; font-size: 12px; overflow: elide; }
+        }
+        if !root.compact: Text { width: 84px; text: item.last-used; color: Theme.dim; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+        if !root.compact: VerticalLayout {
+            alignment: center;
+            Btn {
+                small: true;
+                label: item.has-tab ? "Open" : "Connect";
+                icon: item.has-tab ? root.none : Icons.play;
+                icon-size: 11px;
+                accent-icon: true;
+                clicked => { HostsBridge.open-host(item.id); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.more;
+                clicked => { Ov.context-menu("host", item.id, self.absolute-position.x, self.absolute-position.y + self.height); }
             }
         }
     }
@@ -514,290 +657,199 @@ component HostDrawer inherits FocusScope {
 
 // The Hosts page. Dialogs it opens go in HostsDialogs and are mounted while Ov.modal is "hosts".
 export component HostsPage inherits Rectangle {
+    // Drawer slide, 0 closed to 1 open. The drawer is a column beside the content: it pushes the list rather than
+    // covering it.
+    property <float> p: HostsBridge.ed-open ? 1.0 : 0.0;
+    animate p { duration: Theme.d-slide; easing: Ease.drawer; }
+    // Beside an open drawer a narrow page keeps the list and drops the group column.
+    property <bool> show-groups: !HostsBridge.ed-open || root.width >= 1100px;
     HorizontalLayout {
         Rectangle {
             horizontal-stretch: 1;
-        fl := Flickable {
-            content-height: body.preferred-height;
-            body := VerticalLayout {
-                width: fl.width;
-                padding-left: 28px;
-                padding-right: 28px;
-                padding-top: 24px;
-                padding-bottom: 24px;
-                spacing: 16px;
-                HorizontalLayout {
-                    spacing: 12px;
-                    Text { text: "Hosts"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; }
-                    if HostsBridge.connected != "": Rectangle {
-                        width: pill.width;
-                        pill := Badge { y: (parent.height - self.height) / 2; text: HostsBridge.connected; }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    Btn { kind: 4; label: "Local terminal"; icon: Icons.terminal; icon-size: 14px; clicked => { HostsBridge.new-local(); } }
-                    // Split button: New host, and an arrow with the other things to create.
+            min-width: 0px;
+            HorizontalLayout {
+                padding-left: 40px - 16px * root.p;
+                padding-right: 40px - 16px * root.p;
+                padding-top: 28px;
+                spacing: 32px - 8px * root.p;
+                if root.show-groups: VerticalLayout {
+                    width: Theme.group-column-width;
+                    spacing: 2px;
                     HorizontalLayout {
-                        spacing: 1px;
-                        Btn { kind: 1; label: "New host"; icon: Icons.plus; icon-size: 14px; square-right: true; clicked => { HostsBridge.new-host(""); } }
-                        Btn {
-                            kind: 1;
-                            width: 28px;
-                            icon: Icons.chevron-down;
-                            icon-size: 14px;
-                            square-left: true;
-                            clicked => { HostsBridge.new-host-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+                        height: 28px;
+                        padding-left: 10px;
+                        padding-right: 4px;
+                        Text { horizontal-stretch: 1; text: "GROUPS"; color: Theme.dim; font-size: 11px; font-weight: 600; letter-spacing: 0.66px; vertical-alignment: center; }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton { size: 26px; icon-size: 14px; icon: Icons.plus; accessible-role: button; accessible-label: "New group"; clicked => { HostsBridge.new-group(); } }
+                        }
+                    }
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: groups.preferred-height;
+                        groups := VerticalLayout {
+                            width: parent.width;
+                            padding-top: 4px;
+                            spacing: 2px;
+                            for g in HostsBridge.group-rows: GroupColItem {
+                                item: g;
+                                clicked => { HostsBridge.pick-group(g.id); }
+                            }
                         }
                     }
                 }
                 Rectangle {
-                    property <int> c: HostsStyle.cols(self.width, 150px, 10px);
-                    property <length> w: (self.width - (c - 1) * 10px) / c;
-                    height: max(0px, ceil(HostsBridge.stats.length / c) * 72px - 10px);
-                    for s[i] in HostsBridge.stats: StatCard {
-                        x: mod(i, parent.c) * (parent.w + 10px);
-                        y: floor(i / parent.c) * 72px;
-                        width: parent.w;
-                        height: 62px;
-                        label: s.label;
-                        value: s.value;
-                        tone: s.tone;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    max-width: 880px;
+                    fl := Flickable {
+                        content-height: body.preferred-height;
+                        body := VerticalLayout {
+                            width: fl.width;
+                            padding-bottom: 28px;
+                            // Title, summary and the page's buttons.
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Text { text: HostsBridge.title; color: Theme.text; font-size: 22px; font-weight: 600; overflow: elide; }
+                                    Text { text: HostsBridge.summary; color: Theme.muted; font-size: 12.5px; overflow: elide; }
+                                }
+                                Btn { kind: 0; label: "Local terminal"; icon: Icons.terminal; icon-size: 14px; clicked => { HostsBridge.new-local(); } }
+                                Btn { kind: 1; label: "New host"; icon: Icons.plus; icon-size: 14px; clicked => { HostsBridge.new-host(""); } }
+                                IconButton {
+                                    size: Theme.control-height;
+                                    icon: Icons.more;
+                                    accessible-role: button;
+                                    accessible-label: "More";
+                                    clicked => { HostsBridge.new-host-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+                                }
+                            }
+                            // List header: count, filter and sort.
+                            HorizontalLayout {
+                                padding-top: 24px;
+                                padding-bottom: 12px;
+                                spacing: 10px;
+                                Text { text: "Hosts"; color: Theme.text; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+                                Text { text: HostsBridge.host-count; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; }
+                                Rectangle {
+                                    width: 240px;
+                                    height: Theme.control-height;
+                                    border-radius: Theme.radius-input;
+                                    background: filter.has-focus ? Theme.input-focus : Theme.input;
+                                    border-width: 1px;
+                                    border-color: Theme.input-border;
+                                    clip: true;
+                                    Rectangle {
+                                        y: parent.height - self.height;
+                                        height: filter.has-focus ? 2px : 1px;
+                                        background: filter.has-focus ? Theme.accent : Theme.input-stroke;
+                                    }
+                                    Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
+                                    filter := TextInput {
+                                        x: 31px;
+                                        width: parent.width - 41px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                        color: Theme.text;
+                                        font-size: 12.5px;
+                                        selection-background-color: Theme.selection;
+                                        accessible-label: "Filter hosts";
+                                        text <=> HostsBridge.query;
+                                        edited => { HostsBridge.filter-edited(self.text); }
+                                    }
+                                    if filter.text == "": Text { x: 31px; text: "Filter by name or address"; color: Theme.faint; font-size: 12.5px; vertical-alignment: center; }
+                                }
+                                Rectangle {
+                                    width: sort-row.preferred-width + 20px;
+                                    height: Theme.control-height;
+                                    border-radius: Theme.radius-btn;
+                                    background: sort-ta.pressed ? Theme.btn-ghost-pressed : sort-ta.has-hover ? Theme.btn-ghost-hover : transparent;
+                                    sort-row := HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 6px;
+                                        Text { text: HostsBridge.sort-label; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+                                        VerticalLayout { alignment: center; Icon { source: Icons.chevron-down; width: 12px; height: 12px; tint: Theme.muted; } }
+                                    }
+                                    sort-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        accessible-role: button;
+                                        accessible-label: "Sort hosts";
+                                        clicked => { HostsBridge.sort-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+                                    }
+                                }
+                            }
+                            if HostsBridge.rows.length > 0: Card {
+                                clip: true;
+                                height: HostsBridge.rows.length * Theme.host-row-height + 2px;
+                                VerticalLayout {
+                                    padding: 1px;
+                                    for h[i] in HostsBridge.rows: HostListItem {
+                                        item: h;
+                                        first: i == 0;
+                                        compact: HostsBridge.ed-open;
+                                    }
+                                }
+                            }
+                            if HostsBridge.empty-text != "": Note { text: HostsBridge.empty-text; }
+                            if HostsBridge.rows.length > 0: VerticalLayout {
+                                padding-top: 14px;
+                                Text {
+                                    text: "Double-click a host to connect · Ctrl+K jumps to any host";
+                                    color: Theme.faint;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                    ScrollThumb {
+                        x: parent.width - 8px;
+                        height: parent.height;
+                        viewport: fl.height;
+                        content: fl.content-height;
+                        offset: -fl.content-y;
                     }
                 }
-                for sec in HostsBridge.sections: VerticalLayout {
-                    spacing: 10px;
-                    Rectangle {
-                        height: head.preferred-height;
-                        // A click folds the group's cards (the same fold as its sidebar bucket).
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { HostsBridge.side-toggle(sec.id); }
-                            pointer-event(e) => {
-                                if Ov.is-menu-press(e) {
-                                    Ov.context-menu("group", sec.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                                }
-                            }
-                        }
-                        head := HorizontalLayout {
-                            spacing: 6px;
-                            Rectangle {
-                                width: 14px;
-                                Icon { y: (parent.height - self.height) / 2; source: Icons.hash; width: 14px; height: 14px; tint: HostsStyle.group-ink(sec.tint); }
-                            }
-                            Text { text: sec.name; color: Theme.bucket; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
-                            Text { text: sec.count; color: Theme.dim; font-size: 11px; vertical-alignment: center; }
-                            Rectangle {
-                                width: 12px;
-                                CollapseChevron { y: (parent.height - self.height) / 2; open: !sec.folded; }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                Rectangle { x: 8px; width: parent.width - 8px; y: parent.height / 2; height: 1px; background: Theme.line; }
-                            }
-                            if sec.id != "": IconButton {
-                                size: 22px;
-                                icon-size: 13px;
-                                icon: Icons.gear;
-                                radius: 5px;
-                                clicked => { HostsBridge.edit-group(sec.id); }
-                            }
-                        }
-                    }
-                    Rectangle {
-                        property <int> c: HostsStyle.cols(self.width, 230px, 10px);
-                        property <length> w: (self.width - (c - 1) * 10px) / c;
-                        // Folds as Collapse does: height and opacity together, clipped, the cards kept.
-                        height: sec.folded ? 0px : max(0px, ceil(sec.cards.length / c) * 70px - 10px);
-                        opacity: sec.folded ? 0.0 : 1.0;
-                        clip: true;
-                        animate height, opacity { duration: Theme.d-slide; easing: Ease.slide; }
-                        for card[i] in sec.cards: Rectangle {
-                            x: mod(i, parent.c) * (parent.w + 10px);
-                            y: floor(i / parent.c) * 70px;
-                            width: parent.w;
-                            height: 60px;
-                            Card {
-                                selected: card.selected;
-                                HorizontalLayout {
-                                    padding: 12px;
-                                    spacing: 12px;
-                                    Rectangle {
-                                        width: Theme.avatar-lg;
-                                        Rectangle {
-                                            y: (parent.height - self.height) / 2;
-                                            width: Theme.avatar-lg;
-                                            height: Theme.avatar-lg;
-                                            border-radius: Theme.radius-avatar-lg;
-                                            background: HostsStyle.avatar-bg(card.tint);
-                                            Text { text: card.monogram; color: HostsStyle.avatar-fg(card.tint); font-size: Theme.font-md; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        spacing: 2px;
-                                        horizontal-stretch: 1;
-                                        Text { text: card.name; color: Theme.text; font-size: Theme.font-md; font-weight: 600; overflow: elide; }
-                                        if card.status-text != "": Text { text: card.status-text; color: card.status == Tone.danger ? Theme.danger : Theme.warn; font-size: 11.5px; overflow: elide; }
-                                        if card.status-text == "": Text { text: card.sub; color: Theme.dim; font-size: 12px; font-family: Theme.mono; overflow: elide; }
-                                    }
-                                    Rectangle {
-                                        width: 7px;
-                                        PulseDot { y: (parent.height - self.height) / 2; tone: ToneColor.dot(card.status); pulse: card.status == Tone.warn; }
-                                    }
-                                }
-                            }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { HostsBridge.select-host(card.id); }
-                                double-clicked => { HostsBridge.connect-host(card.id); }
-                                pointer-event(e) => {
-                                    if Ov.is-menu-press(e) {
-                                        Ov.context-menu("host", card.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if HostsBridge.empty-text != "": Note { text: HostsBridge.empty-text; }
             }
         }
-        ScrollThumb {
-            x: parent.width - 8px;
-            height: parent.height;
-            viewport: fl.height;
-            content: fl.content-height;
-            offset: -fl.content-y;
-        }
-        }
-        // Docked, the drawer slides in from the right: its slot widens while the drawer is laid out at full width from
-        // the slot's left edge, so the part still off screen is cut by the window.
+        // The drawer's slot widens while the drawer is laid out at full width from the slot's left edge, so it slides in.
         Rectangle {
-            width: root.docked ? Theme.drawer-width * root.p : 0px;
-            if root.docked && root.p > 0.001: HostDrawer { x: 0px; width: Theme.drawer-width; height: parent.height; }
+            width: Theme.drawer-width * root.p;
+            clip: true;
+            if root.p > 0.001: HostDrawer { x: 0px; width: Theme.drawer-width; height: parent.height; }
         }
-    }
-    // Drawer slide, 0 closed to 1 open.
-    property <float> p: HostsBridge.ed-open ? 1.0 : 0.0;
-    animate p { duration: Theme.d-slide; easing: Ease.drawer; }
-    // Room for the list and the drawer side by side; narrower, the drawer floats over the list.
-    property <bool> docked: root.width >= 1000px;
-    // Floating, closed, it waits its own width plus 46px past the right edge, so its shadow is off screen too.
-    if !root.docked && root.p > 0.001: HostDrawer {
-        x: root.width - Theme.drawer-width + (1 - root.p) * (Theme.drawer-width + 46px);
-        width: Theme.drawer-width;
-        height: root.height;
-        floating: true;
     }
 }
 
 // Group dialog: name and parent; deleting is offered when editing.
 export component HostsDialogs inherits VerticalLayout {
-    spacing: 14px;
-    Text { text: HostsBridge.gd-editing ? "Edit group" : "New group"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
-    Field { label: "Name"; text <=> HostsBridge.gd-name; accepted => { HostsBridge.gd-save(); } }
-    PickBox {
-        label: "Parent group";
-        value: HostsBridge.gd-parent-name;
-        open(x, y, w) => { HostsBridge.gd-open-parents(x, y, w); }
+    VerticalLayout {
+        padding-left: 24px;
+        padding-right: 24px;
+        padding-top: 22px;
+        padding-bottom: 22px;
+        spacing: 14px;
+        Text { text: HostsBridge.gd-editing ? "Edit group" : "New group"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
+        Field { label: "Name"; text <=> HostsBridge.gd-name; accepted => { HostsBridge.gd-save(); } }
+        FormLabel {
+            text: "Parent group";
+            PickBox {
+                value: HostsBridge.gd-parent-name;
+                open(x, y, w) => { HostsBridge.gd-open-parents(x, y, w); }
+            }
+        }
+        if HostsBridge.gd-error != "": Note { text: HostsBridge.gd-error; tone: Tone.danger; }
     }
-    if HostsBridge.gd-error != "": Note { text: HostsBridge.gd-error; tone: Tone.danger; }
-    HorizontalLayout {
-        spacing: 8px;
+    DialogFooter {
         if HostsBridge.gd-editing: Btn { label: "Delete group"; kind: 3; clicked => { HostsBridge.gd-delete(); } }
         Rectangle { horizontal-stretch: 1; }
         Btn { label: "Cancel"; clicked => { HostsBridge.gd-cancel(); } }
         Btn { label: "Save"; kind: 1; clicked => { HostsBridge.gd-save(); } }
-    }
-}
-
-// One host row of the sidebar: session row plus a pointer area that tells a click from a double click.
-component HostRow inherits Rectangle {
-    in property <SideRow> item;
-    // Never set: an empty image where the row has no forward to show.
-    property <image> none;
-    callback clicked;
-    callback double-clicked;
-    height: 42px;
-    if ta.has-hover && !item.active: Rectangle {
-        x: 21px;
-        width: parent.width - 21px;
-        border-radius: Theme.radius-control;
-        background: Theme.hover.with-alpha(0.05);
-    }
-    SessionRow {
-        width: parent.width;
-        name: item.name;
-        sub: item.sub;
-        status-text: item.status-text;
-        monogram: item.monogram;
-        avatar-bg: HostsStyle.avatar-bg(item.avatar);
-        avatar-fg: HostsStyle.avatar-fg(item.avatar);
-        status: item.status;
-        meta: item.meta;
-        meta-icon: item.forward ? Icons.forward : root.none;
-        active: item.active;
-    }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-        double-clicked => { root.double-clicked(); }
-        pointer-event(e) => {
-            if Ov.is-menu-press(e) {
-                Ov.context-menu("host", item.id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-            }
-        }
-    }
-}
-
-// Host groups listed in the sidebar under the nav links.
-export component GroupsList inherits Rectangle {
-    vertical-stretch: 1;
-    min-height: 0px;
-    preferred-height: 30px + rows.preferred-height;
-    VerticalLayout {
-        SectionHead {
-            title: "Groups";
-            icon: Icons.hosts;
-            icon-tint: Theme.violet;
-            summary: HostsBridge.side-summary;
-            show-add: true;
-            add => { HostsBridge.new-group(); }
-        }
-        Flickable {
-            content-height: rows.preferred-height;
-            rows := VerticalLayout {
-                width: parent.width;
-                // Each row carries the 2px gap under it, so a folded row takes its gap with it.
-                for item in HostsBridge.side-rows: Collapse {
-                    open: !item.folded;
-                    Rectangle {
-                        height: item.kind == 0 ? 29px : 42px;
-                        if item.kind == 0: Rectangle {
-                            x: item.depth * 12px;
-                            width: parent.width - self.x;
-                            BucketHead {
-                                name: item.name;
-                                count: item.count;
-                                tint: HostsStyle.group-ink(item.tint);
-                                open: item.open;
-                                toggled => { HostsBridge.side-toggle(item.id); }
-                                add => { HostsBridge.new-host(item.id); }
-                                menu(x, y) => { Ov.context-menu("group", item.id, x, y); }
-                            }
-                        }
-                        if item.kind == 1: Rectangle {
-                            x: item.depth * 12px;
-                            width: parent.width - self.x;
-                            HostRow {
-                                item: item;
-                                clicked => { HostsBridge.side-click(item.id); }
-                                double-clicked => { HostsBridge.connect-host(item.id); }
-                            }
-                        }
-                    }
-                    Rectangle { height: 2px; }
-                }
-            }
-        }
     }
 }

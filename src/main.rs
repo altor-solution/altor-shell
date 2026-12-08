@@ -31,7 +31,7 @@ use altor_shell_core::ssh::Auth;
 use app_ctx::AppCtx;
 use ssh_session::SshSession;
 use overlay::Item;
-use tabs::{Active, TabId, Tabs};
+use tabs::{Active, GroupId, Mode, TabId, Tabs};
 use term_view::{InputPrefs, Look, Os, TermView, ViewEvent};
 
 slint::include_modules!();
@@ -110,18 +110,12 @@ fn main() -> Result<(), slint::PlatformError> {
         .select()?;
 
     let ui = App::new()?;
-    // Before anything lays the window out: the sidebar's binding calls it and would keep a default answer.
-    ui.on_sidebar_shown(tabs::sidebar_shown);
     #[cfg(debug_assertions)]
     screenshot_harness::size_window(&ui);
     apply_theme(&ui, app_mode(&ui, settings.app_theme));
     let apple = cfg!(target_os = "macos");
     ui.set_apple(apple);
     ui.set_frameless(cfg!(windows));
-    ui.set_tabs_position(match settings.terminal_tabs_position {
-        core_settings::TabsPosition::Top => TabsPosition::Top,
-        core_settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
-    });
     ui.set_sidebar_visible(settings.sidebar_visible);
     ui.on_is_sidebar_shortcut(|text, mods| tabs::is_sidebar_shortcut(Os::CURRENT, &text, mods));
     overlay::install(&ui);
@@ -137,6 +131,7 @@ fn main() -> Result<(), slint::PlatformError> {
     };
     shared.tabs.borrow_mut().set_look(Look::new(settings.clamped_font_size(), terminal_theme(&settings.terminal_theme)));
     ui.set_tabs(shared.tabs.borrow().model());
+    ui.global::<Terms>().set_rows(shared.tabs.borrow().terms_model());
     // The first terminal opens with the first unlock: none exists while the vault is locked.
     show_active(&ui, &shared);
     wire(&ui, &shared);
@@ -169,6 +164,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
             tabs.pump_all();
             let Some(ui) = weak.upgrade() else { return };
+            show_terms(&ui, &tabs);
             // While locked the SSH events wait in their queue (sign-in and host-key prompts included); the shells
             // themselves keep running through pump_all above.
             if !ui.get_locked()
@@ -234,6 +230,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     tabs.resize(w, h, scale);
                 }
                 ui.set_tabs(tabs.model());
+                ui.global::<Terms>().set_rows(tabs.terms_model());
             }
             shared.tabs.borrow_mut().new_local();
             show_active(ui, &shared);
@@ -264,6 +261,27 @@ fn show_active(ui: &App, shared: &Shared) {
         let rect = v.ime_cursor_rect(ui.get_term_x(), ui.get_term_y());
         shared.anchor.set(rect);
         winit_hook::place_ime(ui.window(), rect);
+    }
+}
+
+/// Puts the Terminals section's mode, height and drag state on the `Terms` global; only what changed is set.
+fn show_terms(ui: &App, tabs: &Tabs) {
+    let terms = ui.global::<Terms>();
+    let custom = tabs.mode() == Mode::Custom;
+    if terms.get_mode_custom() != custom {
+        terms.set_mode_custom(custom);
+    }
+    let height = tabs.list_height();
+    if terms.get_list_height() != height {
+        terms.set_list_height(height);
+    }
+    let drag = tabs.drag_view();
+    if terms.get_dragging() != drag.is_some() {
+        terms.set_dragging(drag.is_some());
+    }
+    if let Some((id, y)) = drag {
+        terms.set_drag_id(id);
+        terms.set_drag_y(y);
     }
 }
 
@@ -549,6 +567,7 @@ fn wire_tabs(ui: &App, shared: &Shared, ctx: &Rc<AppCtx>) {
             });
         }
     });
+    wire_terms(ui, shared, act.clone());
     overlay::on_context_menu("tab", {
         let (weak, ctx) = (ui.as_weak(), ctx.clone());
         move |id, x, y| {
@@ -581,10 +600,149 @@ fn wire_tabs(ui: &App, shared: &Shared, ctx: &Rc<AppCtx>) {
     });
 }
 
+/// The sidebar's Terminals section into the tab model. `act` runs a change on the tabs and puts what is shown on
+/// screen; the section's own state follows after each call.
+fn wire_terms(ui: &App, shared: &Shared, act: impl Fn(&dyn Fn(&mut Tabs) -> bool) + Clone + 'static) {
+    let run = {
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |f: &dyn Fn(&mut Tabs) -> bool| {
+            act(f);
+            if let (Some(ui), Ok(tabs)) = (weak.upgrade(), shared.tabs.try_borrow()) {
+                show_terms(&ui, &tabs);
+            }
+        }
+    };
+    let terms = ui.global::<Terms>();
+    terms.on_press({
+        let run = run.clone();
+        move |y| run(&|t| {
+            t.press_row(y);
+            false
+        })
+    });
+    terms.on_move({
+        let run = run.clone();
+        move |y| run(&|t| {
+            t.drag_rows_to(y);
+            false
+        })
+    });
+    terms.on_release({
+        let run = run.clone();
+        move || run(&|t| t.release())
+    });
+    terms.on_set_mode({
+        let run = run.clone();
+        move |custom| run(&|t| {
+            t.set_mode(if custom { Mode::Custom } else { Mode::Group });
+            false
+        })
+    });
+    terms.on_toggle_fold({
+        let run = run.clone();
+        move |key| run(&|t| {
+            t.toggle_fold(&key);
+            false
+        })
+    });
+    terms.on_fold_all({
+        let run = run.clone();
+        move || run(&|t| {
+            t.fold_all();
+            false
+        })
+    });
+    terms.on_toggle_pin({
+        let run = run.clone();
+        move |id| run(&|t| {
+            t.toggle_pin(id);
+            false
+        })
+    });
+    terms.on_new_group({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move || new_group_named(&weak, &shared)
+    });
+    terms.on_new_in_group({
+        let (run, weak) = (run.clone(), ui.as_weak());
+        move |group| {
+            run(&|t| {
+                t.set_pending_group(Some(group));
+                t.new_local();
+                true
+            });
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_focus_terminal();
+            }
+        }
+    });
+    terms.on_rename_group({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |group, name| {
+            if let Ok(mut tabs) = shared.tabs.try_borrow_mut() {
+                tabs.rename_group(group, &name);
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<Terms>().set_renaming_group(-1);
+            }
+        }
+    });
+    terms.on_group_menu({
+        let (shared, weak) = (shared.clone(), ui.as_weak());
+        move |group, x, y| {
+            let Some(ui) = weak.upgrade() else { return };
+            group_menu(&ui, &shared, group, x, y);
+        }
+    });
+}
+
+/// Makes a custom group and starts editing its name; nothing while the tabs are busy.
+fn new_group_named(weak: &slint::Weak<App>, shared: &Shared) {
+    let Ok(group) = shared.tabs.try_borrow_mut().map(|mut t| t.new_group("")) else { return };
+    if let Some(ui) = weak.upgrade() {
+        ui.global::<Terms>().set_renaming_group(group);
+    }
+}
+
+/// Row ids of a custom group head's context menu.
+const GROUP_RENAME: &str = "rename";
+const GROUP_DELETE: &str = "delete";
+
+/// A custom group head's context menu: rename it, or delete it (its terminals go to Ungrouped).
+fn group_menu(ui: &App, shared: &Shared, group: GroupId, x: f32, y: f32) {
+    if shared.tabs.try_borrow().map_or(true, |t| t.mode() != Mode::Custom) {
+        return;
+    }
+    let icons = ui.global::<Icons>();
+    let items = vec![
+        Item::new(GROUP_RENAME, "Rename group").icon(icons.get_rename()),
+        Item::new(GROUP_DELETE, "Delete group").icon(icons.get_trash()).danger(),
+    ];
+    let (weak, shared) = (ui.as_weak(), shared.clone());
+    overlay::show_context_menu(ui, x, y, items, move |pick| {
+        let Some(ui) = weak.upgrade() else { return };
+        match pick.as_str() {
+            GROUP_RENAME => ui.global::<Terms>().set_renaming_group(group),
+            GROUP_DELETE => {
+                if let Ok(mut tabs) = shared.tabs.try_borrow_mut() {
+                    tabs.delete_group(group);
+                    show_terms(&ui, &tabs);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 /// Row ids of a terminal tab's context menu.
 const TAB_DUPLICATE: &str = "duplicate";
 const TAB_RECONNECT: &str = "reconnect";
 const TAB_RENAME: &str = "rename";
+const TAB_PIN: &str = "pin";
+/// "Move to group" rows: `move:<group id>`, `move:-` for Ungrouped, `move:new` for a new group.
+const TAB_MOVE: &str = "move:";
+const TAB_MOVE_UNGROUPED: &str = "move:-";
+const TAB_MOVE_NEW: &str = "move:new";
 const TAB_SHOW_HOST: &str = "show-host";
 const TAB_COPY_TITLE: &str = "copy-title";
 const TAB_CLOSE_OTHERS: &str = "close-others";
@@ -598,13 +756,24 @@ fn tab_menu(ui: &App, ctx: &Rc<AppCtx>, act: impl Fn(&dyn Fn(&mut Tabs) -> bool)
     let reconnect = Item::new(TAB_RECONNECT, "Reconnect").icon(icons.get_retry());
     let show_host = Item::new(TAB_SHOW_HOST, "Show host").icon(icons.get_server());
     let close_others = Item::new(TAB_CLOSE_OTHERS, "Close other tabs").icon(icons.get_close());
-    let items = vec![
+    let mut groups: Vec<Item> =
+        menu.groups.iter().map(|(g, name)| Item::new(&format!("{TAB_MOVE}{g}"), name).check(menu.group == Some(*g))).collect();
+    groups.push(Item::new(TAB_MOVE_UNGROUPED, "Ungrouped").check(menu.group.is_none()));
+    groups.push(Item::separator());
+    groups.push(Item::new(TAB_MOVE_NEW, "New group").icon(icons.get_plus()));
+    let mut items = vec![
         Item::new(TAB_DUPLICATE, "Duplicate session").icon(icons.get_tab_plus()),
         match menu.reconnect_blocked {
             Some(why) => reconnect.disabled(why),
             None => reconnect,
         },
         Item::new(TAB_RENAME, "Rename tab").icon(icons.get_rename()),
+        Item::new(TAB_PIN, if menu.pinned { "Unpin" } else { "Pin" }).icon(if menu.pinned { icons.get_pin_off() } else { icons.get_pin() }),
+    ];
+    if menu.custom {
+        items.push(Item::new(TAB_MOVE, "Move to group").icon(icons.get_folder()).submenu(groups));
+    }
+    items.extend([
         Item::separator(),
         match (&menu.host, menu.local) {
             (Some(_), _) => show_host,
@@ -615,7 +784,7 @@ fn tab_menu(ui: &App, ctx: &Rc<AppCtx>, act: impl Fn(&dyn Fn(&mut Tabs) -> bool)
         Item::separator(),
         if menu.others { close_others } else { close_others.disabled("only tab") },
         Item::new(TAB_CLOSE, "Close tab").icon(icons.get_close()),
-    ];
+    ]);
     let (weak, ctx, act) = (ui.as_weak(), ctx.clone(), Rc::new(act));
     overlay::show_context_menu(ui, x, y, items, move |pick| {
         let Some(ui) = weak.upgrade() else { return };
@@ -643,6 +812,32 @@ fn tab_menu(ui: &App, ctx: &Rc<AppCtx>, act: impl Fn(&dyn Fn(&mut Tabs) -> bool)
                 }
             }
             TAB_RENAME => ui.set_tab_renaming(id),
+            TAB_PIN => act(&|t| {
+                t.toggle_pin(id);
+                false
+            }),
+            TAB_MOVE_NEW => {
+                let group = ctx.tabs.try_borrow_mut().ok().map(|mut t| {
+                    let group = t.new_group("");
+                    t.move_to_group(id, Some(group));
+                    group
+                });
+                if let Some(group) = group {
+                    ui.global::<Terms>().set_renaming_group(group);
+                }
+            }
+            TAB_MOVE_UNGROUPED => act(&|t| {
+                t.move_to_group(id, None);
+                false
+            }),
+            pick if pick.starts_with(TAB_MOVE) => {
+                if let Ok(group) = pick[TAB_MOVE.len()..].parse::<GroupId>() {
+                    act(&|t| {
+                        t.move_to_group(id, Some(group));
+                        false
+                    });
+                }
+            }
             TAB_SHOW_HOST => {
                 if let Some(host) = &menu.host {
                     ui.set_settings_shown(false);

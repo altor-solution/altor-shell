@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "primitives.slint";
-import { Btn, Field, Hr, Note, Spinner } from "controls.slint";
+import { Btn, Field, Hr, Note, Spinner, DialogFooter } from "controls.slint";
 import { Ov } from "state.slint";
 
 // State of the vault gate: written by src/vault_ui.rs, read by the screens and the dialog below.
@@ -430,50 +430,54 @@ export component ChangePasswordDialog inherits FocusScope {
         return reject;
     }
     body := VerticalLayout {
-        spacing: 14px;
         VerticalLayout {
-            spacing: 4px;
-            Text { text: "Change master password"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
-            Text {
-                text: "Your hosts and keys stay as they are; only the password that opens the vault changes. It cannot be recovered.";
-                color: Theme.text-secondary;
-                font-size: Theme.font-md;
-                wrap: word-wrap;
-            }
-        }
-        old := SecretField {
-            label: "Current password";
-            enabled: !VaultUi.cp-busy;
-            text <=> VaultUi.cp-old;
-            edited => { VaultUi.cp-error = ""; }
-            accepted => { fresh.focus-input(); }
-            init => { self.focus-input(); }
-        }
-        fresh := SecretField {
-            label: "New password";
-            hint: "At least 8 characters.";
-            enabled: !VaultUi.cp-busy;
-            text <=> VaultUi.cp-new;
-            edited => { VaultUi.cp-error = ""; }
-            accepted => { again.focus-input(); }
-        }
-        VerticalLayout {
-            spacing: 6px;
-            again := SecretField {
-                label: "Confirm new password";
-                invalid: VaultUi.cp-error != "";
-                enabled: !VaultUi.cp-busy;
-                text <=> VaultUi.cp-confirm;
-                edited => { VaultUi.cp-error = ""; }
-                accepted => {
-                    if !VaultUi.cp-busy { VaultUi.change-password(VaultUi.cp-old, VaultUi.cp-new, VaultUi.cp-confirm); }
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 22px;
+            padding-bottom: 22px;
+            spacing: 14px;
+            VerticalLayout {
+                spacing: 4px;
+                Text { text: "Change master password"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
+                Text {
+                    text: "Your hosts and keys stay as they are; only the password that opens the vault changes. It cannot be recovered.";
+                    color: Theme.text-secondary;
+                    font-size: Theme.font-md;
+                    wrap: word-wrap;
                 }
             }
-            if VaultUi.cp-error != "": Text { text: VaultUi.cp-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+            old := SecretField {
+                label: "Current password";
+                enabled: !VaultUi.cp-busy;
+                text <=> VaultUi.cp-old;
+                edited => { VaultUi.cp-error = ""; }
+                accepted => { fresh.focus-input(); }
+                init => { self.focus-input(); }
+            }
+            fresh := SecretField {
+                label: "New password";
+                hint: "At least 8 characters.";
+                enabled: !VaultUi.cp-busy;
+                text <=> VaultUi.cp-new;
+                edited => { VaultUi.cp-error = ""; }
+                accepted => { again.focus-input(); }
+            }
+            VerticalLayout {
+                spacing: 6px;
+                again := SecretField {
+                    label: "Confirm new password";
+                    invalid: VaultUi.cp-error != "";
+                    enabled: !VaultUi.cp-busy;
+                    text <=> VaultUi.cp-confirm;
+                    edited => { VaultUi.cp-error = ""; }
+                    accepted => {
+                        if !VaultUi.cp-busy { VaultUi.change-password(VaultUi.cp-old, VaultUi.cp-new, VaultUi.cp-confirm); }
+                    }
+                }
+                if VaultUi.cp-error != "": Text { text: VaultUi.cp-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+            }
         }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
+        DialogFooter {
             if VaultUi.cp-busy: Rectangle {
                 width: 14px;
                 Spinner { y: (parent.height - self.height) / 2; }

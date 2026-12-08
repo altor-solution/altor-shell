@@ -15,10 +15,10 @@ use altor_shell_core::theme::{ThemeMode, TERMINAL_THEMES, font, terminal_theme};
 use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 use crate::overlay;
-use crate::term_view::{Action, Look, Os, shortcut};
+use crate::term_view::Look;
 use crate::text_raster::Fonts;
 use crate::vault_ui::{self, VaultCell};
-use crate::{App, MenuRow, Ov, Prefs, Shared, TabsPosition, ThemeChip, Tone, app_mode, apply_theme};
+use crate::{App, MenuRow, Ov, Prefs, Shared, ThemeChip, Tone, app_mode, apply_theme};
 
 /// Id of the font list in the shared select.
 const FONT_SELECT: &str = "font";
@@ -77,21 +77,9 @@ fn font_label(family: Option<&str>) -> String {
     }
 }
 
-/// Saves the tabs placement, shows it now and keeps the Settings tiles in step. Tab order and the active tab belong to
-/// the tab model, which this does not touch.
-fn set_tabs_position(ui: &App, store: &Store, position: settings::TabsPosition) {
-    store.update(|s| s.terminal_tabs_position = position);
-    ui.set_tabs_position(match position {
-        settings::TabsPosition::Top => TabsPosition::Top,
-        settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
-    });
-    ui.global::<Prefs>().set_tabs_sidebar(position == settings::TabsPosition::Sidebar);
-}
-
 /// Puts `s` on the page.
 fn show(ui: &App, s: &Settings) {
     let p = ui.global::<Prefs>();
-    p.set_tabs_sidebar(s.terminal_tabs_position == settings::TabsPosition::Sidebar);
     p.set_app_theme(theme_index(s.app_theme));
     p.set_font_family(font_label(s.font_family.as_deref()).into());
     p.set_font_size(s.clamped_font_size().round() as i32);
@@ -271,25 +259,6 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
         ssh.set_autoreconnect(store.snapshot().autoreconnect);
     }
 
-    p.on_tabs_sidebar_picked({
-        let (store, weak) = (store.clone(), ui.as_weak());
-        move |sidebar| {
-            let position = if sidebar { settings::TabsPosition::Sidebar } else { settings::TabsPosition::Top };
-            if let Some(ui) = weak.upgrade() {
-                set_tabs_position(&ui, &store, position);
-            }
-        }
-    });
-    // Title-bar button and Ctrl/Cmd+Shift+L take the same path as the Settings tiles.
-    ui.on_toggle_tabs_placement({
-        let (store, weak) = (store.clone(), ui.as_weak());
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                set_tabs_position(&ui, &store, store.snapshot().terminal_tabs_position.flipped());
-            }
-        }
-    });
-    ui.on_is_tabs_shortcut(|text, mods| shortcut(Os::CURRENT, &text, mods, false) == Action::ToggleTabsPlacement);
     // The sidebar folded or unfolded: shown again that way on the next start.
     ui.on_sidebar_toggled({
         let store = store.clone();
@@ -504,10 +473,6 @@ pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
     let s = store.snapshot();
     show(ui, &s);
     apply_app_theme(ui, s.app_theme);
-    ui.set_tabs_position(match s.terminal_tabs_position {
-        settings::TabsPosition::Top => TabsPosition::Top,
-        settings::TabsPosition::Sidebar => TabsPosition::Sidebar,
-    });
     ui.set_sidebar_visible(s.sidebar_visible);
     apply_look(shared, &s);
     if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {

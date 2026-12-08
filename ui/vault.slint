@@ -25,6 +25,8 @@ export global Nav {
     in property <string> vault-subline: "Local only";
     // Port-forward summary in the terminal status strip; empty hides it.
     in property <string> forward-status;
+    // The title bar's breadcrumb text for the page shown; the page writes it.
+    in-out property <string> crumb;
 }
 
 // The content area while the vault is shown: exactly one page, by Nav.page.

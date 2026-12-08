@@ -2,7 +2,7 @@
 //! tab views render (pills in the title bar, rows in the sidebar), so the two can never disagree.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
@@ -13,7 +13,7 @@ use altor_shell_core::term::{PtyEvent, Terminal};
 use slint::{Model, ModelRc, VecModel};
 
 use crate::term_view::{CMD, CTRL, Look, Os, SHIFT, TermView};
-use crate::{TabItem, TabsPosition, Tone};
+use crate::{TabItem, TermRow, Tone};
 use crate::text_raster::Fonts;
 
 pub type TabId = i32;
@@ -30,6 +30,28 @@ const RECONNECTED_NOTICE: &str = "--- reconnected ---";
 const REASON_MAX: usize = 200;
 /// How often the uptime on connected SSH rows is brought up to date.
 const UPTIME_REFRESH: Duration = Duration::from_secs(1);
+
+/// `TermRow.kind` values: a group head, a terminal, the line after a group's pinned terminals, an empty group's drop
+/// zone.
+pub const ROW_HEAD: i32 = 0;
+pub const ROW_TERM: i32 = 1;
+pub const ROW_DIVIDER: i32 = 2;
+pub const ROW_DROP: i32 = 3;
+/// `TermRow.icon-kind` of a group head: no icon (Ungrouped), a host group's hash, a custom group's folder.
+const ICON_NONE: i32 = 0;
+const ICON_HASH: i32 = 1;
+const ICON_FOLDER: i32 = 2;
+/// Row heights in the Terminals section, in logical pixels; a head includes the gap above it, a drop zone its margins.
+const HEAD_H: f32 = 34.0;
+const TERM_H: f32 = 44.0;
+const DIVIDER_H: f32 = 1.0;
+const DROP_H: f32 = 40.0;
+/// Tint of a group without one of its own (Local, Ungrouped); custom groups cycle through `CUSTOM_TINTS` tints.
+const NO_TINT: i32 = -1;
+const CUSTOM_TINTS: i32 = 4;
+/// Bucket keys of local shells (Group mode) and of terminals in no group.
+const LOCAL_BUCKET: &str = "local";
+const UNGROUPED_BUCKET: &str = "ungrouped";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -91,6 +113,12 @@ pub struct Reconnect {
 
 /// What the shown terminal's surface says about its connection.
 pub struct Link {
+    /// The shown tab's id as the context menu takes it; empty when no tab is shown.
+    pub id: String,
+    /// The name the tab goes by; empty hides the header.
+    pub title: String,
+    /// How the connection is doing: how long it has been up, or what is being done about it.
+    pub state: String,
     /// Colour of the status strip's dot.
     pub tone: Tone,
     /// The bar over the terminal; empty for none.
@@ -150,6 +178,40 @@ pub struct TabMenu {
     pub reconnect_blocked: Option<&'static str>,
     /// Other tabs are open.
     pub others: bool,
+    pub pinned: bool,
+    /// The sidebar lists terminals in the user's own groups, which "Move to group" offers.
+    pub custom: bool,
+    /// The custom group the tab is in; `None` for Ungrouped.
+    pub group: Option<GroupId>,
+    /// Every custom group, in creation order.
+    pub groups: Vec<(GroupId, String)>,
+}
+
+/// How the sidebar's Terminals section groups terminals: by their host's group, or in groups the user made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mode {
+    Group,
+    Custom,
+}
+
+pub type GroupId = i32;
+
+/// A group the user made for terminals. Lives for the session only.
+struct CustomGroup {
+    id: GroupId,
+    name: String,
+    tint: i32,
+}
+
+/// One group of the Terminals section as shown: its key, head and terminals (pinned first).
+struct Bucket {
+    key: String,
+    title: String,
+    tint: i32,
+    icon: i32,
+    /// The custom group behind it; `None` for the others.
+    group: Option<GroupId>,
+    ids: Vec<TabId>,
 }
 
 /// What the content area shows.
@@ -165,6 +227,10 @@ struct Drag {
     start: f32,
     grab: f32,
     moving: bool,
+    /// The pointer's last position, in the Terminals list (sidebar rows only).
+    y: f32,
+    /// The bucket under the pointer while dragging over the Terminals list.
+    over: Option<String>,
 }
 
 pub struct Tabs {
@@ -190,6 +256,19 @@ pub struct Tabs {
     /// `host_states` as last published, and whether it changed since `take_hosts_changed` was last called.
     host_states: RefCell<Vec<(HostId, TabStatus, usize)>>,
     hosts_changed: Cell<bool>,
+    /// The sidebar's Terminals section, row by row.
+    rows: Rc<VecModel<TermRow>>,
+    mode: Mode,
+    custom_groups: Vec<CustomGroup>,
+    next_group: GroupId,
+    /// The custom group of each terminal in one; the others are Ungrouped.
+    member: HashMap<TabId, GroupId>,
+    pinned: HashSet<TabId>,
+    folded: HashSet<(Mode, String)>,
+    /// Each saved host's group: key, name and tint. Hosts without a group are absent.
+    host_groups: HashMap<HostId, (String, String, i32)>,
+    /// The custom group the next terminal opened joins.
+    pending_group: Option<GroupId>,
 }
 
 impl Tabs {
@@ -212,7 +291,346 @@ impl Tabs {
             last_uptime: Instant::now(),
             host_states: RefCell::default(),
             hosts_changed: Cell::new(false),
+            rows: Rc::new(VecModel::default()),
+            mode: Mode::Group,
+            custom_groups: Vec::new(),
+            next_group: 1,
+            member: HashMap::new(),
+            pinned: HashSet::new(),
+            folded: HashSet::new(),
+            host_groups: HashMap::new(),
+            pending_group: None,
         }
+    }
+
+    /// The rows of the sidebar's Terminals section.
+    pub fn terms_model(&self) -> ModelRc<TermRow> {
+        ModelRc::from(self.rows.clone())
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.drag = None;
+        self.sync();
+    }
+
+    /// Every saved host's group (key, name, tint); a host missing from `groups` has none.
+    pub fn set_host_groups(&mut self, groups: HashMap<HostId, (String, String, i32)>) {
+        if self.host_groups != groups {
+            self.host_groups = groups;
+            self.sync();
+        }
+    }
+
+    /// Folds or unfolds the bucket `key` of the current mode.
+    pub fn toggle_fold(&mut self, key: &str) {
+        let entry = (self.mode, key.to_owned());
+        if !self.folded.remove(&entry) {
+            self.folded.insert(entry);
+        }
+        self.sync();
+    }
+
+    /// Folds every bucket shown when any is open, else unfolds them all.
+    pub fn fold_all(&mut self) {
+        let keys: Vec<String> = self.buckets(false).into_iter().map(|b| b.key).collect();
+        let fold = keys.iter().any(|k| !self.is_folded(k));
+        for key in keys {
+            let entry = (self.mode, key);
+            if fold {
+                self.folded.insert(entry);
+            } else {
+                self.folded.remove(&entry);
+            }
+        }
+        self.sync();
+    }
+
+    pub fn toggle_pin(&mut self, id: TabId) {
+        if !self.list.iter().any(|t| t.id == id) {
+            return;
+        }
+        if !self.pinned.remove(&id) {
+            self.pinned.insert(id);
+        }
+        self.sync();
+    }
+
+    /// Makes a custom group, last in order; an empty name reads "New group".
+    pub fn new_group(&mut self, name: &str) -> GroupId {
+        let id = self.next_group;
+        self.next_group += 1;
+        let name = clean_name(name).unwrap_or_else(|| "New group".into());
+        self.custom_groups.push(CustomGroup { id, name, tint: (id - 1) % CUSTOM_TINTS });
+        self.sync();
+        id
+    }
+
+    /// Renames a custom group; an empty name keeps the old one.
+    pub fn rename_group(&mut self, id: GroupId, name: &str) {
+        let (Some(group), Some(name)) = (self.custom_groups.iter_mut().find(|g| g.id == id), clean_name(name)) else { return };
+        group.name = name;
+        self.sync();
+    }
+
+    /// Deletes a custom group; its terminals go to Ungrouped.
+    pub fn delete_group(&mut self, id: GroupId) {
+        self.custom_groups.retain(|g| g.id != id);
+        self.member.retain(|_, g| *g != id);
+        self.folded.remove(&(Mode::Custom, custom_key(id)));
+        if self.pending_group == Some(id) {
+            self.pending_group = None;
+        }
+        self.sync();
+    }
+
+    /// Puts a terminal in custom group `group`, or in Ungrouped for `None`.
+    pub fn move_to_group(&mut self, id: TabId, group: Option<GroupId>) {
+        if !self.list.iter().any(|t| t.id == id) {
+            return;
+        }
+        match group.filter(|g| self.custom_groups.iter().any(|c| c.id == *g)) {
+            Some(g) => self.member.insert(id, g),
+            None => self.member.remove(&id),
+        };
+        self.sync();
+    }
+
+    /// The next terminal opened joins custom group `group` (a group head's "+").
+    pub fn set_pending_group(&mut self, group: Option<GroupId>) {
+        self.pending_group = group;
+    }
+
+    /// Height of the Terminals section's rows together.
+    pub fn list_height(&self) -> f32 {
+        self.rows.iter().last().map_or(0.0, |r| r.y + r.h)
+    }
+
+    /// The terminal being dragged in the Terminals section and the top of its row under the pointer.
+    pub fn drag_view(&self) -> Option<(TabId, f32)> {
+        self.drag.as_ref().filter(|d| d.moving && self.mode == Mode::Custom).map(|d| (d.id, d.y - d.grab))
+    }
+
+    /// Left press at `y` in the Terminals section; only a terminal row takes it.
+    pub fn press_row(&mut self, y: f32) {
+        let hit = self.rows.iter().find(|r| r.kind == ROW_TERM && y >= r.y && y < r.y + r.h);
+        if let Some(row) = hit {
+            self.drag = Some(Drag { id: row.id, start: y, grab: y - row.y, moving: false, y, over: None });
+        }
+    }
+
+    /// The pointer moved to `y` with the button held over the Terminals section. In Custom mode, past the drag threshold
+    /// the terminal moves to the group under the pointer, after every row there whose centre its own centre passed; an
+    /// empty group is only marked as the target until the drop. Group mode never drags. True when a group changed.
+    pub fn drag_rows_to(&mut self, y: f32) -> bool {
+        if self.mode != Mode::Custom {
+            return false;
+        }
+        let Some(drag) = self.drag.as_mut() else { return false };
+        drag.y = y;
+        if !drag.moving {
+            if (y - drag.start).abs() <= DRAG_START {
+                return false;
+            }
+            drag.moving = true;
+            // Ungrouped shows up as a target while dragging.
+            self.sync();
+        }
+        let changed = self.retarget(y);
+        self.sync();
+        changed
+    }
+
+    /// The bucket and slot under the pointer: the bucket whose rows span `y` (head to last row, unfolded), the slot by
+    /// the dragged row's centre against the other rows' centres. Pinned and unpinned terminals each keep to their side.
+    fn retarget(&mut self, y: f32) -> bool {
+        let Some(drag) = &self.drag else { return false };
+        let (id, grab) = (drag.id, drag.grab);
+        let rows: Vec<TermRow> = self.rows.iter().collect();
+        let buckets = self.buckets(true);
+        let target = buckets.iter().find(|b| {
+            let mut span = rows.iter().filter(|r| r.bucket == b.key.as_str());
+            let start = span.next().map(|r| r.y);
+            let end = span.last().map_or(start.map(|s| s + HEAD_H), |r| Some(r.y + r.h));
+            matches!((start, end), (Some(s), Some(e)) if y >= s && y < e) && !self.is_folded(&b.key)
+        });
+        let over = target.map(|b| b.key.clone());
+        if let Some(d) = &mut self.drag {
+            d.over = over;
+        }
+        let Some(target) = target else { return false };
+        let pinned = self.pinned.contains(&id);
+        let others: Vec<TabId> = target.ids.iter().copied().filter(|i| *i != id).collect();
+        let origin = buckets.iter().find(|b| b.ids.contains(&id)).map(|b| b.key.as_str());
+        if others.is_empty() {
+            // An empty group takes the terminal on the drop; its drop zone shows the target meanwhile.
+            return false;
+        }
+        let centre = y - grab + TERM_H / 2.0;
+        let centres = others.iter().filter_map(|o| rows.iter().find(|r| r.kind == ROW_TERM && r.id == *o)).map(|r| r.y + r.h / 2.0);
+        let pinned_n = others.iter().filter(|o| self.pinned.contains(o)).count();
+        let at = insertion_index(centre, centres);
+        let at = if pinned { at.min(pinned_n) } else { at.max(pinned_n) };
+        let now = target.ids.iter().position(|i| *i == id);
+        if origin == Some(target.key.as_str()) && now == Some(at) {
+            return false;
+        }
+        // The slot among the terminals on the same side of the pin line, which keep their order in the list.
+        let side: Vec<TabId> = others.iter().copied().filter(|o| self.pinned.contains(o) == pinned).collect();
+        let k = if pinned { at } else { at - pinned_n };
+        let group = target.group;
+        self.place(id, &side, k);
+        match group {
+            Some(g) => self.member.insert(id, g),
+            None => self.member.remove(&id),
+        };
+        true
+    }
+
+    /// Moves terminal `id` in the list to just before `side[k]`, or after the last of `side` when `k` is past it.
+    fn place(&mut self, id: TabId, side: &[TabId], k: usize) {
+        let Some(from) = self.list.iter().position(|t| t.id == id) else { return };
+        let tab = self.list.remove(from);
+        let pos = |list: &[Tab], t: TabId| list.iter().position(|x| x.id == t);
+        let to = match (side.get(k), side.last()) {
+            (Some(&next), _) => pos(&self.list, next),
+            (None, Some(&last)) => pos(&self.list, last).map(|i| i + 1),
+            (None, None) => None,
+        };
+        self.list.insert(to.unwrap_or(from.min(self.list.len())), tab);
+    }
+
+    fn is_folded(&self, key: &str) -> bool {
+        self.folded.contains(&(self.mode, key.to_owned()))
+    }
+
+    /// The Terminals section's buckets in the current mode, terminals pinned first. Custom mode lists Ungrouped last,
+    /// and only when it holds a terminal or `dragging`.
+    fn buckets(&self, dragging: bool) -> Vec<Bucket> {
+        let mut out: Vec<Bucket> = Vec::new();
+        match self.mode {
+            Mode::Group => {
+                for tab in &self.list {
+                    let (key, title, tint) = self.host_bucket(tab);
+                    match out.iter_mut().find(|b| b.key == key) {
+                        Some(b) => b.ids.push(tab.id),
+                        None => {
+                            let icon = if key == UNGROUPED_BUCKET { ICON_NONE } else { ICON_HASH };
+                            out.push(Bucket { key, title, tint, icon, group: None, ids: vec![tab.id] });
+                        }
+                    }
+                }
+            }
+            Mode::Custom => {
+                for g in &self.custom_groups {
+                    let ids = self.list.iter().filter(|t| self.member.get(&t.id) == Some(&g.id)).map(|t| t.id).collect();
+                    out.push(Bucket { key: custom_key(g.id), title: g.name.clone(), tint: g.tint, icon: ICON_FOLDER, group: Some(g.id), ids });
+                }
+                let loose: Vec<TabId> = self.list.iter().filter(|t| !self.member.contains_key(&t.id)).map(|t| t.id).collect();
+                if !loose.is_empty() || dragging {
+                    let (key, title) = (UNGROUPED_BUCKET.to_owned(), "Ungrouped".to_owned());
+                    out.push(Bucket { key, title, tint: NO_TINT, icon: ICON_NONE, group: None, ids: loose });
+                }
+            }
+        }
+        for b in &mut out {
+            // Stable: each side keeps the order it has in the list.
+            b.ids.sort_by_key(|i| !self.pinned.contains(i));
+        }
+        out
+    }
+
+    /// A terminal's Group-mode bucket: key, title and tint. Its saved host's group, "Local" for a local shell,
+    /// "Ungrouped" for the rest.
+    fn host_bucket(&self, tab: &Tab) -> (String, String, i32) {
+        let host = match &tab.kind {
+            Kind::Ssh(SshTab { conn_key: ConnKey::Host(h), .. }) => self.host_groups.get(h),
+            _ => None,
+        };
+        match (host, &tab.kind) {
+            (Some((key, name, tint)), _) => (format!("h:{key}"), name.clone(), *tint),
+            (None, Kind::Local) => (LOCAL_BUCKET.to_owned(), "Local".to_owned(), NO_TINT),
+            (None, _) => (UNGROUPED_BUCKET.to_owned(), "Ungrouped".to_owned(), NO_TINT),
+        }
+    }
+
+    /// Terminals in the order the sidebar shows them, folded groups' included: what Ctrl+1..9 count.
+    fn display_order(&self) -> Vec<TabId> {
+        self.buckets(false).into_iter().flat_map(|b| b.ids).collect()
+    }
+
+    /// The Terminals section's rows, laid out top to bottom.
+    fn layout(&self) -> Vec<TermRow> {
+        let dragging = self.drag.as_ref().is_some_and(|d| d.moving) && self.mode == Mode::Custom;
+        let over = self.drag.as_ref().and_then(|d| d.over.clone());
+        let dragged = self.drag.as_ref().and_then(|d| self.list.iter().find(|t| t.id == d.id)).map(|t| t.label(&self.shell).to_owned());
+        let order: HashMap<TabId, usize> = self.display_order().into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+        let mut rows = Vec::new();
+        let mut y = 0.0;
+        let mut push = |rows: &mut Vec<TermRow>, mut row: TermRow, h: f32| {
+            row.y = y;
+            row.h = h;
+            y += h;
+            rows.push(row);
+        };
+        for b in self.buckets(dragging) {
+            let folded = self.is_folded(&b.key);
+            let head = TermRow {
+                kind: ROW_HEAD,
+                id: b.group.unwrap_or(-1),
+                bucket: b.key.as_str().into(),
+                title: b.title.as_str().into(),
+                tint: b.tint,
+                count: b.ids.len() as i32,
+                folded,
+                icon_kind: b.icon,
+                ..Default::default()
+            };
+            push(&mut rows, head, HEAD_H);
+            let mut was_pinned = false;
+            for id in &b.ids {
+                let pinned = self.pinned.contains(id);
+                if folded && !pinned {
+                    break;
+                }
+                let Some(tab) = self.list.iter().find(|t| t.id == *id) else { continue };
+                if was_pinned && !pinned {
+                    push(&mut rows, TermRow { kind: ROW_DIVIDER, bucket: b.key.as_str().into(), ..Default::default() }, DIVIDER_H);
+                }
+                was_pinned = pinned;
+                let it = self.item(order.get(id).copied().unwrap_or(usize::MAX), tab);
+                let row = TermRow {
+                    kind: ROW_TERM,
+                    id: it.id,
+                    bucket: b.key.as_str().into(),
+                    title: it.title,
+                    sub: it.sub,
+                    monogram: it.monogram,
+                    tint: it.tint,
+                    local: it.local,
+                    status: it.status,
+                    active: it.active,
+                    pinned,
+                    shortcut: it.shortcut,
+                    ..Default::default()
+                };
+                push(&mut rows, row, TERM_H);
+            }
+            if b.ids.is_empty() && !folded {
+                let target = dragging && over.as_deref() == Some(b.key.as_str());
+                let title = match (&dragged, target) {
+                    (Some(name), true) => format!("Drop to move {name} here"),
+                    _ => "Drag terminals here".to_owned(),
+                };
+                let drop = TermRow { kind: ROW_DROP, id: b.group.unwrap_or(-1), bucket: b.key.as_str().into(), title: title.into(), drop_target: target, ..Default::default() };
+                push(&mut rows, drop, DROP_H);
+            }
+        }
+        rows
     }
 
     /// The rows both tab views show, in tab order.
@@ -326,6 +744,16 @@ impl Tabs {
         self.open(view)
     }
 
+    /// Screenshot harness only: puts tab `id` in `status` without a network, so SSH rows can show a state a real
+    /// connection would reach.
+    #[cfg(debug_assertions)]
+    pub fn set_status_for_harness(&mut self, id: TabId, status: Status) {
+        if let Some(tab) = self.list.iter_mut().find(|t| t.id == id) {
+            tab.status = status;
+            self.sync();
+        }
+    }
+
     /// Adds a tab for `view` at the end and shows it.
     pub fn open(&mut self, view: TermView) -> TabId {
         let title = self.shell.clone();
@@ -369,6 +797,11 @@ impl Tabs {
             view.resize(w, h, scale);
         }
         self.list.push(Tab { id, title, custom_title: None, kind, status });
+        if let Some(group) = self.pending_group.take()
+            && self.custom_groups.iter().any(|g| g.id == group)
+        {
+            self.member.insert(id, group);
+        }
         self.views.insert(id, view);
         self.activate(Active::Tab(id));
         self.sync();
@@ -401,10 +834,11 @@ impl Tabs {
         true
     }
 
-    /// Shows the `n`th tab (0-based, in tab order); false when there is none or it was already shown.
+    /// Shows the `n`th tab (0-based, in the order the sidebar shows them); false when there is none or it was already
+    /// shown.
     pub fn activate_nth(&mut self, n: usize) -> bool {
-        match self.list.get(n) {
-            Some(tab) => self.activate(Active::Tab(tab.id)),
+        match self.display_order().get(n) {
+            Some(&id) => self.activate(Active::Tab(id)),
             None => false,
         }
     }
@@ -414,6 +848,13 @@ impl Tabs {
     pub fn close(&mut self, id: TabId) -> bool {
         let Some(at) = self.list.iter().position(|t| t.id == id) else { return false };
         let tab = self.list.remove(at);
+        self.member.remove(&id);
+        self.pinned.remove(&id);
+        // A host group left without terminals is gone from the list; it comes back unfolded.
+        let key = self.host_bucket(&tab).0;
+        if !self.list.iter().any(|t| self.host_bucket(t).0 == key) {
+            self.folded.remove(&(Mode::Group, key));
+        }
         if let Kind::Ssh(ssh) = tab.kind {
             self.released.push((ssh.conn_key, id, ssh.lease_gen));
         }
@@ -440,9 +881,7 @@ impl Tabs {
     /// Renames a tab; an empty name goes back to the program's own title.
     pub fn rename(&mut self, id: TabId, name: &str) {
         let Some(tab) = self.list.iter_mut().find(|t| t.id == id) else { return };
-        let name: String = name.chars().filter(|c| !c.is_control()).take(TITLE_MAX).collect();
-        let name = name.trim();
-        tab.custom_title = (!name.is_empty()).then(|| name.to_string());
+        tab.custom_title = clean_name(name);
         self.sync();
     }
 
@@ -635,16 +1074,29 @@ impl Tabs {
             Active::Tab(id) => self.list.iter().find(|t| t.id == id),
             Active::Vault => None,
         };
-        let Some(tab) = tab else { return Link { tone: Tone::Ok, notice: String::new(), can_reconnect: false } };
+        let Some(tab) = tab else {
+            return Link { id: String::new(), title: String::new(), state: String::new(), tone: Tone::Ok, notice: String::new(), can_reconnect: false };
+        };
         let tone = tone(tab.status);
-        let Kind::Ssh(ssh) = &tab.kind else { return Link { tone, notice: String::new(), can_reconnect: false } };
+        let id = tab.id.to_string();
+        let title = tab.label(&self.shell).to_string();
+        let Kind::Ssh(ssh) = &tab.kind else {
+            let state = format!("Local · {}", self.shell);
+            return Link { id, title, state, tone, notice: String::new(), can_reconnect: false };
+        };
         let reason = ssh.loss.as_ref().map_or("", |l| l.reason.as_str());
+        let state = header_state(ssh, tab.status);
         match tab.status {
-            Status::Disconnected => Link { tone, notice: format!("Disconnected: {reason}"), can_reconnect: true },
-            Status::Reconnecting => {
-                Link { tone, notice: format!("{} · {reason}", reconnecting_text(ssh)), can_reconnect: ssh.retry_at.is_some() }
-            }
-            _ => Link { tone, notice: String::new(), can_reconnect: false },
+            Status::Disconnected => Link { id, title, state, tone, notice: format!("Disconnected: {reason}"), can_reconnect: true },
+            Status::Reconnecting => Link {
+                id,
+                title,
+                state,
+                tone,
+                notice: format!("{} · {reason}", reconnecting_text(ssh)),
+                can_reconnect: ssh.retry_at.is_some(),
+            },
+            _ => Link { id, title, state, tone, notice: String::new(), can_reconnect: false },
         }
     }
 
@@ -692,7 +1144,17 @@ impl Tabs {
                 (host, reconnect_blocker(tab.status, ssh))
             }
         };
-        Some(TabMenu { label: tab.label(&self.shell).to_string(), local: tab.kind == Kind::Local, host, reconnect_blocked, others: self.list.len() > 1 })
+        Some(TabMenu {
+            label: tab.label(&self.shell).to_string(),
+            local: tab.kind == Kind::Local,
+            host,
+            reconnect_blocked,
+            others: self.list.len() > 1,
+            pinned: self.pinned.contains(&id),
+            custom: self.mode == Mode::Custom,
+            group: self.member.get(&id).copied(),
+            groups: self.custom_groups.iter().map(|g| (g.id, g.name.clone())).collect(),
+        })
     }
 
     /// What opening another tab like SSH tab `id` takes: its connection, target, label, badge and how it signs in.
@@ -738,11 +1200,15 @@ impl Tabs {
         };
         match tab.map(|t| &t.kind) {
             Some(Kind::Ssh(ssh)) => {
-                let t = &ssh.target;
-                let address = format!("{}@{}:{}", t.user, host_for_address(&t.host), t.port);
+                let auth = match &ssh.signin {
+                    Signin::Password => "password".to_string(),
+                    Signin::KeyboardInteractive => "keyboard-interactive".to_string(),
+                    Signin::KeyFile(path) => format!("key {}", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())),
+                    Signin::SavedKey(_) => "saved key".to_string(),
+                };
                 match &ssh.key_type {
-                    Some(key_type) => format!("{address} · {key_type}"),
-                    None => address,
+                    Some(key_type) => format!("SSH · {auth} · {key_type}"),
+                    None => format!("SSH · {auth}"),
                 }
             }
             _ => format!("Local · {}", self.shell),
@@ -757,7 +1223,7 @@ impl Tabs {
     /// Left press on a tab at `pos` (along the view's axis, in the same space as the extents).
     pub fn press(&mut self, id: TabId, pos: f32) {
         let start = self.extents.get(&id).map_or(pos, |e| e.0);
-        self.drag = Some(Drag { id, start: pos, grab: pos - start, moving: false });
+        self.drag = Some(Drag { id, start: pos, grab: pos - start, moving: false, y: pos, over: None });
     }
 
     /// The pointer moved with the button held. Past the drag threshold the pressed tab moves to where its centre now
@@ -784,19 +1250,35 @@ impl Tabs {
         true
     }
 
-    /// The button went up. A press that never became a drag shows its tab; true when what is shown changed.
+    /// The button went up. A press that never became a drag shows its tab; a drag over an empty custom group (or an
+    /// empty Ungrouped) drops the terminal into it. True when what is shown changed.
     pub fn release(&mut self) -> bool {
         match self.drag.take() {
             Some(drag) if !drag.moving => self.activate(Active::Tab(drag.id)),
-            _ => false,
+            Some(Drag { id, over: Some(over), .. }) if self.mode == Mode::Custom => {
+                let group = self.custom_groups.iter().find(|g| custom_key(g.id) == over).map(|g| g.id);
+                if over == UNGROUPED_BUCKET || group.is_some() {
+                    self.move_to_group(id, group);
+                } else {
+                    self.sync();
+                }
+                false
+            }
+            Some(_) => {
+                self.sync();
+                false
+            }
+            None => false,
         }
     }
 
-    /// Brings the model in line with the tabs. Rows are updated in place so a row being dragged keeps its pointer
+    /// Brings the models in line with the tabs. Rows are updated in place so a row being dragged keeps its pointer
     /// grab while the order changes under it.
     fn sync(&self) {
+        let order: HashMap<TabId, usize> = self.display_order().into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+        update_in_place(&self.rows, self.layout());
         for (i, tab) in self.list.iter().enumerate() {
-            let item = self.item(i, tab);
+            let item = self.item(order.get(&tab.id).copied().unwrap_or(usize::MAX), tab);
             if i >= self.model.row_count() {
                 self.model.push(item);
             } else if self.model.row_data(i).as_ref() != Some(&item) {
@@ -826,8 +1308,11 @@ impl Tabs {
         };
         let status = tone(tab.status);
         let title = tab.label(&self.shell);
-        // What the program titled itself goes on the second line while the tab is up, unless it only repeats the name.
-        let sub = if tab.status == Status::Running && !tab.title.is_empty() && tab.title != title { tab.title.clone() } else { sub };
+        // What the program titled itself goes on the second line while the tab is up, unless it only repeats the name
+        // or, for a local shell, is the shell's own executable path (the console's default title).
+        let own_path = tab.kind == Kind::Local
+            && Path::new(&tab.title).file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(&self.shell));
+        let sub = if tab.status == Status::Running && !tab.title.is_empty() && tab.title != title && !own_path { tab.title.clone() } else { sub };
         TabItem {
             id: tab.id,
             title: title.into(),
@@ -843,14 +1328,6 @@ impl Tabs {
     }
 }
 
-/// Whether the vertical sidebar shows; `unfolded` is the title-bar sidebar toggle. With the terminals listed in the
-/// sidebar it shows until folded away. With them on top it belongs to the Vault tab: it shows only while that tab (or
-/// Settings, which it opens) is selected, and a selected terminal fills the window. Asked with `unfolded` true, the
-/// answer is whether the toggle has anything to fold.
-pub fn sidebar_shown(position: TabsPosition, vault_selected: bool, unfolded: bool) -> bool {
-    unfolded && (position == TabsPosition::Sidebar || vault_selected)
-}
-
 /// Whether a key press folds or unfolds the sidebar: Cmd+B on macOS, Ctrl+Shift+B elsewhere. Plain Ctrl+B stays the
 /// shell's (tmux's default prefix, readline's cursor-left), as Ctrl+Shift+C/V leave Ctrl+C/V to it.
 pub fn is_sidebar_shortcut(os: Os, text: &str, mods: i32) -> bool {
@@ -858,6 +1335,33 @@ pub fn is_sidebar_shortcut(os: Os, text: &str, mods: i32) -> bool {
     let is_b = matches!(text.chars().next(), Some('b' | 'B' | '\u{2}'));
     let wanted = if os == Os::Mac { CMD } else { CTRL | SHIFT };
     is_b && mods & (CMD | CTRL | SHIFT) == wanted
+}
+
+/// The Terminals section's bucket key of custom group `id`.
+fn custom_key(id: GroupId) -> String {
+    format!("c:{id}")
+}
+
+/// A user-typed group name without control characters, trimmed and capped; `None` when nothing is left.
+fn clean_name(name: &str) -> Option<String> {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(TITLE_MAX).collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Makes `model` hold `rows`, setting only the rows that differ.
+fn update_in_place<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    let n = rows.len();
+    for (i, row) in rows.into_iter().enumerate() {
+        if i >= model.row_count() {
+            model.push(row);
+        } else if model.row_data(i).as_ref() != Some(&row) {
+            model.set_row_data(i, row);
+        }
+    }
+    while model.row_count() > n {
+        model.remove(model.row_count() - 1);
+    }
 }
 
 /// Where a dragged tab lands among the others: after every one whose centre lies before the dragged tab's centre.
@@ -942,6 +1446,25 @@ fn ssh_sub(ssh: &SshTab, status: Status) -> String {
 /// An IPv6 address in brackets, so that a port can follow it.
 fn host_for_address(host: &str) -> String {
     if host.contains(':') { format!("[{host}]") } else { host.to_string() }
+}
+
+/// The header's line for an SSH tab: how long the shell has been open, or what the lost connection is doing.
+fn header_state(ssh: &SshTab, status: Status) -> String {
+    match status {
+        Status::Connecting => "Connecting".to_string(),
+        Status::Failed => "Connection failed".to_string(),
+        Status::Disconnected => "Disconnected".to_string(),
+        Status::Reconnecting => reconnecting_text(ssh),
+        Status::Exited => "Shell ended".to_string(),
+        Status::Running => match ssh.connected_at.map(|since| since.elapsed()) {
+            None => "Connected".to_string(),
+            Some(open) => match open.as_secs() / 60 {
+                0 => "Connected".to_string(),
+                mins @ 1..60 => format!("Connected {mins} min"),
+                _ => format!("Connected {}", uptime(open)),
+            },
+        },
+    }
 }
 
 /// Coarse uptime: "<1m", "12m", "3h 4m", "2d 5h".
@@ -1086,6 +1609,21 @@ mod tests {
     }
 
     #[test]
+    fn a_local_tab_titled_with_its_own_shell_path_shows_local_and_the_shell_underneath() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let (view, _sent, tx) = view_on_wire();
+        let id = tabs.open(view);
+        let shell = tabs.shell.clone();
+        let path = format!("\x1b]0;C:\\Program Files\\Shells\\{shell}.EXE\x07");
+        tx.send(PtyEvent::Data(path.into_bytes())).unwrap();
+        tabs.pump_all();
+        assert_eq!(sub(&tabs, id), format!("Local · {shell}"), "the console's default title is not news");
+        tx.send(PtyEvent::Data(b"\x1b]0;htop\x07".to_vec())).unwrap();
+        tabs.pump_all();
+        assert_eq!(sub(&tabs, id), "htop", "a program's own title still shows");
+    }
+
+    #[test]
     fn an_ssh_tab_goes_by_its_host_label_and_shows_the_remote_title_underneath() {
         let mut tabs = Tabs::new(Fonts::load(None), false);
         let id = ssh_tab(&mut tabs, 1);
@@ -1132,21 +1670,6 @@ mod tests {
         assert!(!tabs.release());
         assert!(tabs.activate_nth(0));
         assert_eq!(tabs.active(), Active::Tab(ids[2]), "Ctrl+1 is the first terminal, not the Vault tab");
-    }
-
-    #[test]
-    fn with_terminals_in_the_sidebar_it_shows_whatever_is_selected_until_folded_away() {
-        for vault_selected in [true, false] {
-            assert!(sidebar_shown(TabsPosition::Sidebar, vault_selected, true));
-            assert!(!sidebar_shown(TabsPosition::Sidebar, vault_selected, false));
-        }
-    }
-
-    #[test]
-    fn with_terminals_on_top_the_sidebar_shows_only_on_the_vault_tab_and_a_terminal_fills_the_window() {
-        assert!(sidebar_shown(TabsPosition::Top, true, true), "Vault tab selected");
-        assert!(!sidebar_shown(TabsPosition::Top, true, false), "Vault tab selected, sidebar folded away");
-        assert!(!sidebar_shown(TabsPosition::Top, false, true), "a terminal selected: the toggle has nothing to fold");
     }
 
     #[test]
@@ -1398,8 +1921,15 @@ mod tests {
         let id = ssh_tab(&mut tabs, 1);
         assert!(tabs.active_link().notice.is_empty());
         let now = Instant::now();
+        if let Some(Kind::Ssh(ssh)) = tabs.list.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+            ssh.connected_at = now.checked_sub(Duration::from_secs(11 * 60 + 5));
+        }
+        let up = tabs.active_link();
+        assert_eq!(up.title, "h");
+        assert_eq!(up.state, "Connected 11 min");
         tabs.ssh_lost(&key(), 1, "keepalive timed out\u{1b}[2J", LostKind::Network, false, now);
         let link = tabs.active_link();
+        assert_eq!(link.state, "Disconnected");
         assert_eq!(link.notice, "Disconnected: keepalive timed out[2J");
         assert!(link.can_reconnect);
         assert!(matches!(link.tone, Tone::Danger));
@@ -1421,5 +1951,199 @@ mod tests {
         assert_eq!(running, [false, true]);
         assert!(tabs.activate_nth(0));
         assert_eq!(tabs.model().row_count(), 2);
+    }
+
+    /// The Terminals section as text: `# name` per group head (`# name +` when folded), a terminal's title (`*` when
+    /// pinned), `---` for the divider after the pinned rows, `[drop]` for an empty group (`[drop*]` while targeted).
+    fn shape(tabs: &Tabs) -> Vec<String> {
+        tabs.terms_model()
+            .iter()
+            .map(|r| match r.kind {
+                ROW_HEAD if r.folded => format!("# {} +", r.title),
+                ROW_HEAD => format!("# {}", r.title),
+                ROW_TERM if r.pinned => format!("{}*", r.title),
+                ROW_TERM => r.title.to_string(),
+                ROW_DIVIDER => "---".into(),
+                _ if r.drop_target => "[drop*]".into(),
+                _ => "[drop]".into(),
+            })
+            .collect()
+    }
+
+    /// Where the row titled `title` starts in the list, and its height.
+    fn row_at(tabs: &Tabs, title: &str) -> (f32, f32) {
+        let r = tabs.terms_model().iter().find(|r| r.title == title).unwrap();
+        (r.y, r.h)
+    }
+
+    /// The local shell `name`, opened after whatever is open.
+    fn local(tabs: &mut Tabs, name: &str) -> TabId {
+        let id = tabs.open(view_on_wire().0);
+        tabs.rename(id, name);
+        id
+    }
+
+    /// A tab on saved host `host`, named after it.
+    fn on_host(tabs: &mut Tabs, host: &str) -> TabId {
+        let target = Target { host: "h".into(), port: 22, user: "u".into() };
+        tabs.open_ssh(ConnKey::Host(host.into()), target, host, None, Signin::Password)
+    }
+
+    /// Saved hosts `web` and `db` in group Production, `pi` in Home lab, `nas` without a group.
+    fn host_groups(tabs: &mut Tabs) {
+        let groups = [("web", "prod", "Production", 2), ("db", "prod", "Production", 2), ("pi", "lab", "Home lab", 1)];
+        tabs.set_host_groups(groups.into_iter().map(|(h, k, n, t)| (h.to_owned(), (k.to_owned(), n.to_owned(), t))).collect());
+    }
+
+    /// Custom mode with groups A [a1, a2] and B [b1], each terminal a local shell.
+    fn custom_ab() -> (Tabs, [TabId; 3], [GroupId; 2]) {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        tabs.set_mode(Mode::Custom);
+        let (ga, gb) = (tabs.new_group("A"), tabs.new_group("B"));
+        let ids = ["a1", "a2", "b1"].map(|n| local(&mut tabs, n));
+        tabs.move_to_group(ids[0], Some(ga));
+        tabs.move_to_group(ids[1], Some(ga));
+        tabs.move_to_group(ids[2], Some(gb));
+        (tabs, ids, [ga, gb])
+    }
+
+    #[test]
+    fn a_pinned_terminal_sorts_first_within_its_own_group() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        host_groups(&mut tabs);
+        local(&mut tabs, "pwsh");
+        on_host(&mut tabs, "web");
+        let db = on_host(&mut tabs, "db");
+        assert_eq!(shape(&tabs), ["# Local", "pwsh", "# Production", "web", "db"]);
+        tabs.toggle_pin(db);
+        assert_eq!(shape(&tabs), ["# Local", "pwsh", "# Production", "db*", "---", "web"]);
+        tabs.toggle_pin(db);
+        assert_eq!(shape(&tabs), ["# Local", "pwsh", "# Production", "web", "db"], "unpinned goes back to its place");
+    }
+
+    #[test]
+    fn a_folded_group_still_lists_its_pinned_terminals() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        host_groups(&mut tabs);
+        on_host(&mut tabs, "web");
+        let db = on_host(&mut tabs, "db");
+        tabs.toggle_pin(db);
+        let bucket = tabs.terms_model().row_data(0).unwrap().bucket.to_string();
+        tabs.toggle_fold(&bucket);
+        assert_eq!(shape(&tabs), ["# Production +", "db*"]);
+        tabs.toggle_fold(&bucket);
+        assert_eq!(shape(&tabs), ["# Production", "db*", "---", "web"]);
+        // Fold-all folds while any group is open, and opens them all once every one is folded.
+        local(&mut tabs, "pwsh");
+        tabs.fold_all();
+        assert_eq!(shape(&tabs), ["# Production +", "db*", "# Local +"]);
+        tabs.fold_all();
+        assert_eq!(shape(&tabs), ["# Production", "db*", "---", "web", "# Local", "pwsh"]);
+    }
+
+    #[test]
+    fn dropping_a_terminal_on_another_custom_group_moves_it_there_and_keeps_the_order() {
+        let (mut tabs, _, _) = custom_ab();
+        assert_eq!(shape(&tabs), ["# A", "a1", "a2", "# B", "b1"]);
+        let (top, _) = row_at(&tabs, "a1");
+        let (b1_top, b1_h) = row_at(&tabs, "b1");
+        tabs.press_row(top + 5.0);
+        // The grabbed row's centre goes past b1's centre.
+        assert!(tabs.drag_rows_to(b1_top + b1_h - 2.0));
+        assert!(!tabs.release(), "a drop does not change the shown tab");
+        assert_eq!(shape(&tabs), ["# A", "a2", "# B", "b1", "a1"]);
+    }
+
+    #[test]
+    fn dropping_on_an_empty_custom_group_moves_the_terminal_into_it() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        tabs.set_mode(Mode::Custom);
+        let (ga, _) = (tabs.new_group("A"), tabs.new_group("B"));
+        let a1 = local(&mut tabs, "a1");
+        tabs.move_to_group(a1, Some(ga));
+        assert_eq!(shape(&tabs), ["# A", "a1", "# B", "[drop]"]);
+        let (top, _) = row_at(&tabs, "a1");
+        let drop = tabs.terms_model().iter().find(|r| r.kind == ROW_DROP).map(|r| r.y + r.h / 2.0).unwrap();
+        tabs.press_row(top + 5.0);
+        tabs.drag_rows_to(drop);
+        assert!(shape(&tabs).contains(&"[drop*]".to_string()), "the empty group lights up as the target");
+        tabs.release();
+        assert_eq!(shape(&tabs), ["# A", "[drop]", "# B", "a1"]);
+    }
+
+    #[test]
+    fn group_mode_ignores_drag_and_buckets_by_host_group() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        host_groups(&mut tabs);
+        let web = on_host(&mut tabs, "web");
+        local(&mut tabs, "pwsh");
+        on_host(&mut tabs, "nas");
+        ssh_tab(&mut tabs, 1);
+        on_host(&mut tabs, "pi");
+        assert_eq!(shape(&tabs), ["# Production", "web", "# Local", "pwsh", "# Ungrouped", "nas", "h", "# Home lab", "pi"]);
+        let before = shape(&tabs);
+        let (top, _) = row_at(&tabs, "web");
+        tabs.press_row(top + 5.0);
+        assert!(!tabs.drag_rows_to(top + 400.0));
+        assert!(tabs.release(), "the press still shows the tab it landed on");
+        assert_eq!(tabs.active(), Active::Tab(web));
+        assert_eq!(shape(&tabs), before, "nothing moved");
+    }
+
+    #[test]
+    fn closing_a_terminal_removes_it_from_its_custom_group() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        tabs.set_mode(Mode::Custom);
+        let ga = tabs.new_group("A");
+        let a1 = local(&mut tabs, "a1");
+        tabs.move_to_group(a1, Some(ga));
+        tabs.toggle_pin(a1);
+        tabs.close(a1);
+        assert_eq!(shape(&tabs), ["# A", "[drop]"]);
+        tabs.set_mode(Mode::Group);
+        tabs.set_mode(Mode::Custom);
+        assert_eq!(shape(&tabs), ["# A", "[drop]"], "the closed terminal does not come back");
+        local(&mut tabs, "later");
+        assert_eq!(shape(&tabs), ["# A", "[drop]", "# Ungrouped", "later"], "a new terminal starts ungrouped and unpinned");
+    }
+
+    #[test]
+    fn a_terminal_opened_from_a_groups_plus_joins_that_group() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        tabs.set_mode(Mode::Custom);
+        let ga = tabs.new_group("A");
+        tabs.set_pending_group(Some(ga));
+        local(&mut tabs, "a1");
+        local(&mut tabs, "loose");
+        assert_eq!(shape(&tabs), ["# A", "a1", "# Ungrouped", "loose"], "only the next terminal joins");
+    }
+
+    #[test]
+    fn ctrl_n_follows_the_order_the_sidebar_shows() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        host_groups(&mut tabs);
+        local(&mut tabs, "pwsh");
+        on_host(&mut tabs, "web");
+        let db = on_host(&mut tabs, "db");
+        tabs.toggle_pin(db);
+        let hints: Vec<(String, String)> =
+            tabs.terms_model().iter().filter(|r| r.kind == ROW_TERM).map(|r| (r.title.to_string(), r.shortcut.to_string())).collect();
+        assert_eq!(hints, [("pwsh".into(), "Ctrl+1".into()), ("db".into(), "Ctrl+2".into()), ("web".into(), "Ctrl+3".into())]);
+        assert!(tabs.activate_nth(2));
+        assert!(tabs.activate_nth(1));
+        assert_eq!(tabs.active(), Active::Tab(db), "the second row shown, though third in opening order");
+        // A folded group's rows keep their numbers.
+        tabs.toggle_fold("local");
+        assert!(tabs.activate_nth(0));
+        assert!(matches!(tabs.active(), Active::Tab(id) if id != db));
+        assert!(tabs.activate_nth(1));
+        assert_eq!(tabs.active(), Active::Tab(db));
+    }
+
+    #[test]
+    fn deleting_a_custom_group_sends_its_terminals_to_ungrouped() {
+        let (mut tabs, _, [ga, _]) = custom_ab();
+        tabs.delete_group(ga);
+        assert_eq!(shape(&tabs), ["# B", "b1", "# Ungrouped", "a1", "a2"]);
     }
 }

@@ -14,25 +14,6 @@ pub const FONT_SIZE_MAX: f32 = 32.0;
 pub const FONT_SIZE_DEFAULT: f32 = 13.0;
 pub const DEFAULT_TERMINAL_THEME: &str = "Altor Dark";
 
-/// Where the terminals are listed: in the title bar or in the sidebar.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TabsPosition {
-    Top,
-    #[default]
-    Sidebar,
-}
-
-impl TabsPosition {
-    /// The other placement.
-    pub fn flipped(self) -> Self {
-        match self {
-            TabsPosition::Top => TabsPosition::Sidebar,
-            TabsPosition::Sidebar => TabsPosition::Top,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppTheme {
@@ -58,7 +39,6 @@ macro_rules! lenient_enum {
     };
 }
 
-lenient_enum!(TabsPosition { "top" => Top, "sidebar" => Sidebar });
 lenient_enum!(AppTheme { "dark" => Dark, "light" => Light, "system" => System });
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,7 +51,6 @@ pub struct Settings {
     pub select_to_copy: bool,
     pub right_click_paste: bool,
     pub confirm_multiline_paste: bool,
-    pub terminal_tabs_position: TabsPosition,
     pub app_theme: AppTheme,
     /// macOS only: Option sends Alt (Esc prefix) instead of composing characters.
     pub option_as_alt: bool,
@@ -93,7 +72,6 @@ impl Default for Settings {
             select_to_copy: true,
             right_click_paste: true,
             confirm_multiline_paste: true,
-            terminal_tabs_position: TabsPosition::default(),
             app_theme: AppTheme::default(),
             option_as_alt: true,
             autoreconnect: false,
@@ -225,16 +203,9 @@ mod tests {
         assert_eq!(s.font_size, 18.0);
         assert_eq!(s.terminal_theme, "Altor Light");
         assert!(!s.select_to_copy);
-        assert_eq!(s.terminal_tabs_position, TabsPosition::Sidebar);
         assert_eq!(s.app_theme, AppTheme::Dark);
         assert!(s.option_as_alt);
         assert!(s.right_click_paste && s.confirm_multiline_paste);
-    }
-
-    #[test]
-    fn flipping_the_tabs_placement_switches_between_sidebar_and_top() {
-        assert_eq!(TabsPosition::Sidebar.flipped(), TabsPosition::Top);
-        assert_eq!(TabsPosition::Top.flipped(), TabsPosition::Sidebar);
     }
 
     #[test]
@@ -248,7 +219,6 @@ mod tests {
             select_to_copy: false,
             right_click_paste: false,
             confirm_multiline_paste: false,
-            terminal_tabs_position: TabsPosition::Top,
             app_theme: AppTheme::Light,
             option_as_alt: false,
             autoreconnect: true,
@@ -259,15 +229,24 @@ mod tests {
         assert_eq!(load(&path), s);
         assert!(!dir.path().join("nested").join("settings.json.tmp").exists());
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(r#""terminal_tabs_position": "top""#) && text.contains(r#""app_theme": "light""#));
+        assert!(text.contains(r#""app_theme": "light""#) && !text.contains("terminal_tabs_position"));
     }
 
     #[test]
-    fn the_default_placement_is_the_sidebar_and_an_explicit_top_is_kept() {
-        assert_eq!(Settings::default().terminal_tabs_position, TabsPosition::Sidebar);
+    fn an_old_settings_file_with_the_tabs_position_key_still_loads_every_other_setting() {
         let dir = tempfile::tempdir().unwrap();
-        let path = file(&dir, r#"{"terminal_tabs_position": "top"}"#);
-        assert_eq!(load(&path).terminal_tabs_position, TabsPosition::Top);
+        for value in ["top", "bottom"] {
+            let text = format!(
+                r#"{{"terminal_tabs_position":"{value}","app_theme":"light","font_size":20,"sidebar_visible":false}}"#
+            );
+            let path = file(&dir, &text);
+            let s = load(&path);
+            assert_eq!(s.app_theme, AppTheme::Light);
+            assert_eq!(s.font_size, 20.0);
+            assert!(!s.sidebar_visible);
+            assert!(path.exists());
+            assert!(!dir.path().join("settings.json.bak").exists());
+        }
     }
 
     #[test]
@@ -281,9 +260,8 @@ mod tests {
     #[test]
     fn unknown_enum_values_default_only_their_own_field() {
         let dir = tempfile::tempdir().unwrap();
-        let path = file(&dir, r#"{"terminal_tabs_position": "bottom", "app_theme": "sepia", "font_size": 20, "option_as_alt": false}"#);
+        let path = file(&dir, r#"{"app_theme": "sepia", "font_size": 20, "option_as_alt": false}"#);
         let s = load(&path);
-        assert_eq!(s.terminal_tabs_position, TabsPosition::Sidebar);
         assert_eq!(s.app_theme, AppTheme::Dark);
         assert_eq!(s.font_size, 20.0);
         assert!(!s.option_as_alt);
@@ -366,12 +344,12 @@ mod vault_tests {
     fn settings_saved_while_unlocked_reload_from_the_vault() {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = new_vault(&dir);
-        let s = Settings { font_size: 400.0, terminal_tabs_position: TabsPosition::Top, ..Settings::default() };
+        let s = Settings { font_size: 400.0, sidebar_visible: false, ..Settings::default() };
         save_to_vault(&mut vault, &s).unwrap();
         drop(vault);
 
         let back = load_from_vault(&reopen(&dir)).unwrap();
-        assert_eq!(back.terminal_tabs_position, TabsPosition::Top);
+        assert!(!back.sidebar_visible);
         assert_eq!(back.font_size, FONT_SIZE_MAX);
     }
 }

@@ -26,6 +26,8 @@ This product includes or links third-party software:
   Licensed under the SIL Open Font License, Version 1.1
   (assets/fonts/GeistMono-OFL.txt).
 
+- Lucide (https://lucide.dev), ISC License, the stroke icons in ui/icons.
+
 Other notable components:
 
 - winit (https://github.com/rust-windowing/winit), Apache License 2.0.

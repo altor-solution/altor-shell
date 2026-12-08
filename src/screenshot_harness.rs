@@ -1,16 +1,22 @@
 //! Debug builds only: puts every screen on display without typing into the app, so it can be captured and compared
 //! with the design boards. `ALTOR_DATA_DIR` names a throwaway data directory (core settings resolves its paths
 //! there); while it is set the OS keychain is never read or written, and a vault filled with made-up items is created
-//! in it on first launch. `ALTOR_START_PAGE` picks the screen: hosts, keychain, forwards, known-hosts, settings,
-//! terminal, terminal-side, unlock, hostkey-new or hostkey-mismatch; menu-host (a host's context menu with its child
-//! menu open and a child row highlighted from the keyboard), menu-tab (a terminal tab's context menu), confirm (a
-//! dangerous text confirm) or select (the Settings font list).
+//! in it on first launch. `ALTOR_START_PAGE` picks the screen:
+//! - pages: hosts (drawer open on ovh-relay), hosts-list (no host selected), hosts-narrow (1180 px wide, drawer
+//!   beside a narrower list), keychain, forwards, known-hosts, settings, terminal, sidebar-hidden;
+//! - sidebar Terminals section: sidebar-group (Group mode, "Local" folded), sidebar-custom (Custom mode),
+//!   sidebar-drag (a terminal mid-drag over an empty group);
+//! - menus: menu-host (a host's context menu with its child menu open and a child row highlighted from the keyboard),
+//!   menu-tab (a terminal's context menu in Custom mode, "Move to group" open), select (the Settings font list);
+//! - dialogs: confirm (a dangerous text confirm), hostkey-new, hostkey-mismatch, unlock, quick-connect, keygen
+//!   (Generate key), group-dialog (host group).
 
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use altor_shell_core::keys::{GenKind, generate_key};
+use altor_shell_core::ssh::{ConnKey, Target};
 use altor_shell_core::store::Store;
 use altor_shell_core::vault::{
     AuthMethod, Forward, ForwardKind, Group, Host, Item, ItemData, KdfParams, Key, KnownHost, KnownHostSource, Vault,
@@ -19,8 +25,9 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
+use crate::tabs::{Active, ROW_DROP, ROW_TERM, Signin, Status, TabId};
 use crate::vault_ui::KeyStore;
-use crate::{App, ForwardsBridge, HostsBridge, KeysBridge, KnownHostsBridge, Nav, Ov, Page, Prefs, SshUi, TabsPosition, overlay};
+use crate::{App, ForwardsBridge, HostsBridge, KeysBridge, KnownHostsBridge, Nav, Ov, Page, Prefs, SshUi, Terms, overlay, ssh_session};
 
 /// Master password of the demo vault.
 pub const PASSWORD: &str = "correct horse battery";
@@ -28,7 +35,7 @@ pub const PASSWORD: &str = "correct horse battery";
 const HOST_OVH: &str = "demo-host-ovh-relay";
 const FORWARD_POSTGRES: &str = "demo-forward-postgres";
 /// Top-left corner of the Settings font trigger, for the select start page.
-const SELECT_AT: (f32, f32) = (1046.0, 482.0);
+const SELECT_AT: (f32, f32) = (1022.0, 311.0);
 
 /// The harness is on: a throwaway data directory was named.
 pub fn active() -> bool {
@@ -64,8 +71,7 @@ pub fn size_window(ui: &App) {
     if !active() {
         return;
     }
-    let height = if page() == "settings" || page() == "select" { 1300.0 } else { 900.0 };
-    ui.window().set_size(slint::LogicalSize::new(1440.0, height));
+    ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
 }
 
 /// Creates the demo vault at `db` when there is none yet.
@@ -210,6 +216,76 @@ fn more_tabs(ctx: &Rc<AppCtx>) {
     tabs.activate_nth(0);
 }
 
+const HOST_DB: &str = "demo-host-db-primary";
+const HOST_RASPBERRY: &str = "demo-host-raspberry";
+
+/// The terminals of the sidebar boards: ovh-relay and db-primary (Production) running, raspberry (Home lab)
+/// reconnecting, and a local pwsh; the tabs the app opened itself are closed. Returns the ids in that order.
+fn demo_terminals(ctx: &Rc<AppCtx>) -> Option<[TabId; 4]> {
+    let mut tabs = ctx.tabs.try_borrow_mut().ok()?;
+    let first: Vec<TabId> = tabs.model().iter().map(|t| t.id).collect();
+    let ssh = |tabs: &mut crate::tabs::Tabs, host: &str, label: &str, address: &str, user: &str, status: Status| {
+        let target = Target { host: address.into(), port: 22, user: user.into() };
+        let id = tabs.open_ssh(ConnKey::Host(host.into()), target, label, None, Signin::Password);
+        tabs.set_status_for_harness(id, status);
+        id
+    };
+    let ovh = ssh(&mut tabs, HOST_OVH, "ovh-relay", "203.0.113.50", "root", Status::Running);
+    let db = ssh(&mut tabs, HOST_DB, "db-primary", "198.51.100.7", "deploy", Status::Running);
+    let pi = ssh(&mut tabs, HOST_RASPBERRY, "raspberry", "192.168.1.99", "pi", Status::Reconnecting);
+    let pwsh = tabs.new_local();
+    tabs.rename(pwsh, "pwsh");
+    for id in first {
+        tabs.close(id);
+    }
+    tabs.activate(Active::Tab(ovh));
+    Some([ovh, db, pi, pwsh])
+}
+
+/// Group mode: db-primary and pwsh pinned, the Local group folded.
+fn sidebar_group(ui: &App, ctx: &Rc<AppCtx>) {
+    let Some([_, db, _, pwsh]) = demo_terminals(ctx) else { return };
+    if let Ok(mut tabs) = ctx.tabs.try_borrow_mut() {
+        tabs.toggle_pin(db);
+        tabs.toggle_pin(pwsh);
+    }
+    ui.global::<Terms>().invoke_toggle_fold("local".into());
+}
+
+/// Custom mode: Deploy (db-primary pinned, ovh-relay), the empty Monitoring, and the rest in Ungrouped. Returns the
+/// ids of the demo terminals.
+fn sidebar_custom(ui: &App, ctx: &Rc<AppCtx>) -> Option<[TabId; 4]> {
+    let ids @ [ovh, db, _, _] = demo_terminals(ctx)?;
+    {
+        let mut tabs = ctx.tabs.try_borrow_mut().ok()?;
+        let deploy = tabs.new_group("Deploy");
+        tabs.new_group("Monitoring");
+        tabs.move_to_group(db, Some(deploy));
+        tabs.move_to_group(ovh, Some(deploy));
+        tabs.toggle_pin(db);
+    }
+    ui.global::<Terms>().invoke_set_mode(true);
+    Some(ids)
+}
+
+/// The vertical extent, in the Terminals list, of the first row `pick` accepts.
+fn term_row(ctx: &Rc<AppCtx>, pick: impl Fn(&crate::TermRow) -> bool) -> Option<(f32, f32)> {
+    let rows = ctx.tabs.try_borrow().ok()?.terms_model();
+    (0..rows.row_count()).filter_map(|i| rows.row_data(i)).find(|r| pick(r)).map(|r| (r.y, r.h))
+}
+
+/// Presses `id`'s row and moves it over the empty group, the button still down.
+fn drag_over_empty_group(ui: &App, ctx: &Rc<AppCtx>, id: TabId) {
+    let Some((y, h)) = term_row(ctx, |r| r.kind == ROW_TERM && r.id == id) else { return };
+    let terms = ui.global::<Terms>();
+    terms.invoke_press(y + h / 2.0);
+    // Past the drag threshold the rows lay out again, with the drop zones in place.
+    terms.invoke_move(y + h / 2.0 + 12.0);
+    if let Some((zone, zone_h)) = term_row(ctx, |r| r.kind == ROW_DROP) {
+        terms.invoke_move(zone + zone_h / 2.0);
+    }
+}
+
 fn show(ui: &App, ctx: &Rc<AppCtx>) {
     match page().as_str() {
         "hosts" | "" => {
@@ -250,11 +326,29 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
                 }
             });
         }
-        "groups-folded" => {
-            vault_page(ui, Page::Hosts);
-            ui.global::<HostsBridge>().invoke_side_toggle("demo-group-production".into());
+        "hosts-list" => vault_page(ui, Page::Hosts),
+        "sidebar-group" => sidebar_group(ui, ctx),
+        "sidebar-custom" => {
+            sidebar_custom(ui, ctx);
         }
-        "drawer-float" => {
+        "sidebar-drag" => {
+            if let Some([_, _, pi, _]) = sidebar_custom(ui, ctx) {
+                drag_over_empty_group(ui, ctx, pi);
+            }
+        }
+        "quick-connect" => {
+            vault_page(ui, Page::Hosts);
+            ssh_session::open_quick_connect(ui, &ctx.shared);
+        }
+        "keygen" => {
+            vault_page(ui, Page::Keychain);
+            ui.global::<KeysBridge>().invoke_generate();
+        }
+        "group-dialog" => {
+            vault_page(ui, Page::Hosts);
+            ui.global::<HostsBridge>().invoke_new_group();
+        }
+        "hosts-narrow" => {
             ui.window().set_size(slint::LogicalSize::new(1180.0, 900.0));
             // After the window has taken its new size.
             let weak = ui.as_weak();
@@ -264,10 +358,6 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
                     ui.global::<HostsBridge>().invoke_select_host(HOST_OVH.into());
                 }
             });
-        }
-        "terminal-side" => {
-            ui.set_tabs_position(TabsPosition::Sidebar);
-            more_tabs(ctx);
         }
         "hostkey-new" | "hostkey-mismatch" => {
             let s = ui.global::<SshUi>();
@@ -307,11 +397,20 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
             });
         }
         "menu-tab" => {
-            more_tabs(ctx);
-            let first = ctx.tabs.try_borrow().ok().and_then(|t| t.model().row_data(0)).map(|t| t.id);
-            if let Some(id) = first {
-                ui.global::<Ov>().invoke_context_menu("tab".into(), id.to_string().into(), 300.0, 52.0);
-            }
+            // "Move to group" is the fifth row of a terminal's menu in Custom mode; its child menu opens as the Right
+            // key would open it, once the rows exist.
+            let Some([ovh, ..]) = sidebar_custom(ui, ctx) else { return };
+            ui.global::<Ov>().invoke_context_menu("tab".into(), ovh.to_string().into(), 150.0, 330.0);
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(150), move || {
+                let Some(ui) = weak.upgrade() else { return };
+                let ov = ui.global::<Ov>();
+                ov.set_pop_kb(true);
+                ov.set_pop_cur(4);
+                ov.set_sub_parent(4);
+                ov.invoke_submenu_open(4);
+                ov.set_sub_cur(0);
+            });
         }
         "confirm" => {
             vault_page(ui, Page::Hosts);
@@ -323,7 +422,7 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
             ui.set_settings_shown(true);
             ui.global::<Prefs>().invoke_font_open();
             let ov = ui.global::<Ov>();
-            // Where the Font trigger sits on the 1440 x 1300 Settings page, read off a capture of it.
+            // Where the Font trigger sits on the 1440 x 900 Settings page, read off a capture of it.
             ov.set_sel_x(SELECT_AT.0);
             ov.set_sel_y(SELECT_AT.1);
             ov.set_sel_w(240.0);

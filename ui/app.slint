@@ -1,7 +1,7 @@
 import { Palette } from "std-widgets.slint";
 import { Theme, Ease } from "theme.slint";
 import { Icons } from "primitives.slint";
-import { TerminalSurface, TermStatusBar, ImeArea, TermLink } from "terminal.slint";
+import { TerminalSurface, TermHeader, TermStatusBar, ImeArea, TermLink } from "terminal.slint";
 import { Ov, MenuRow, ToastRow } from "state.slint";
 import { PopHost, SelectHost, ModalHost, ConfirmModal, ToastHost } from "overlays.slint";
 import { TitleBar, TabItem } from "titlebar.slint";
@@ -11,15 +11,13 @@ import { Tone } from "controls.slint";
 import { SshUi, AuthField, QuickConnectDialog, AuthPromptDialog, HostKeyDialog } from "ssh-dialogs.slint";
 import { VaultUi, UnlockScreen, CreateVaultScreen, ChangePasswordDialog } from "vault-unlock.slint";
 import { Nav, Page, VaultArea } from "vault.slint";
-import { HostsBridge, GroupsList, HostsDialogs } from "hosts.slint";
+import { HostsBridge, HostsDialogs } from "hosts.slint";
 import { KeysBridge, KeychainDialogs } from "keychain.slint";
 import { ForwardsBridge, ForwardsDialogs } from "forwards.slint";
 import { KnownHostsBridge, KnownHostsDialogs } from "known-hosts.slint";
+import { Terms, TermRow } from "terminals.slint";
 export { Theme, Icons, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
-export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge }
-
-// Where the open terminals are listed.
-export enum TabsPosition { top, sidebar }
+export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge, Terms, TermRow }
 
 // Invisible strip along a window edge that starts a system resize.
 component ResizeEdge inherits TouchArea {
@@ -65,22 +63,17 @@ export component App inherits Window {
     callback term-ime-preedit <=> term.ime-preedit;
     callback term-ime-commit <=> term.ime-commit;
 
-    // Open terminals, one row each, shown as title-bar pills or sidebar rows depending on tabs-position.
+    // Open terminals, one sidebar row each.
     in property <[TabItem]> tabs;
-    in property <TabsPosition> tabs-position: TabsPosition.sidebar;
     // The content area shows the vault instead of a terminal.
     in property <bool> vault-shown;
     in-out property <bool> sidebar-visible: true;
-    // Whether the sidebar shows for a tabs position, the Vault tab (or Settings) being selected and sidebar-visible;
-    // the rule lives in Rust (tabs::sidebar_shown).
-    pure callback sidebar-shown(TabsPosition, bool, bool) -> bool;
-    property <bool> vault-selected: root.vault-shown || root.settings-shown;
     // The user folded or unfolded the sidebar (title-bar button or shortcut); Rust saves the new state.
     callback sidebar-toggled(bool);
-    // Whether a key press (text, modifier bits as for is-tabs-shortcut) is the sidebar shortcut; mapped in Rust.
+    // Whether a key press (text, modifier bits as the terminal reports them) is the sidebar shortcut; mapped in Rust.
     pure callback is-sidebar-shortcut(string, int) -> bool;
     // The sidebar's width: the page rule switches it at once, folding slides it.
-    property <bool> sidebar-ruled-in: root.sidebar-shown(root.tabs-position, root.vault-selected, true);
+    property <bool> sidebar-ruled-in: !root.settings-shown;
     property <length> sidebar-slide: root.sidebar-visible ? Theme.sidebar-width : 0px;
     animate sidebar-slide { duration: Theme.d-slide; easing: Ease.slide; }
     property <length> sidebar-w: root.sidebar-ruled-in ? root.sidebar-slide : 0px;
@@ -107,10 +100,6 @@ export component App inherits Window {
     callback new-menu(length, length);
     callback show-vault();
     callback toggle-theme <=> titlebar.toggle-theme;
-    callback toggle-tabs-placement <=> titlebar.toggle-tabs-placement;
-    // Whether a key press (text, modifier bits as the terminal reports them) is the app's tabs-placement shortcut;
-    // the mapping lives in Rust beside the copy/paste shortcuts.
-    pure callback is-tabs-shortcut(string, int) -> bool;
     // Ctrl+N / Cmd+N: show terminal N (1-based).
     callback activate-nth(int);
     callback search-edited <=> titlebar.search-edited;
@@ -146,12 +135,7 @@ export component App inherits Window {
             if Ov.overlay-key(e) {
                 return accept;
             }
-            if !root.locked && !e.modifiers.alt && root.is-tabs-shortcut(e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? (root.apple ? 8 : 2) : 0)) {
-                root.toggle-tabs-placement();
-                return accept;
-            }
             if !root.locked && !e.modifiers.alt && root.is-sidebar-shortcut(e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? (root.apple ? 8 : 2) : 0)) {
-                // Nothing to fold while a terminal fills the window (tabs on top); the key is still the app's.
                 if root.sidebar-ruled-in { root.toggle-sidebar(); }
                 return accept;
             }
@@ -172,40 +156,21 @@ export component App inherits Window {
         }
         VerticalLayout {
             titlebar := TitleBar {
-                tabs: root.tabs;
-                renaming <=> root.tab-renaming;
-                tabs-visible: !root.locked && root.tabs-position == TabsPosition.top;
                 tools-visible: !root.locked;
+                tabs: root.tabs;
+                terminal-title: !root.vault-shown && !root.settings-shown;
+                title: root.settings-shown ? "Settings"
+                    : root.vault-shown ? (Nav.page == Page.hosts ? "Hosts" : Nav.page == Page.keychain ? "Keychain" : Nav.page == Page.forwards ? "Port Forwarding" : "Known Hosts")
+                    : "Terminals";
+                crumb: root.vault-shown || root.settings-shown ? Nav.crumb : "";
                 sidebar-toggle-visible: root.sidebar-ruled-in;
+                sidebar-open: root.sidebar-visible;
+                nav-width: root.settings-shown ? Theme.sidebar-width : root.sidebar-w;
                 any-popup: Ov.pop-open || Ov.sel-open || Ov.modal != "";
-                vault-shown: root.vault-shown || root.settings-shown;
                 show-theme-toggle: true;
-                tabs-in-sidebar: root.tabs-position == TabsPosition.sidebar;
                 apple: root.apple;
                 caption-buttons: root.frameless;
                 toggle-sidebar => { root.toggle-sidebar(); }
-                show-vault => {
-                    root.settings-shown = false;
-                    root.show-vault();
-                    shortcuts.focus();
-                }
-                tab-press(id, pos) => {
-                    root.settings-shown = false;
-                    root.tab-press(id, pos);
-                }
-                tab-move(pos) => { root.tab-move(pos); }
-                tab-release => {
-                    root.tab-release();
-                    root.focus-terminal();
-                }
-                tab-extent(id, start, size) => { root.tab-extent(id, start, size); }
-                tab-close(id) => {
-                    root.tab-close(id);
-                    if root.vault-shown || root.settings-shown { shortcuts.focus(); }
-                }
-                tab-rename(id, text) => { root.tab-rename(id, text); }
-                new-menu(x, y) => { root.new-menu(x, y); }
-                editing-done => { root.focus-terminal(); }
                 win-drag => { root.win-drag(); }
                 win-minimize => { root.win-minimize(); }
                 win-maximize => { root.win-maximize(); }
@@ -219,7 +184,6 @@ export component App inherits Window {
                     visible: !root.locked;
                     tabs: root.tabs;
                     renaming <=> root.tab-renaming;
-                    tabs-visible: root.tabs-position == TabsPosition.sidebar;
                     settings-enabled: true;
                     settings-active: root.settings-shown;
                     footer-title: "Vault unlocked";
@@ -241,16 +205,8 @@ export component App inherits Window {
                         root.settings-shown = true;
                         shortcuts.focus();
                     }
-                    tab-press(id, pos) => {
-                        root.settings-shown = false;
-                        root.tab-press(id, pos);
-                    }
-                    tab-move(pos) => { root.tab-move(pos); }
-                    tab-release => {
-                        root.tab-release();
-                        root.focus-terminal();
-                    }
-                    tab-extent(id, start, size) => { root.tab-extent(id, start, size); }
+                    list-pressed => { root.settings-shown = false; }
+                    list-released => { root.focus-terminal(); }
                     tab-close(id) => {
                         root.tab-close(id);
                         if root.vault-shown || root.settings-shown { shortcuts.focus(); }
@@ -258,7 +214,6 @@ export component App inherits Window {
                     tab-rename(id, text) => { root.tab-rename(id, text); }
                     new-menu(x, y) => { root.new-menu(x, y); }
                     editing-done => { root.focus-terminal(); }
-                    GroupsList { }
                 }
                 // Content: in light a bordered card on the tinted chrome, its right edge past the view so the border
                 // shows on top, left and bottom only; in dark no panel of its own. The terminal fills it with the status
@@ -281,6 +236,9 @@ export component App inherits Window {
                         y: parent.inset;
                         width: parent.width - parent.inset;
                         height: parent.height - 2 * parent.inset;
+                        if !root.vault-shown && !root.settings-shown && TermLink.title != "": TermHeader {
+                            more(x, y) => { Ov.context-menu("tab", TermLink.tab-id, x, y); }
+                        }
                         Rectangle {
                             vertical-stretch: 1;
                             // While the sidebar slides the terminal already has its final size: cut on the right, or
@@ -297,7 +255,11 @@ export component App inherits Window {
                                 ime-area: root.term-ime-area;
                             }
                             if root.vault-shown && !root.settings-shown: VaultArea { width: parent.width; height: parent.height; }
-                            if root.settings-shown: SettingsPage { width: parent.width; height: parent.height; }
+                            if root.settings-shown: SettingsPage {
+                                width: parent.width;
+                                height: parent.height;
+                                back => { root.settings-shown = false; root.show-vault(); shortcuts.focus(); }
+                            }
                         }
                         if !root.vault-shown && !root.settings-shown: TermStatusBar {
                             endpoint: root.term-endpoint;

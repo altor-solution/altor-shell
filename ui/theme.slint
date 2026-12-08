@@ -30,8 +30,7 @@ export global Theme {
     out property <color> on-accent: dark ? #003d5c : #ffffff;
     out property <color> text: dark ? #ffffff : #1b1b1b;
     out property <color> text-secondary: dark ? #c8c8c8 : #3b3b3b;
-    // Idle row titles, deepest captions and numerals: three steps between text and muted.
-    out property <color> text-nav: dark ? #b6bcc6 : #3b3b3b;
+    // Deepest captions and numerals: two steps between text and muted.
     out property <color> text-dim: dark ? #5d6570 : #8e8e8e;
     out property <color> text-num: dark ? #d7dae0 : #2b2b2b;
     out property <color> muted: dark ? #9d9d9d : #5c5c5c;
@@ -55,13 +54,17 @@ export global Theme {
     out property <color> menu-text: dark ? #e4e6ea : #1f1f1f;
     out property <color> menu-rule: dark ? rgba(255, 255, 255, 0.09) : rgba(20, 40, 90, 0.14);
     // Dialog footer band (tinted in light only) and the hairline over it.
-    out property <color> dialog-footer: dark ? transparent : #f8fafc;
+    out property <color> dialog-footer: dark ? rgba(0, 0, 0, 0.12) : #f8fafc;
     out property <color> dialog-rule: dark ? rgba(255, 255, 255, 0.08) : #eff2f4;
     out property <length> radius-overlay: 10px;
     out property <color> scrim: dark ? rgba(0, 0, 0, 0.62) : rgba(0, 0, 0, 0.32);
     out property <color> sunken: dark ? #262c34 : #f7f9fd;
     // Scrollbar thumb: a square block on the dark ground, a soft pill on the light one.
     out property <color> scrollbar-thumb: dark ? rgba(121, 121, 121, 0.40) : rgba(0, 0, 0, 0.30);
+    // Sidebar drop zone of an empty group: its dashed outline at rest, and fill while a drag would land there (the
+    // outline and text then take `accent`).
+    out property <color> drop-zone-border: dark ? rgba(255, 255, 255, 0.14) : rgba(0, 0, 0, 0.18);
+    out property <color> drop-zone-target-bg: dark ? rgba(96, 205, 255, 0.08) : rgba(0, 95, 184, 0.08);
     // Soft shadow under a settings group card.
     out property <color> card-shadow: dark ? rgba(0, 0, 0, 0.20) : rgba(0, 0, 0, 0.08);
     // Flat Fluent (WinUI 3) buttons: no gradient, shadow or inner highlight; hover and press only change the fill.
@@ -141,9 +144,17 @@ export global Theme {
     out property <length> avatar-sm: 24px;
     out property <length> avatar-lg: 34px;
     out property <length> avatar-xl: 44px;
-    out property <length> drawer-width: 400px;
+    out property <length> drawer-width: 420px;
+    // The Hosts page: its group column and one host row.
+    out property <length> group-column-width: 196px;
+    out property <length> host-row-height: 66px;
+    // Terminal view: the bar over the terminal and the status strip under it.
+    out property <length> terminal-header-height: 44px;
+    out property <length> terminal-status-height: 28px;
+    // Settings: the widest the content column grows.
+    out property <length> settings-content-width: 880px;
     out property <length> control-height: 30px;
-    out property <length> titlebar-height: 40px;
+    out property <length> titlebar-height: 42px;
     // The boards size boxes by their content: 248 px of links, 8 px padding each side and the hairline.
     out property <length> sidebar-width: 248px + 2 * 8px + 1px;
 
@@ -175,8 +186,6 @@ export global Theme {
     out property <color> close-hover-glyph: #ffffff;
     out property <color> search-bg: dark ? rgba(255, 255, 255, 0.06) : rgba(255, 255, 255, 0.56);
     out property <color> search-bd: dark ? rgba(255, 255, 255, 0.10) : rgba(20, 40, 90, 0.20);
-    // A drawer floating over a page too narrow to sit beside it.
-    out property <color> drawer-float-shadow: rgba(0, 0, 0, 0.35);
 }
 
 // Easing curves. A global of its own because `easing` properties cannot be part of the Rust-facing Theme.

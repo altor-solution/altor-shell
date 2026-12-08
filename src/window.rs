@@ -118,7 +118,7 @@ pub fn set_option_as_alt(ui: &App, on: bool) {
 
 /// Height of the app's title strip in points (`Theme.titlebar-height`).
 #[cfg(target_os = "macos")]
-const TITLEBAR_HEIGHT: f64 = 40.0;
+const TITLEBAR_HEIGHT: f64 = 42.0;
 
 /// Centres the traffic lights vertically in the title strip. AppKit lays the buttons out again on resize and when
 /// fullscreen ends, so call this after every resize. Left alone in fullscreen, where the system owns the title bar.
