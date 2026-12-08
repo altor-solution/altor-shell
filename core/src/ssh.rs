@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::forward::{ChannelOpener, ForwardManager, ForwardSpec, ForwardTransport, ForwardUpdate, RemoteRoutes};
 use crate::known_hosts::HostKeyMismatch;
+use crate::sftp::{self, FsError, FsOp, SftpChannels, SftpEvent, SftpOpener, SftpUser};
 use crate::term::{OUTPUT_QUEUE, PtyEvent, Transport};
 
 /// A saved host's id in the vault.
@@ -205,6 +206,13 @@ pub enum Cmd {
     },
     /// Stops the rule, ends its connections and gives its claim on the connection back.
     StopForward { rule: RuleId },
+    /// Adds `user` to the SFTP channel of the connection `lease` names, opening it when nobody has; answered by
+    /// `Event::Sftp` with `Opened` or `OpenFailed`.
+    OpenSftp { lease: Lease, user: SftpUser },
+    /// Takes `user` off the SFTP channel of `key`; the channel closes when its last user leaves.
+    CloseSftp { key: ConnKey, user: SftpUser },
+    /// Runs `op` on the SFTP channel of connection `generation`; answered by `Event::Sftp(SftpEvent::Done)`.
+    Sftp { key: ConnKey, generation: u64, user: SftpUser, op_id: u64, op: FsOp },
 }
 
 /// Notifications from the runtime to the caller.
@@ -233,6 +241,8 @@ pub enum Event {
     /// The connection `generation` of `key` died (once per connection). Holders of that generation keep a stale lease;
     /// an event whose generation differs from a holder's lease is not about that holder's connection.
     Lost { key: ConnKey, generation: u64, reason: String, kind: LostKind },
+    /// Something from the SFTP side: a channel opened or failed, an operation finished, a folder changed.
+    Sftp(SftpEvent),
 }
 
 /// Runtime tuning; the defaults are what the app uses.
@@ -302,23 +312,24 @@ pub fn spawn_runtime(options: RuntimeOptions) -> io::Result<RuntimeParts> {
 async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Sender<Event>, options: RuntimeOptions) {
     let pool: Pool<SshConnection> = Pool::default();
     let mut forwards = ForwardManager::new(pool.clone());
+    let sftp = SftpChannels::new(
+        {
+            let events = events.clone();
+            move |event| drop(events.send(Event::Sftp(event)))
+        },
+        sftp::REQUEST_TIMEOUT_SECS,
+    );
     while let Some(cmd) = cmds.recv().await {
         match cmd {
             Cmd::Connect { key, holder, target, auth, known_key_algs } => {
                 let request =
                     ConnectRequest { key: key.clone(), target, auth, known_key_algs, events: events.clone(), options };
                 // Registered here, in command order, so a later `Release` always sees this holder.
-                let pending = pool.begin(key.clone(), holder.clone(), move || connect_ssh(request));
+                let joined = join_connection(&pool, key.clone(), holder.clone(), request, events.clone());
                 let events = events.clone();
-                let pool = pool.clone();
                 tokio::spawn(async move {
-                    let event = match pending.wait().await {
-                        Ok((lease, conn)) => {
-                            if pool.claim_watch(&lease) {
-                                tokio::spawn(watch_connection(pool, lease.clone(), conn.lost.clone(), events.clone()));
-                            }
-                            Event::Connected { key, holder, generation: lease.generation }
-                        }
+                    let event = match joined.await {
+                        Ok((lease, _)) => Event::Connected { key, holder, generation: lease.generation },
                         Err(error) => Event::Failed { key, holder, error },
                     };
                     let _ = events.send(event);
@@ -358,19 +369,42 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
                 let request =
                     ConnectRequest { key: key.clone(), target, auth, known_key_algs, events: events.clone(), options };
                 let holder = HolderId::Forward(spec.rule.clone());
-                let pending = pool.begin(key.clone(), holder, move || connect_ssh(request));
-                let (pool, events) = (pool.clone(), events.clone());
-                let connected = async move {
-                    let (lease, conn) = pending.wait().await?;
-                    if pool.claim_watch(&lease) {
-                        tokio::spawn(watch_connection(pool, lease.clone(), conn.lost.clone(), events));
-                    }
-                    Ok((lease, conn))
-                };
+                let connected = join_connection(&pool, key.clone(), holder, request, events.clone());
                 forwards.start(key, spec, connected, updates);
             }
             Cmd::StopForward { rule } => forwards.stop(&rule).await,
+            Cmd::OpenSftp { lease, user } => match pool.connection(&lease) {
+                Some(conn) => sftp.open(conn, lease, user),
+                None => {
+                    let (key, generation) = (lease.key, lease.generation);
+                    let error = FsError::disconnected();
+                    let _ = events.send(Event::Sftp(SftpEvent::OpenFailed { key, user, generation, error }));
+                }
+            },
+            Cmd::CloseSftp { key, user } => sftp.close(&key, &user),
+            Cmd::Sftp { key, generation, user, op_id, op } => sftp.run(key, generation, user, op_id, op),
         }
+    }
+}
+
+/// Registers `holder` on the connection for `key` — connecting when none exists — and returns the future of its lease.
+/// The registration happens in this call, so commands are seen in order; the first holder to get the live connection
+/// also starts watching it for its death.
+fn join_connection(
+    pool: &Pool<SshConnection>,
+    key: ConnKey,
+    holder: HolderId,
+    request: ConnectRequest,
+    events: Sender<Event>,
+) -> impl Future<Output = Result<(Lease, Arc<SshConnection>), ConnError>> + Send + 'static {
+    let pending = pool.begin(key, holder, move || connect_ssh(request));
+    let pool = pool.clone();
+    async move {
+        let (lease, conn) = pending.wait().await?;
+        if pool.claim_watch(&lease) {
+            tokio::spawn(watch_connection(pool, lease.clone(), conn.lost.clone(), events));
+        }
+        Ok((lease, conn))
     }
 }
 
@@ -380,6 +414,8 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
 /// A pooled connection; `close` ends it without waiting.
 pub trait Connection: Send + Sync + 'static {
     fn close(self: Arc<Self>);
+    /// Resolves once the connection has died.
+    fn lost(&self) -> impl Future<Output = ()> + Send;
 }
 
 type ConnectOutcome<C> = Option<Result<(Arc<C>, u64), ConnError>>;
@@ -638,6 +674,13 @@ impl Connection for SshConnection {
             });
         }
     }
+
+    fn lost(&self) -> impl Future<Output = ()> + Send {
+        let mut lost = self.lost.clone();
+        async move {
+            let _ = lost.wait_for(Option::is_some).await;
+        }
+    }
 }
 
 impl ChannelOpener for SshConnection {
@@ -657,6 +700,24 @@ impl ChannelOpener for SshConnection {
                 .map(Channel::into_stream)
                 .map_err(|e| e.to_string())
         }
+    }
+}
+
+impl SftpOpener for SshConnection {
+    type Stream = ChannelStream<client::Msg>;
+
+    async fn open_sftp(&self) -> Result<Self::Stream, String> {
+        let mut channel = self.handle.channel_open_session().await.map_err(|e| e.to_string())?;
+        channel.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
+        // Without waiting for the answer, a server with no sftp subsystem would leave the first request hanging.
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::Failure) | None => return Err("the server has no sftp subsystem".into()),
+                Some(_) => {}
+            }
+        }
+        Ok(channel.into_stream())
     }
 }
 
@@ -682,13 +743,6 @@ impl ForwardTransport for SshConnection {
             runtime.spawn(async move {
                 let _ = self.handle.cancel_tcpip_forward(address, port).await;
             });
-        }
-    }
-
-    fn lost(&self) -> impl Future<Output = ()> + Send {
-        let mut lost = self.lost.clone();
-        async move {
-            let _ = lost.wait_for(Option::is_some).await;
         }
     }
 }
@@ -1910,6 +1964,10 @@ mod tests {
         fn close(self: Arc<Self>) {
             self.closed.fetch_add(1, Ordering::SeqCst);
         }
+
+        fn lost(&self) -> impl Future<Output = ()> + Send {
+            std::future::pending()
+        }
     }
 
     #[tokio::test]
@@ -2258,6 +2316,141 @@ mod tests {
         let second_loss = std::iter::from_fn(|| c.events.recv_timeout(Duration::from_millis(300)).ok())
             .any(|e| matches!(e, Event::Lost { .. }));
         assert!(!second_loss, "one Lost per connection");
+    }
+
+    // ---- SFTP over the pool
+
+    use crate::sftp::test_server::{FsHandler, Knobs};
+    use crate::sftp::{EntryKind, FsErrorKind, FsReply};
+
+    /// Accepts `PASSWORD` and serves the `sftp` subsystem over `root`.
+    #[derive(Clone)]
+    struct SftpServer {
+        root: std::path::PathBuf,
+        knobs: Arc<Knobs>,
+        channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    }
+
+    impl server::Handler for SftpServer {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _user: &str, password: &str) -> Result<server::Auth, Self::Error> {
+            Ok(if password == PASSWORD { server::Auth::Accept } else { server::Auth::reject() })
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.channels.lock().unwrap().insert(channel.id(), channel);
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn subsystem_request(&mut self, channel: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
+            let opened = self.channels.lock().unwrap().remove(&channel);
+            match opened {
+                Some(opened) if name == "sftp" => {
+                    session.channel_success(channel)?;
+                    russh_sftp::server::run(opened.into_stream(), FsHandler::new(self.root.clone(), self.knobs.clone())).await;
+                }
+                _ => session.channel_failure(channel)?,
+            }
+            Ok(())
+        }
+    }
+
+    fn start_sftp_server(root: std::path::PathBuf) -> TestServer {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Arc::new(server::Config {
+            keys: vec![private_key(1)],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let knobs = Arc::new(Knobs::default());
+        runtime.spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = SftpServer { root: root.clone(), knobs: knobs.clone(), channels: Arc::default() };
+                let config = config.clone();
+                tokio::spawn(async move {
+                    if let Ok(session) = server::run_stream(config, stream, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        TestServer {
+            port,
+            connections: Arc::default(),
+            ended: Arc::default(),
+            remote: Arc::default(),
+            session: Arc::default(),
+            flooded: Arc::default(),
+            _runtime: runtime,
+        }
+    }
+
+    impl Caller {
+        fn next_sftp_event(&self) -> SftpEvent {
+            loop {
+                if let Event::Sftp(event) = self.events.recv_timeout(WAIT).expect("no SFTP event") {
+                    return event;
+                }
+            }
+        }
+
+        fn sftp_done(&self, op_id: u64) -> Result<FsReply, crate::sftp::FsError> {
+            loop {
+                if let SftpEvent::Done { op_id: id, result, .. } = self.next_sftp_event()
+                    && id == op_id
+                {
+                    return result;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_sftp_lists_a_real_server_and_reads_a_dead_connection_as_disconnected() {
+        let files = tempfile::tempdir().unwrap();
+        std::fs::write(files.path().join("hello.txt"), b"hi").unwrap();
+        let server = start_sftp_server(files.path().to_owned());
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut store) = store_in(&dir);
+        let mut c = caller(WAIT);
+        let key = adhoc(server.port);
+        c.send(connect_cmd(key.clone(), 1, server.port, stored_password(PASSWORD), vec![]));
+        let generation = c.settle(1, &mut store, OnUnknown::Trust, &mut vec![]).unwrap();
+        let lease = Lease { key: key.clone(), generation };
+
+        c.send(Cmd::OpenSftp { lease, user: SftpUser::View(1) });
+        let opened = c.next_sftp_event();
+        assert!(matches!(opened, SftpEvent::Opened { ref home, .. } if home == "/"), "{opened:?}");
+        let op = |op_id| Cmd::Sftp {
+            key: key.clone(),
+            generation,
+            user: SftpUser::View(1),
+            op_id,
+            op: FsOp::List { dir: "/".into(), seq: 1 },
+        };
+        c.send(op(1));
+        let Ok(FsReply::Listing { entries, .. }) = c.sftp_done(1) else { panic!("listing failed") };
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].name.as_str(), entries[0].kind, entries[0].size), ("hello.txt", EntryKind::File, 2));
+
+        drop(server);
+        loop {
+            if let Event::Lost { .. } = c.events.recv_timeout(WAIT).expect("no Lost event") {
+                break;
+            }
+        }
+        c.send(op(2));
+        assert_eq!(c.sftp_done(2).unwrap_err().kind, FsErrorKind::Disconnected);
     }
 
     // ---- port forwarding over the pool

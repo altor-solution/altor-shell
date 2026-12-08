@@ -366,6 +366,7 @@ impl SshSession {
             Event::Lost { key, generation, reason, kind } => {
                 tabs.ssh_lost(&key, generation, &reason, kind, self.autoreconnect, Instant::now());
             }
+            Event::Sftp(_) => {}
         }
     }
 

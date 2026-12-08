@@ -323,8 +323,6 @@ pub trait ForwardTransport: ChannelOpener + Connection {
     fn listen_remote(&self, address: &str, port: u16) -> impl Future<Output = Result<u32, String>> + Send;
     /// Asks the server to stop listening on `address:port`, without waiting for the answer.
     fn unlisten_remote(self: Arc<Self>, address: String, port: u32);
-    /// Resolves once the connection has died.
-    fn lost(&self) -> impl Future<Output = ()> + Send;
 }
 
 /// A remote forward's registration; dropping it (the rule stopped, or its task ended) withdraws it.
@@ -480,18 +478,6 @@ mod tests {
         fn close(self: Arc<Self>) {
             self.closed.fetch_add(1, Ordering::SeqCst);
         }
-    }
-
-    impl ForwardTransport for FakeTransport {
-        fn routes(&self) -> &RemoteRoutes {
-            &self.routes
-        }
-
-        async fn listen_remote(&self, _address: &str, port: u16) -> Result<u32, String> {
-            Ok(u32::from(port))
-        }
-
-        fn unlisten_remote(self: Arc<Self>, _address: String, _port: u32) {}
 
         fn lost(&self) -> impl Future<Output = ()> + Send {
             let dead = self.dead.clone();
@@ -504,6 +490,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    impl ForwardTransport for FakeTransport {
+        fn routes(&self) -> &RemoteRoutes {
+            &self.routes
+        }
+
+        async fn listen_remote(&self, _address: &str, port: u16) -> Result<u32, String> {
+            Ok(u32::from(port))
+        }
+
+        fn unlisten_remote(self: Arc<Self>, _address: String, _port: u32) {}
     }
 
     fn spec(rule: &str, kind: ForwardKind, bind_port: u16) -> ForwardSpec {
