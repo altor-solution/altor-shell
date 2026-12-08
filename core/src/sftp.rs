@@ -312,6 +312,20 @@ impl SftpChannels {
         }
     }
 
+    /// A channel that stopped answering is closed for every user, so the next open makes a new one instead of
+    /// handing the stuck one back.
+    pub(crate) fn evict(&self, key: &ConnKey, ready: &Arc<Ready>) {
+        let slot = {
+            let mut slots = self.lock();
+            let stuck = slots.by_conn.iter().find(|((k, _), slot)| {
+                k == key && matches!(&slot.state, State::Ready(r) if Arc::ptr_eq(r, ready))
+            });
+            let slot_key = stuck.map(|(slot_key, _)| slot_key.clone());
+            slot_key.and_then(|slot_key| slots.by_conn.remove(&slot_key))
+        };
+        slot.into_iter().for_each(close_slot);
+    }
+
     /// Runs `op` on the channel of connection `generation`; always answered with `Done`, preceded by one `Changed`
     /// per folder the operation altered. An old or unknown generation answers `Disconnected` without any traffic.
     pub fn run(&self, key: ConnKey, generation: u64, user: SftpUser, op_id: u64, op: FsOp) {
@@ -604,26 +618,30 @@ async fn delete(s: &RawSftpSession, path: &str, recursive: bool) -> Result<(), F
         }
         return s.rmdir(path).await.map(drop).map_err(fs_error);
     }
-    // Folders are emptied depth-first; a child found to be a link is unlinked and never entered.
-    let mut pending = vec![(path.to_owned(), 0usize)];
-    let mut emptied = Vec::new();
-    while let Some((dir, depth)) = pending.pop() {
-        if depth > MAX_DELETE_DEPTH {
+    // Folders are emptied depth-first along one path: files and links are removed up to the first sub-folder, which
+    // is entered; a folder found empty is removed and its parent listed again. Only that path and one listing are held,
+    // however big the tree. A child found to be a link is unlinked and never entered.
+    let mut path_down = vec![path.to_owned()];
+    while let Some(dir) = path_down.last().cloned() {
+        if path_down.len() > MAX_DELETE_DEPTH + 1 {
             return Err(FsError::new(FsErrorKind::Other, "the folder tree is too deep to delete"));
         }
+        let mut sub = None;
         for (name, _) in read_dir(s, &dir).await? {
             let child = remote_join(&dir, &name);
             if s.lstat(child.as_str()).await.map_err(fs_error)?.attrs.file_type() == FileType::Dir {
-                pending.push((child, depth + 1));
-            } else {
-                s.remove(child).await.map_err(fs_error)?;
+                sub = Some(child);
+                break;
+            }
+            s.remove(child).await.map_err(fs_error)?;
+        }
+        match sub {
+            Some(sub) => path_down.push(sub),
+            None => {
+                s.rmdir(dir).await.map_err(fs_error)?;
+                path_down.pop();
             }
         }
-        emptied.push(dir);
-    }
-    // Parents were visited before their children, so the reverse order removes children first.
-    for dir in emptied.into_iter().rev() {
-        s.rmdir(dir).await.map_err(fs_error)?;
     }
     Ok(())
 }
@@ -801,10 +819,19 @@ pub(crate) mod test_server {
         pub modes: Mutex<HashMap<String, u32>>,
         /// Path -> real path of a regular file served under another name, for names this machine cannot hold.
         pub aliases: Mutex<HashMap<String, String>>,
+        /// Folder -> that many made-up sub-folders (`e0`, `e1`, …) listed after its real entries; they exist nowhere else.
+        pub extra: Mutex<HashMap<String, u64>>,
+        /// Paths whose `stat` fails while `lstat` still answers.
+        pub failing_stat: Mutex<Vec<String>>,
+        /// Folder -> that many made-up empty files (`m0`, `m1`, …) it lists, describes and lets be removed, so a huge
+        /// tree costs no disk.
+        pub made_up_files: Mutex<HashMap<String, u64>>,
+        /// Made-up files removed so far.
+        pub removed: Mutex<std::collections::HashSet<String>>,
     }
 
     enum Dir {
-        Files(Option<Vec<File>>),
+        Files(Vec<File>),
         Endless(u64),
     }
 
@@ -879,7 +906,19 @@ pub(crate) mod test_server {
             self.knobs.links.lock().unwrap().contains_key(path)
         }
 
+        /// Whether `path` is one of the made-up files, not yet removed.
+        fn is_made_up(&self, path: &str) -> bool {
+            let count = self.knobs.made_up_files.lock().unwrap().get(&remote_parent(path)).copied().unwrap_or(0);
+            let index = remote_name(path).strip_prefix('m').and_then(|n| n.parse::<u64>().ok());
+            index.is_some_and(|n| n < count) && !self.knobs.removed.lock().unwrap().contains(path)
+        }
+
         fn attrs_of(&self, path: &str) -> Result<FileAttributes, StatusReply> {
+            if self.is_made_up(path) {
+                let mut attrs = FileAttributes::empty();
+                attrs.set_regular(true);
+                return Ok(attrs);
+            }
             if self.is_link(path) {
                 let mut attrs = FileAttributes::empty();
                 attrs.set_symlink(true);
@@ -946,7 +985,17 @@ pub(crate) mod test_server {
                 for alias in aliases.keys().filter(|a| remote_parent(a) == path) {
                     files.push(File::new(remote_name(alias), self.attrs_of(alias)?));
                 }
-                Dir::Files(Some(files))
+                let extra = self.knobs.extra.lock().unwrap().get(&path).copied().unwrap_or(0);
+                files.extend((0..extra).map(|n| File::dummy(format!("e{n}"))));
+                let made_up = self.knobs.made_up_files.lock().unwrap().get(&path).copied().unwrap_or(0);
+                for name in (0..made_up).map(|n| format!("m{n}")) {
+                    if self.is_made_up(&super::remote_join(&path, &name)) {
+                        let mut attrs = FileAttributes::empty();
+                        attrs.set_regular(true);
+                        files.push(File { filename: name, longname: String::new(), attrs });
+                    }
+                }
+                Dir::Files(files)
             };
             self.next += 1;
             let handle = format!("d{}", self.next);
@@ -957,7 +1006,11 @@ pub(crate) mod test_server {
         async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, StatusReply> {
             let key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
             match self.dirs.get_mut(&key) {
-                Some(Dir::Files(files)) => files.take().map(|files| Name { id, files }).ok_or_else(|| StatusCode::Eof.into()),
+                Some(Dir::Files(files)) if files.is_empty() => Err(StatusCode::Eof.into()),
+                Some(Dir::Files(files)) => {
+                    let batch = files.len().min(ENDLESS_BATCH as usize);
+                    Ok(Name { id, files: files.drain(..batch).collect() })
+                }
                 Some(Dir::Endless(next)) => {
                     let files = (*next..*next + ENDLESS_BATCH).map(|n| File::dummy(format!("f{n}"))).collect();
                     *next += ENDLESS_BATCH;
@@ -1049,6 +1102,9 @@ pub(crate) mod test_server {
         }
 
         async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusReply> {
+            if self.knobs.failing_stat.lock().unwrap().contains(&path) {
+                return Err(StatusCode::Failure.into());
+            }
             Ok(Attrs { id, attrs: self.attrs_of(&self.target_of(&path))? })
         }
 
@@ -1071,6 +1127,10 @@ pub(crate) mod test_server {
         async fn remove(&mut self, id: u32, filename: String) -> Result<Status, StatusReply> {
             if self.denied(&filename) {
                 return Err(StatusCode::PermissionDenied.into());
+            }
+            if self.is_made_up(&filename) {
+                self.knobs.removed.lock().unwrap().insert(filename);
+                return Ok(ok(id));
             }
             if self.knobs.links.lock().unwrap().remove(&filename).is_none() {
                 std::fs::remove_file(self.real(&filename)).map_err(io_status)?;
@@ -1495,6 +1555,26 @@ mod tests {
 
         assert_eq!(error.kind, FsErrorKind::TooLarge);
         assert!(rig.list("/").await.is_ok(), "the channel survives");
+    }
+
+    #[tokio::test]
+    async fn sftp_deleting_a_tree_bigger_than_any_listing_removes_all_of_it() {
+        let mut rig = Rig::new(30);
+        rig.open(view(1)).await;
+        // Each folder fits one listing; together they hold more entries than one listing may, as a big
+        // node_modules does.
+        let per_folder = MAX_LISTING as u64 * 6 / 10;
+        for dir in ["big/x", "big/x/inner", "big/y"] {
+            rig.make_dir(dir);
+        }
+        for dir in ["/big/x", "/big/y"] {
+            rig.knobs.made_up_files.lock().unwrap().insert(dir.into(), per_folder);
+        }
+
+        rig.op(FsOp::Delete { path: "/big".into(), recursive: true }).await.unwrap();
+
+        assert!(!rig.path("big").exists(), "the whole tree is gone");
+        assert_eq!(rig.knobs.removed.lock().unwrap().len() as u64, 2 * per_folder, "every file in it was removed");
     }
 
     #[tokio::test]

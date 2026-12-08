@@ -123,7 +123,8 @@ impl Bench {
         let dir = self.cache_entry(remote_path);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(ORIGIN), origin_text(&self.rig.key, remote_path)).unwrap();
-        let file = dir.join(remote_name(remote_path));
+        let file = dir.join(FILE_DIR).join(remote_name(remote_path));
+        std::fs::create_dir_all(dir.join(FILE_DIR)).unwrap();
         std::fs::write(&file, b"as synced").unwrap();
         set_mtime(&file, SystemTime::now() - age);
         let local = local_sig(&std::fs::metadata(&file).unwrap());
@@ -249,9 +250,10 @@ async fn edit_a_change_that_never_reached_the_server_is_not_cleaned_up() {
     let reported = b.until(|u| matches!(u.state, EditState::Unsynced { .. })).await;
 
     assert!(dir.exists(), "the edit is still there");
-    assert_eq!(std::fs::read(dir.join("precious.txt")).unwrap(), b"edited and never uploaded");
+    let file = dir.join(FILE_DIR).join("precious.txt");
+    assert_eq!(std::fs::read(&file).unwrap(), b"edited and never uploaded");
     assert_eq!(reported.remote_path, "/precious.txt");
-    assert_eq!(reported.state, EditState::Unsynced { local_path: dir.join("precious.txt") });
+    assert_eq!(reported.state, EditState::Unsynced { local_path: file });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -322,4 +324,33 @@ async fn edit_saving_still_works_while_a_big_transfer_holds_the_only_slot() {
     b.rig.knobs.release.notify_one();
     b.state(EditState::Synced).await;
     assert_eq!(b.rig.remote("notes.txt"), b"v2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_server_files_named_like_the_cache_bookkeeping_are_edited_like_any_other() {
+    let mut b = Bench::new();
+    b.rig.put_remote("d/.SYNCED", b"server synced");
+    b.rig.put_remote("d/.ORIGIN", b"server origin");
+
+    let (_, synced) = b.opened("/d/.SYNCED").await;
+    assert_eq!(std::fs::read(&synced).unwrap(), b"server synced", "what the app opens is the server's file");
+    let (_, origin) = b.opened("/d/.ORIGIN").await;
+    assert_eq!(std::fs::read(&origin).unwrap(), b"server origin");
+
+    let came_from = read_origin(&b.cache_entry("/d/.ORIGIN")).map(|(_, path)| path);
+    assert_eq!(came_from.as_deref(), Some("/d/.ORIGIN"), "the cache entry still knows where its file came from");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_a_folder_is_refused_without_downloading_anything() {
+    let mut b = Bench::new();
+    b.rig.put_remote("folder/inner.txt", b"inside");
+    b.rig.knobs.links.lock().unwrap().insert("/link".into(), "/folder".into());
+
+    for path in ["/folder", "/link"] {
+        b.open(path);
+        b.until(|u| u.remote_path == path && matches!(u.state, EditState::Failed(_))).await;
+    }
+
+    assert!(b.moves.iter().all(|u| u.name != "inner.txt"), "nothing inside was fetched: {:#?}", b.moves);
 }

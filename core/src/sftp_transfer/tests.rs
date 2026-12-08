@@ -820,3 +820,119 @@ async fn transfer_downloaded_files_are_marked_as_coming_from_the_internet() {
     let zone = std::fs::read_to_string(format!("{}:Zone.Identifier", rig.local_path("dl/m.txt").display())).unwrap();
     assert!(zone.contains("ZoneId=3"), "{zone:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_keep_both_copy_keeps_its_new_name_across_a_dropped_connection() {
+    let mut rig = Rig::new();
+    let data = bytes(3 * MB, 14);
+    rig.put_remote("f.bin", b"theirs");
+    rig.put_local("f.bin", &data);
+    let net = rig.net.clone();
+    rig.on_transfer(MB, move || net.kill());
+
+    rig.enqueue(vec![rig.up("f.bin", "/")], 1);
+    let job = rig.state("f.bin", conflict).await.job;
+    rig.resolve(job, Choice::KeepBoth);
+    rig.state("f (1).bin", |s| matches!(s, TransferState::Paused { .. })).await;
+    let landed = rig.until(|u| u.job == job && u.state == TransferState::Done).await;
+
+    assert_eq!(landed.name, "f (1).bin", "the copy lands under the name it was given, not a second one");
+    assert!(rig.remote("f (1).bin") == data);
+    assert_eq!(rig.remote("f.bin"), b"theirs");
+    assert!(rig.parts().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_cancel_while_disconnected_still_removes_the_partial_file() {
+    let mut rig = Rig::with(30, |_| Duration::from_millis(100));
+    let cut = |rig: &Rig| {
+        let net = rig.net.clone();
+        let at = rig.knobs.transferred.load(SeqCst) as usize + MB;
+        rig.on_transfer(at, move || {
+            net.refuse.store(true, SeqCst);
+            net.kill();
+        });
+    };
+
+    // Cancelled while paused: removed once the queue has reconnected.
+    rig.put_local("p.bin", &bytes(3 * MB, 15));
+    cut(&rig);
+    rig.enqueue(vec![rig.up("p.bin", "/")], 1);
+    let paused = rig.state("p.bin", |s| matches!(s, TransferState::Paused { .. })).await;
+    rig.send(TransferCmd::Cancel { job: paused.job });
+    rig.state("p.bin", |s| *s == TransferState::Cancelled).await;
+    assert_eq!(rig.parts().len(), 1, "nothing can be removed while disconnected");
+    rig.net.refuse.store(false, SeqCst);
+    wait_until(|| rig.parts().is_empty()).await;
+
+    // Cancelled after the queue gave up: removed at the next connection to that server.
+    rig.put_local("g.bin", &bytes(3 * MB, 16));
+    cut(&rig);
+    rig.enqueue(vec![rig.up("g.bin", "/")], 1);
+    let failed = rig.state("g.bin", |s| matches!(s, TransferState::Failed(_))).await;
+    rig.send(TransferCmd::Cancel { job: failed.job });
+    rig.state("g.bin", |s| *s == TransferState::Cancelled).await;
+    rig.net.refuse.store(false, SeqCst);
+    assert_eq!(rig.parts().len(), 1);
+    rig.transfers.connected(rig.key.clone());
+    wait_until(|| rig.parts().is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_server_tree_of_too_many_folders_is_refused_before_anything_is_created() {
+    let mut rig = Rig::new();
+    for dir in ["wide/a", "wide/b", "wide/c"] {
+        std::fs::create_dir_all(rig.remote_path(dir)).unwrap();
+    }
+    // Every listing fits the per-folder limit; together they hold more than a drop may.
+    rig.knobs.extra.lock().unwrap().insert("/wide/a".into(), MAX_BATCH_FILES as u64 - 2);
+
+    rig.enqueue(vec![rig.down("/wide", "dl")], 1);
+    let refused = rig.state("wide", |s| matches!(s, TransferState::Failed(_))).await;
+
+    assert!(matches!(&refused.state, TransferState::Failed(e) if e.kind == FsErrorKind::TooLarge), "{:?}", refused.state);
+    let created: Vec<_> = std::fs::read_dir(rig.local_path("dl")).unwrap().collect();
+    assert!(created.is_empty(), "nothing was created: {created:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_server_whose_file_channel_hangs_is_given_up_on_and_never_reused() {
+    let mut rig = Rig::with(1, quick_retry);
+    // A Files view shares the connection's channel, so the hung one stays registered unless it is replaced.
+    let net = rig.net.clone();
+    let tab = rig.pool.begin(rig.key.clone(), HolderId::Tab(1), move || {
+        let attempt = net.connect();
+        async move { attempt }
+    });
+    let (lease, conn) = tab.wait().await.unwrap();
+    rig.channels.open(conn, lease, SftpUser::View(1));
+    std::fs::create_dir(rig.remote_path("stuck")).unwrap();
+    *rig.knobs.stall.lock().unwrap() = Some("/stuck".into());
+
+    rig.enqueue(vec![rig.down("/stuck", "dl")], 1);
+    // Bounded here: a queue that never gives up keeps reporting, so waiting for silence would never end.
+    let gave_up = tokio::time::timeout(WAIT, rig.state("stuck", |s| matches!(s, TransferState::Failed(_))))
+        .await
+        .expect("the queue kept retrying a channel that never answers");
+
+    assert!(matches!(&gave_up.state, TransferState::Failed(e) if e.kind == FsErrorKind::Disconnected), "{:?}", gave_up.state);
+    assert!(rig.knobs.opened.load(SeqCst) > 1, "a later attempt opened a fresh channel instead of the hung one");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_overwrite_never_goes_ahead_without_knowing_the_file_mode() {
+    let mut rig = Rig::new();
+    rig.put_remote("secret.env", b"old secret");
+    rig.knobs.modes.lock().unwrap().insert("/secret.env".into(), 0o600);
+    rig.knobs.failing_stat.lock().unwrap().push("/secret.env".into());
+    rig.put_local("secret.env", b"new secret");
+
+    rig.enqueue(vec![rig.up("secret.env", "/")], 1);
+    let job = rig.state("secret.env", conflict).await.job;
+    rig.resolve(job, Choice::Overwrite);
+    let ended = rig.until(|u| u.job == job && matches!(u.state, TransferState::Done | TransferState::Failed(_))).await;
+
+    assert!(matches!(ended.state, TransferState::Failed(_)), "{:?}", ended.state);
+    assert_eq!(rig.remote("secret.env"), b"old secret");
+    assert!(rig.parts().is_empty());
+}

@@ -256,7 +256,7 @@ enum Input {
     Cmd(TransferCmd),
     Edit(EditJob),
     Connected(ConnKey),
-    Linked { key: ConnKey, epoch: u64, result: Result<Arc<Ready>, (LostKind, String)> },
+    Linked { key: ConnKey, epoch: u64, result: Result<(Arc<Ready>, AbortHandle), (LostKind, String)> },
     Lost { key: ConnKey, epoch: u64 },
     Rejoin { key: ConnKey, epoch: u64 },
     Expanded { batch: BatchId, epoch: u64, result: Result<Vec<(JobId, Found)>, FsError> },
@@ -271,6 +271,8 @@ enum Report {
     Claim { name: String, reply: oneshot::Sender<bool> },
     /// An edit upload finished and the server copy looked like this.
     Landed(Sig),
+    /// A partial file a cancelled run could not delete: the connection failed first.
+    Leftover(String),
     Finished(Outcome),
 }
 
@@ -309,10 +311,14 @@ struct Queue {
     attempt: u32,
     /// The queue has claimed `HolderId::Transfers` on the pool and not given it back.
     holding: bool,
+    /// The task waiting for the linked connection to die; replaced, never piled up, as links come and go.
+    watch: Option<AbortHandle>,
     live: usize,
     conflicts: usize,
     /// Partial files of cancelled jobs still being deleted; the channel stays open for them.
     cleaning: usize,
+    /// Remote partial files of cancelled or skipped jobs still to delete, as soon as the queue is connected.
+    orphans: Vec<String>,
     /// Jobs started outside `urgent`, counted against the limit.
     running: usize,
     normal: VecDeque<JobId>,
@@ -341,6 +347,8 @@ struct Job {
     source: String,
     dest_dir: String,
     name: String,
+    /// The name Keep both numbered, once it has claimed a new one: later runs keep that name rather than pick again.
+    original: Option<String>,
     priority: bool,
     /// A dropped item not yet known to be a file or a folder.
     root: bool,
@@ -384,6 +392,8 @@ struct Root {
     source: String,
     dest_dir: String,
     name: String,
+    /// A copy for an edit session: a folder is refused before anything inside it is fetched.
+    file_only: bool,
 }
 
 fn is_live(state: &TransferState) -> bool {
@@ -425,6 +435,10 @@ impl<C: SftpOpener> Manager<C> {
                 let stranded: Vec<JobId> =
                     self.jobs.iter().filter(|(_, j)| j.key == key && j.stranded).map(|(&id, _)| id).collect();
                 stranded.into_iter().for_each(|id| self.retry(id));
+                // Partial files left from when the server was unreachable are deleted now that it is reachable again.
+                if self.queues.get(&key).is_some_and(|q| !q.orphans.is_empty() && matches!(q.link, Link::Down)) {
+                    self.connect(&key);
+                }
             }
             Input::Linked { key, epoch, result } => self.linked(&key, epoch, result),
             Input::Lost { key, epoch } => {
@@ -520,6 +534,8 @@ impl<C: SftpOpener> Manager<C> {
             if let Some((choice, tie)) = &edit {
                 job.choice = Some(*choice);
                 job.edit = Some(tie.clone());
+                // A name that turns out taken on a later run is settled by the same answer, not by asking.
+                self.batches.entry(batch).or_default().policy = Some(*choice);
             }
             let id = self.insert(job);
             self.batches.entry(batch).or_default().pending.push(id);
@@ -636,7 +652,8 @@ impl<C: SftpOpener> Manager<C> {
     /// Nothing is left to do on `key`: the claim on the connection and the channel are given back.
     fn idle_check(&mut self, key: &ConnKey) {
         let Some(q) = self.queues.get_mut(key) else { return };
-        if q.live > 0 || q.cleaning > 0 {
+        // While reconnecting, partial files still to delete keep the queue going until it is connected.
+        if q.live > 0 || q.cleaning > 0 || (!q.orphans.is_empty() && matches!(q.link, Link::Joining | Link::Waiting)) {
             return;
         }
         q.link = Link::Down;
@@ -715,8 +732,8 @@ impl<C: SftpOpener> Manager<C> {
     /// A job that may start: its destination is claimed, or it waits in `Conflict` (or, chosen to overwrite, until
     /// the other job is done with the name).
     fn ready_or_conflict(&mut self, id: JobId) -> bool {
-        let choice = self.jobs[&id].choice;
-        if choice == Some(Choice::KeepBoth) || self.take_lock(id) {
+        let (choice, named) = (self.jobs[&id].choice, self.jobs[&id].original.is_some());
+        if (choice == Some(Choice::KeepBoth) && !named) || self.take_lock(id) {
             return true;
         }
         if choice == Some(Choice::Overwrite) {
@@ -744,6 +761,12 @@ impl<C: SftpOpener> Manager<C> {
         }
         let Some(job) = self.jobs.get_mut(&id) else { return };
         job.choice = Some(choice);
+        // Asked again about a name Keep both picked earlier: Keep both numbers the original name afresh.
+        if let (Some(original), Choice::KeepBoth) = (job.original.take(), choice) {
+            self.release_lock(id);
+            self.jobs.get_mut(&id).expect("checked above").name = original;
+            self.refresh_busy(id);
+        }
         self.set(id, TransferState::Queued);
         self.push(id);
     }
@@ -779,20 +802,44 @@ impl<C: SftpOpener> Manager<C> {
         self.pump(&key);
     }
 
-    /// Deletes the partial file of a job that is not copying — remotely only while connected.
+    /// Deletes the partial file of a job that is not copying — a remote one as soon as the queue is connected.
     fn drop_temp(&mut self, id: JobId) {
         let Some(job) = self.jobs.get_mut(&id) else { return };
         let Some(temp) = job.temp.take() else { return };
         match job.direction {
             Direction::Download => drop(std::fs::remove_file(temp)),
             Direction::Upload => {
-                if let Some(Link::Up(ready)) = self.queues.get(&job.key).map(|q| &q.link) {
-                    let ready = ready.clone();
-                    tokio::spawn(async move { drop(ready.session.remove(temp).await) });
-                }
+                let key = job.key.clone();
+                self.queue(&key).orphans.push(temp);
+                self.clean(&key);
             }
         }
         self.refresh_busy(id);
+    }
+
+    /// Deletes the remote partial files still to delete, while connected; one the connection fails under is kept for
+    /// the next time. Runs as a cleanup, so the channel stays open until it is done.
+    fn clean(&mut self, key: &ConnKey) {
+        let run = self.new_id();
+        let tx = self.tx.clone();
+        let q = self.queue(key);
+        let Link::Up(ready) = &q.link else { return };
+        if q.orphans.is_empty() {
+            return;
+        }
+        let (ready, temps) = (ready.clone(), std::mem::take(&mut q.orphans));
+        q.cleaning += 1;
+        self.cleanups.insert(run, key.clone());
+        tokio::spawn(async move {
+            let mut up = true;
+            for temp in temps {
+                up = up && remove_part(&ready.session, &temp).await;
+                if !up {
+                    let _ = tx.send(Input::Report { job: 0, run, report: Report::Leftover(temp) });
+                }
+            }
+            let _ = tx.send(Input::Report { job: 0, run, report: Report::Finished(Outcome::Cancelled) });
+        });
     }
 
     fn retry(&mut self, id: JobId) {
@@ -858,7 +905,8 @@ impl<C: SftpOpener> Manager<C> {
             source: job.source.clone(),
             dest_dir: job.dest_dir.clone(),
             name: job.name.clone(),
-            choice: job.choice,
+            // A name Keep both already picked is kept: the run only checks that it is still free.
+            choice: if job.original.is_some() { None } else { job.choice },
             temp: job.temp.clone(),
             sig: job.sig,
             expect: job.edit.as_ref().and_then(|t| t.expect),
@@ -877,7 +925,9 @@ impl<C: SftpOpener> Manager<C> {
 
     fn report(&mut self, id: JobId, run: u64, report: Report) {
         if let Some(key) = self.cleanups.get(&run).cloned() {
-            if let Report::Finished(_) = report {
+            if let Report::Leftover(temp) = report {
+                self.queue(&key).orphans.push(temp);
+            } else if let Report::Finished(_) = report {
                 self.cleanups.remove(&run);
                 if let Some(q) = self.queues.get_mut(&key) {
                     q.cleaning -= 1;
@@ -894,6 +944,12 @@ impl<C: SftpOpener> Manager<C> {
                 self.refresh_busy(id);
             }
             Report::Progress { done, total } => {
+                // Bytes moved: the link works, so a later loss starts a fresh round of reconnect attempts.
+                if job.rate.front().is_some_and(|&(_, from)| done > from)
+                    && let Some(q) = self.queues.get_mut(&job.key)
+                {
+                    q.attempt = 0;
+                }
                 let now = Instant::now();
                 job.rate.push_back((now, done));
                 while job.rate.len() > 1 && now.duration_since(job.rate[0].0) > RATE_WINDOW {
@@ -911,7 +967,8 @@ impl<C: SftpOpener> Manager<C> {
                 if !taken {
                     self.release_lock(id);
                     let job = self.jobs.get_mut(&id).expect("checked above");
-                    job.name = name;
+                    let original = std::mem::replace(&mut job.name, name);
+                    job.original.get_or_insert(original);
                     if let Some(lock) = lock {
                         job.lock = Some(lock.clone());
                         self.queue(&key).locks.insert(lock, id);
@@ -926,6 +983,8 @@ impl<C: SftpOpener> Manager<C> {
                     tie.landed = Some(sig);
                 }
             }
+            // Only a cancelled run reports one, and those are handled above.
+            Report::Leftover(_) => {}
             Report::Finished(outcome) => self.finish(id, outcome),
         }
     }
@@ -936,6 +995,9 @@ impl<C: SftpOpener> Manager<C> {
         if let Some(run) = job.run.take().filter(|r| r.counted) {
             drop(run);
             self.queue(&key).running -= 1;
+        }
+        if matches!(outcome, Outcome::Done | Outcome::Landed { .. }) {
+            self.queue(&key).attempt = 0;
         }
         match outcome {
             Outcome::Done => {
@@ -994,32 +1056,37 @@ impl<C: SftpOpener> Manager<C> {
                     .await
                     .map_err(|e| (LostKind::Network, e.message))?;
                 let (tx, key) = (tx.clone(), key.clone());
-                tokio::spawn(async move {
+                let watch = tokio::spawn(async move {
                     conn.lost().await;
                     let _ = tx.send(Input::Lost { key, epoch });
                 });
-                Ok(ready)
+                Ok((ready, watch.abort_handle()))
             }
             .await;
             let _ = tx.send(Input::Linked { key, epoch, result });
         });
     }
 
-    fn linked(&mut self, key: &ConnKey, epoch: u64, result: Result<Arc<Ready>, (LostKind, String)>) {
+    fn linked(&mut self, key: &ConnKey, epoch: u64, result: Result<(Arc<Ready>, AbortHandle), (LostKind, String)>) {
         let Some(q) = self.queues.get_mut(key) else { return };
         if q.epoch != epoch || !matches!(q.link, Link::Joining) {
             // An answer for a link given up since; a queue gone idle must not keep a channel user it never released.
             if result.is_ok() && matches!(q.link, Link::Down) {
                 self.sftp.close(key, &SftpUser::Transfers);
             }
+            if let Ok((_, watch)) = &result {
+                watch.abort();
+            }
             return;
         }
-        let ready = match result {
-            Ok(ready) => ready,
+        let (ready, watch) = match result {
+            Ok(linked) => linked,
             Err((kind, reason)) => return self.reconnect(key, kind, reason),
         };
+        if let Some(old) = q.watch.replace(watch) {
+            old.abort();
+        }
         q.link = Link::Up(ready);
-        q.attempt = 0;
         for id in std::mem::take(&mut q.paused).into_iter().rev() {
             let Some(job) = self.jobs.get(&id).filter(|j| matches!(j.state, TransferState::Paused { .. })) else { continue };
             if job.root {
@@ -1031,13 +1098,17 @@ impl<C: SftpOpener> Manager<C> {
                 if priority { q.urgent.push_front(id) } else { q.normal.push_front(id) }
             }
         }
+        self.clean(key);
         self.pump(key);
     }
 
     /// The link died, or stopped answering: every copy pauses, the channel goes, and the queue reconnects.
     fn lose(&mut self, key: &ConnKey, reason: String) {
         let Some(q) = self.queues.get_mut(key).filter(|q| matches!(q.link, Link::Up(_))) else { return };
-        q.link = Link::Down;
+        if let Link::Up(ready) = std::mem::replace(&mut q.link, Link::Down) {
+            // Gone for every user: one that merely stopped answering would otherwise be handed back on reconnect.
+            self.sftp.evict(key, &ready);
+        }
         q.epoch += 1;
         self.sftp.close(key, &SftpUser::Transfers);
         let hit: Vec<JobId> = self
@@ -1071,7 +1142,6 @@ impl<C: SftpOpener> Manager<C> {
             self.queue(key).paused.push(id);
             self.set(id, TransferState::Paused { reason: reason.clone() });
         }
-        self.queue(key).attempt = 0;
         self.reconnect(key, LostKind::Network, reason);
     }
 
@@ -1116,7 +1186,7 @@ impl<C: SftpOpener> Manager<C> {
             .filter_map(|id| {
                 let job = self.jobs.get(&id).filter(|j| j.state == TransferState::Expanding)?;
                 let (source, dest_dir, name) = (job.source.clone(), job.dest_dir.clone(), job.name.clone());
-                Some(Root { id, direction: job.direction, source, dest_dir, name })
+                Some(Root { id, direction: job.direction, source, dest_dir, name, file_only: job.edit.is_some() })
             })
             .collect();
         if roots.is_empty() {
@@ -1185,6 +1255,7 @@ impl<C: SftpOpener> Manager<C> {
             }
         }
         if let Some(key) = key {
+            self.queue(&key).attempt = 0;
             self.pump(&key);
         }
     }
@@ -1198,9 +1269,11 @@ impl Queue {
             epoch: 0,
             attempt: 0,
             holding: false,
+            watch: None,
             live: 0,
             conflicts: 0,
             cleaning: 0,
+            orphans: Vec::new(),
             running: 0,
             normal: VecDeque::new(),
             urgent: VecDeque::new(),
@@ -1231,6 +1304,7 @@ impl Job {
             source,
             dest_dir,
             name,
+            original: None,
             priority,
             root,
             state: if root { TransferState::Expanding } else { TransferState::Queued },
@@ -1331,11 +1405,21 @@ async fn walk_remote(s: &RawSftpSession, root: &Root) -> Result<Found, FsError> 
     if !s.stat(root.source.as_str()).await.map_err(sftp::fs_error)?.attrs.is_dir() {
         return Ok(Found::File);
     }
+    if root.file_only {
+        return Ok(Found::Failed(FsError::new(FsErrorKind::Other, "that is not a file")));
+    }
     let dest = local_child(Path::new(&root.dest_dir), &root.name)?;
     let (mut dirs, mut files, mut skipped) = (vec![dest.to_string_lossy().into_owned()], Vec::new(), Vec::new());
     let mut pending = vec![(root.source.clone(), dest, 0usize)];
+    // Every entry found counts, folders and skipped names too, so nothing the walk keeps can grow without bound.
+    let mut found = 0usize;
     while let Some((dir, local, depth)) = pending.pop() {
-        for (name, attrs) in sftp::read_dir(s, &dir).await? {
+        let listing = sftp::read_dir(s, &dir).await?;
+        found += listing.len();
+        if found > MAX_BATCH_FILES {
+            return Err(too_large(format!("the drop holds more than {MAX_BATCH_FILES} files and folders")));
+        }
+        for (name, attrs) in listing {
             if attrs.file_type() == FileType::Symlink {
                 skipped.push((name, SkipReason::Symlink));
                 continue;
@@ -1353,9 +1437,6 @@ async fn walk_remote(s: &RawSftpSession, root: &Root) -> Result<Found, FsError> 
                 pending.push((source, path, depth + 1));
             } else {
                 files.push(Child { source, dest_dir: local.to_string_lossy().into_owned(), name });
-                if files.len() > MAX_BATCH_FILES {
-                    return Err(too_large(format!("the drop holds more than {MAX_BATCH_FILES} files")));
-                }
             }
         }
     }
@@ -1500,15 +1581,16 @@ impl Work {
         let (target, mode) = match existing {
             Some(_) if overwrite => {
                 let target = real_target(s, &dest).await?;
-                let attrs = s.stat(target.as_str()).await.ok().map(|a| a.attrs);
+                // Never replaced without knowing its mode; a lost connection pauses like any other.
+                let attrs = s.stat(target.as_str()).await.map_err(fail)?.attrs;
                 // Compared with what a link points at, which is what the download read and this replaces.
                 if let Some(expect) = self.expect {
-                    let now = attrs.as_ref().map(|a| Sig { size: a.size.unwrap_or(0), mtime: a.mtime.map_or(0, u64::from) });
-                    if now != Some(expect) {
+                    let now = Sig { size: attrs.size.unwrap_or(0), mtime: attrs.mtime.map_or(0, u64::from) };
+                    if now != expect {
                         return Err(Stop::Changed);
                     }
                 }
-                let mode = attrs.and_then(|a| a.permissions).map(|p| p & 0o7777);
+                let mode = attrs.permissions.map(|p| p & 0o7777);
                 (target, mode)
             }
             _ => (dest.clone(), None),
@@ -1526,8 +1608,10 @@ impl Work {
         // Closed and checked before anything is renamed: a write the server failed late shows up here.
         let closed = s.close(handle).await.map_err(fail);
         if let Err(Stop::Cancelled) = copied {
-            if let Some(temp) = temp {
-                let _ = s.remove(temp).await;
+            if let Some(temp) = temp
+                && !remove_part(s, &temp).await
+            {
+                self.report(Report::Leftover(temp));
             }
             return Err(Stop::Cancelled);
         }
@@ -1800,6 +1884,11 @@ async fn remote_existing(s: &RawSftpSession, path: &str) -> Result<Option<(u64, 
         Err(e) if e.kind == FsErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Deletes a partial file; `false` when the connection failed first, so it may still be there.
+async fn remove_part(s: &RawSftpSession, temp: &str) -> bool {
+    !matches!(s.remove(temp).await.map_err(sftp::fs_error), Err(e) if e.kind == FsErrorKind::Disconnected)
 }
 
 /// The file a link at `path` points at, or `path` itself when it is not a link.

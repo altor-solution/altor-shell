@@ -2,8 +2,8 @@
 //! every save is uploaded back — never over a server copy that changed meanwhile, and never at the cost of an edit
 //! that has not reached the server yet.
 //!
-//! One manager task owns every session. The cache entry of a session holds the file plus two small files that outlive
-//! the program: `.synced` (what the local file and the server copy looked like at the last sync, so an edit that never
+//! One manager task owns every session. The cache entry of a session holds the file, in a folder of its own so no
+//! server name can collide with the rest, plus two small files that outlive the program: `.synced` (what the local file and the server copy looked like at the last sync, so an edit that never
 //! got uploaded can be told from a copy that matches the server) and `.origin` (where the file came from).
 
 use std::collections::HashMap;
@@ -33,6 +33,8 @@ const EXECUTABLE: &[&str] = &[
 ];
 const MARKER: &str = ".synced";
 const ORIGIN: &str = ".origin";
+/// The folder of a cache entry that holds the edited file.
+const FILE_DIR: &str = "f";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditChoice {
@@ -244,14 +246,14 @@ impl Manager {
         }
         let name = remote_name(&remote_path).to_owned();
         let dir = self.root.join(digest(&key_text(&key))).join(digest(&remote_path));
-        let path = match local_child(&dir, &name) {
+        let path = match local_child(&dir.join(FILE_DIR), &name) {
             Ok(path) if !refused(&name) => path,
             _ => {
                 let error = FsError::new(FsErrorKind::UnsafeName, format!("{name:?} is not opened from a server: download it instead"));
                 return self.announce(0, &key, &remote_path, EditState::Failed(error));
             }
         };
-        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(ORIGIN), origin_text(&key, &remote_path))) {
+        if let Err(e) = std::fs::create_dir_all(dir.join(FILE_DIR)).and_then(|()| std::fs::write(dir.join(ORIGIN), origin_text(&key, &remote_path))) {
             return self.announce(0, &key, &remote_path, EditState::Failed(FsError::new(FsErrorKind::Other, e.to_string())));
         }
         self.next += 1;
@@ -288,7 +290,7 @@ impl Manager {
         let spec = JobSpec {
             direction: Direction::Download,
             source: s.remote_path.clone(),
-            dest_dir: s.dir.to_string_lossy().into_owned(),
+            dest_dir: s.dir.join(FILE_DIR).to_string_lossy().into_owned(),
             priority: true,
         };
         self.send(id, spec, Choice::Overwrite, None);
@@ -435,7 +437,7 @@ impl Manager {
             let Ok(entries) = std::fs::read_dir(&key_dir) else { continue };
             for dir in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
                 let Some((key, remote_path)) = read_origin(&dir) else { continue };
-                let Ok(file) = local_child(&dir, remote_name(&remote_path)) else { continue };
+                let Ok(file) = local_child(&dir.join(FILE_DIR), remote_name(&remote_path)) else { continue };
                 let meta = std::fs::metadata(&file).ok();
                 let dirty = match (&meta, read_marker(&dir)) {
                     (Some(meta), Some(marker)) => local_sig(meta) != marker.local,
@@ -517,10 +519,10 @@ fn digest(text: &str) -> String {
     Sha1::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A name that is opened by running it, or that would overwrite the files this module keeps beside the edited one.
+/// A name that is opened by running it.
 fn refused(name: &str) -> bool {
     let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase());
-    extension.is_some_and(|ext| EXECUTABLE.contains(&ext.as_str())) || name == MARKER || name == ORIGIN
+    extension.is_some_and(|ext| EXECUTABLE.contains(&ext.as_str()))
 }
 
 #[cfg(test)]
