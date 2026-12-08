@@ -121,23 +121,23 @@ fn conflict(s: &TransferState) -> bool {
     matches!(s, TransferState::Conflict { .. })
 }
 
-struct Rig {
-    server: tempfile::TempDir,
-    local: tempfile::TempDir,
-    knobs: Arc<Knobs>,
+pub(crate) struct Rig {
+    pub(crate) server: tempfile::TempDir,
+    pub(crate) local: tempfile::TempDir,
+    pub(crate) knobs: Arc<Knobs>,
     net: Arc<Net>,
     pool: Pool<FakeConn>,
-    channels: SftpChannels,
-    transfers: Transfers,
-    events: mpsc::UnboundedReceiver<SftpEvent>,
-    key: ConnKey,
+    pub(crate) channels: SftpChannels,
+    pub(crate) transfers: Transfers,
+    pub(crate) events: mpsc::UnboundedReceiver<SftpEvent>,
+    pub(crate) key: ConnKey,
     seen: Vec<TransferUpdate>,
     changed: Vec<String>,
     next_op: u64,
 }
 
 impl Rig {
-    fn new() -> Rig {
+    pub(crate) fn new() -> Rig {
         Rig::with(30, quick_retry)
     }
 
@@ -185,11 +185,11 @@ impl Rig {
         self.local.path().join(rel)
     }
 
-    fn remote_path(&self, rel: &str) -> PathBuf {
+    pub(crate) fn remote_path(&self, rel: &str) -> PathBuf {
         self.server.path().join(rel.trim_start_matches('/'))
     }
 
-    fn put(path: PathBuf, data: &[u8]) {
+    pub(crate) fn put(path: PathBuf, data: &[u8]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, data).unwrap();
     }
@@ -198,11 +198,11 @@ impl Rig {
         Rig::put(self.local_path(rel), data);
     }
 
-    fn put_remote(&self, rel: &str, data: &[u8]) {
+    pub(crate) fn put_remote(&self, rel: &str, data: &[u8]) {
         Rig::put(self.remote_path(rel), data);
     }
 
-    fn remote(&self, rel: &str) -> Vec<u8> {
+    pub(crate) fn remote(&self, rel: &str) -> Vec<u8> {
         std::fs::read(self.remote_path(rel)).unwrap()
     }
 

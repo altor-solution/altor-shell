@@ -16,6 +16,7 @@ use russh_sftp::protocol::{FileAttributes, FileType, SftpHandle, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
 
+use crate::sftp_edit::EditUpdate;
 use crate::sftp_transfer::TransferUpdate;
 use crate::ssh::{ConnKey, Connection, Lease, TabId};
 
@@ -140,6 +141,8 @@ pub enum SftpEvent {
     Changed { key: ConnKey, dir: String },
     /// A queued upload or download changed state.
     Transfer(TransferUpdate),
+    /// An edit session of a server file moved on.
+    Edit(EditUpdate),
 }
 
 // ---------------------------------------------------------------------------------------------------------------

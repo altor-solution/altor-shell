@@ -147,6 +147,40 @@ pub(crate) struct Connect {
     pub(crate) known_key_algs: Vec<Algorithm>,
 }
 
+/// A copy made for an edit session: it starts at once, answers conflicts itself and tells the session how it ended.
+pub(crate) struct EditJob {
+    pub(crate) key: ConnKey,
+    pub(crate) connect: Connect,
+    pub(crate) spec: JobSpec,
+    /// The answer to a name already taken, given in advance: nobody is asked about an edit being saved.
+    pub(crate) choice: Choice,
+    /// An upload only goes ahead while the server copy still looks like this; otherwise it stops with `Changed`.
+    pub(crate) expect: Option<Sig>,
+    pub(crate) session: u64,
+    pub(crate) reply: mpsc::UnboundedSender<(u64, EditOutcome)>,
+}
+
+/// How a copy made for an edit session ended.
+pub(crate) enum EditOutcome {
+    /// The server copy, as it looked when the download started, is now in the cache.
+    Downloaded { remote: Sig },
+    /// The local file as it looked when the upload started is now on the server, which then looked like `remote`.
+    Uploaded { local: Sig, remote: Sig },
+    /// The server copy is not the one the edit started from; nothing was written.
+    Changed,
+    Failed(FsError),
+}
+
+/// What a job of an edit session carries beyond an ordinary one.
+#[derive(Clone)]
+struct EditTie {
+    session: u64,
+    reply: mpsc::UnboundedSender<(u64, EditOutcome)>,
+    expect: Option<Sig>,
+    /// The server copy right after the upload that just finished.
+    landed: Option<Sig>,
+}
+
 pub(crate) type Joined<C> = Pin<Box<dyn Future<Output = Result<(Lease, Arc<C>), ConnError>> + Send>>;
 /// Registers `HolderId::Transfers` on the connection for the key — within the call, so it is ordered with the
 /// queue's releases — and resolves to the lease.
@@ -204,6 +238,11 @@ impl Transfers {
         let _ = self.tx.send(Input::Cmd(cmd));
     }
 
+    /// Queues one copy for an edit session, ahead of every ordinary one.
+    pub(crate) fn edit(&self, job: EditJob) {
+        let _ = self.tx.send(Input::Edit(job));
+    }
+
     /// Some holder connected to `key`: jobs that gave up for want of that connection start again.
     pub(crate) fn connected(&self, key: ConnKey) {
         let _ = self.tx.send(Input::Connected(key));
@@ -215,6 +254,7 @@ impl Transfers {
 
 enum Input {
     Cmd(TransferCmd),
+    Edit(EditJob),
     Connected(ConnKey),
     Linked { key: ConnKey, epoch: u64, result: Result<Arc<Ready>, (LostKind, String)> },
     Lost { key: ConnKey, epoch: u64 },
@@ -229,11 +269,15 @@ enum Report {
     Progress { done: u64, total: u64 },
     /// May the job write to `name` instead? Answered after the destination lock has moved, or not.
     Claim { name: String, reply: oneshot::Sender<bool> },
+    /// An edit upload finished and the server copy looked like this.
+    Landed(Sig),
     Finished(Outcome),
 }
 
 enum Outcome {
     Done,
+    /// An edit upload found the server copy changed.
+    Changed,
     /// A download is complete in `temp`; the manager moves it into place, checking the name is still free first.
     Landed { temp: PathBuf, dest: PathBuf, overwrite: bool },
     Conflict { size: u64, mtime: u64 },
@@ -243,10 +287,10 @@ enum Outcome {
 
 /// What a source looked like when its copy started; a resume needs both unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Sig {
-    size: u64,
+pub(crate) struct Sig {
+    pub(crate) size: u64,
     /// In the finest unit the source side offers: nanoseconds locally, seconds over SFTP.
-    mtime: u64,
+    pub(crate) mtime: u64,
 }
 
 enum Link {
@@ -310,6 +354,7 @@ struct Job {
     rate: VecDeque<(Instant, u64)>,
     /// Failed for want of a connection: a later connect to its key retries it.
     stranded: bool,
+    edit: Option<EditTie>,
 }
 
 struct Run {
@@ -371,6 +416,11 @@ impl<C: SftpOpener> Manager<C> {
     fn handle(&mut self, input: Input) {
         match input {
             Input::Cmd(cmd) => self.command(cmd),
+            Input::Edit(job) => {
+                let EditJob { key, connect, spec, choice, expect, session, reply } = job;
+                let tie = EditTie { session, reply, expect, landed: None };
+                self.enqueue(key, connect, vec![JobSpec { priority: true, ..spec }], Some((choice, tie)));
+            }
             Input::Connected(key) => {
                 let stranded: Vec<JobId> =
                     self.jobs.iter().filter(|(_, j)| j.key == key && j.stranded).map(|(&id, _)| id).collect();
@@ -396,7 +446,7 @@ impl<C: SftpOpener> Manager<C> {
         match cmd {
             TransferCmd::Enqueue { key, target, auth, known_key_algs, batch, max_parallel } => {
                 self.parallel = max_parallel.clamp(1, MAX_PARALLEL);
-                self.enqueue(key, Connect { target, auth, known_key_algs }, batch);
+                self.enqueue(key, Connect { target, auth, known_key_algs }, batch, None);
             }
             TransferCmd::Resolve { job, choice, apply_to_batch } => {
                 let Some(j) = self.jobs.get(&job).filter(|j| matches!(j.state, TransferState::Conflict { .. })) else {
@@ -443,7 +493,7 @@ impl<C: SftpOpener> Manager<C> {
         self.next_id
     }
 
-    fn enqueue(&mut self, key: ConnKey, connect: Connect, specs: Vec<JobSpec>) {
+    fn enqueue(&mut self, key: ConnKey, connect: Connect, specs: Vec<JobSpec>, edit: Option<(Choice, EditTie)>) {
         let queue = self.queues.entry(key.clone()).or_insert_with(|| Queue::new(connect.clone()));
         // Fresh credentials replace the ones kept from an earlier drop.
         queue.connect = connect;
@@ -466,7 +516,12 @@ impl<C: SftpOpener> Manager<C> {
                 continue;
             }
             let (direction, priority) = (spec.direction, spec.priority);
-            let id = self.insert(Job::new(key.clone(), batch, direction, spec.source, spec.dest_dir, name, priority, true));
+            let mut job = Job::new(key.clone(), batch, direction, spec.source, spec.dest_dir, name, priority, true);
+            if let Some((choice, tie)) = &edit {
+                job.choice = Some(*choice);
+                job.edit = Some(tie.clone());
+            }
+            let id = self.insert(job);
             self.batches.entry(batch).or_default().pending.push(id);
         }
         if self.batches.get(&batch).is_some_and(|b| b.pending.is_empty()) {
@@ -509,6 +564,9 @@ impl<C: SftpOpener> Manager<C> {
         let now_conflict = matches!(state, TransferState::Conflict { .. });
         job.state = state;
         let key = job.key.clone();
+        if was_live && !now_live {
+            Self::tell_edit(job);
+        }
         self.emit(id);
         if was_live && !now_live {
             self.retire(id);
@@ -521,6 +579,23 @@ impl<C: SftpOpener> Manager<C> {
         if was_live && !now_live {
             self.idle_check(&key);
         }
+    }
+
+    /// A job of an edit session stopped being live: the session hears how it ended.
+    fn tell_edit(job: &Job) {
+        let Some(tie) = &job.edit else { return };
+        let outcome = match (&job.state, job.direction) {
+            (TransferState::Done, Direction::Download) => {
+                EditOutcome::Downloaded { remote: job.sig.unwrap_or(Sig { size: 0, mtime: 0 }) }
+            }
+            (TransferState::Done, Direction::Upload) => match (job.sig, tie.landed) {
+                (Some(local), Some(remote)) => EditOutcome::Uploaded { local, remote },
+                _ => EditOutcome::Failed(FsError::new(FsErrorKind::Other, "the saved file could not be read back")),
+            },
+            (TransferState::Failed(error), _) => EditOutcome::Failed(error.clone()),
+            _ => EditOutcome::Failed(FsError::new(FsErrorKind::Other, "the copy was cancelled")),
+        };
+        let _ = tie.reply.send((tie.session, outcome));
     }
 
     fn admit(&mut self, id: JobId) {
@@ -786,6 +861,8 @@ impl<C: SftpOpener> Manager<C> {
             choice: job.choice,
             temp: job.temp.clone(),
             sig: job.sig,
+            expect: job.edit.as_ref().and_then(|t| t.expect),
+            edit: job.edit.is_some(),
             tx: self.tx.clone(),
             cancel,
         };
@@ -844,6 +921,11 @@ impl<C: SftpOpener> Manager<C> {
                 }
                 let _ = reply.send(!taken);
             }
+            Report::Landed(sig) => {
+                if let Some(tie) = &mut job.edit {
+                    tie.landed = Some(sig);
+                }
+            }
             Report::Finished(outcome) => self.finish(id, outcome),
         }
     }
@@ -876,6 +958,13 @@ impl<C: SftpOpener> Manager<C> {
                 },
             },
             Outcome::Conflict { size, mtime } => self.conflict(id, size, mtime),
+            Outcome::Changed => {
+                let job = self.jobs.get_mut(&id).expect("checked above");
+                if let Some(tie) = job.edit.take() {
+                    let _ = tie.reply.send((tie.session, EditOutcome::Changed));
+                }
+                self.set(id, TransferState::Cancelled);
+            }
             Outcome::Failed(error) if error.kind == FsErrorKind::Disconnected => {
                 self.queue(&key).paused.push(id);
                 self.set(id, TransferState::Paused { reason: error.message.clone() });
@@ -1153,6 +1242,7 @@ impl Job {
             run: None,
             rate: VecDeque::new(),
             stranded: false,
+            edit: None,
         }
     }
 }
@@ -1310,12 +1400,16 @@ struct Work {
     choice: Option<Choice>,
     temp: Option<String>,
     sig: Option<Sig>,
+    /// An edit upload: the server copy it may replace, and whether to report what it left there.
+    expect: Option<Sig>,
+    edit: bool,
     tx: mpsc::UnboundedSender<Input>,
     cancel: watch::Receiver<bool>,
 }
 
 enum Stop {
     Cancelled,
+    Changed,
     Conflict(u64, u64),
     Failed(FsError),
 }
@@ -1343,9 +1437,16 @@ impl Work {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(Stop::Cancelled) => Outcome::Cancelled,
+            Err(Stop::Changed) => Outcome::Changed,
             Err(Stop::Conflict(size, mtime)) => Outcome::Conflict { size, mtime },
             Err(Stop::Failed(e)) => Outcome::Failed(e),
         };
+        if let (true, Direction::Upload, Outcome::Done) = (self.edit, self.direction, &outcome) {
+            let dest = remote_join(&self.dest_dir, &self.name);
+            if let Ok(Some((size, mtime))) = remote_existing(&ready.session, &dest).await {
+                self.report(Report::Landed(Sig { size, mtime }));
+            }
+        }
         self.report(Report::Finished(outcome));
     }
 
@@ -1393,10 +1494,21 @@ impl Work {
         }
         // An overwrite writes through a link to what it points at, and the new file keeps the old one's permission
         // bits: a fresh file gets the server's default, which would leave a 0600 secret world-readable.
+        if self.expect.is_some() && existing.is_none() {
+            return Err(Stop::Changed);
+        }
         let (target, mode) = match existing {
             Some(_) if overwrite => {
                 let target = real_target(s, &dest).await?;
-                let mode = s.stat(target.as_str()).await.ok().and_then(|a| a.attrs.permissions).map(|p| p & 0o7777);
+                let attrs = s.stat(target.as_str()).await.ok().map(|a| a.attrs);
+                // Compared with what a link points at, which is what the download read and this replaces.
+                if let Some(expect) = self.expect {
+                    let now = attrs.as_ref().map(|a| Sig { size: a.size.unwrap_or(0), mtime: a.mtime.map_or(0, u64::from) });
+                    if now != Some(expect) {
+                        return Err(Stop::Changed);
+                    }
+                }
+                let mode = attrs.and_then(|a| a.permissions).map(|p| p & 0o7777);
                 (target, mode)
             }
             _ => (dest.clone(), None),
@@ -1724,7 +1836,7 @@ fn local_error(e: &io::Error) -> FsError {
     FsError::new(kind, e.to_string())
 }
 
-fn mtime_nanos(meta: &Metadata) -> u64 {
+pub(crate) fn mtime_nanos(meta: &Metadata) -> u64 {
     meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
 }
 
@@ -1745,4 +1857,4 @@ fn mark_downloaded(path: &Path) {
 fn mark_downloaded(_path: &Path) {}
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

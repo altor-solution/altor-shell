@@ -12,6 +12,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self as std_mpsc, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -26,6 +27,7 @@ use zeroize::Zeroizing;
 use crate::forward::{ChannelOpener, ForwardManager, ForwardSpec, ForwardTransport, ForwardUpdate, RemoteRoutes};
 use crate::known_hosts::HostKeyMismatch;
 use crate::sftp::{self, FsError, FsOp, SftpChannels, SftpEvent, SftpOpener, SftpUser};
+use crate::sftp_edit::{EditCmd, EditOptions, Edits};
 use crate::sftp_transfer::{Connect, Joined, TransferCmd, TransferOptions, Transfers};
 use crate::term::{OUTPUT_QUEUE, PtyEvent, Transport};
 
@@ -219,6 +221,8 @@ pub enum Cmd {
     Sftp { key: ConnKey, generation: u64, user: SftpUser, op_id: u64, op: FsOp },
     /// Drives the transfer queues; their changes arrive as `Event::Sftp(SftpEvent::Transfer)`.
     Transfer(TransferCmd),
+    /// Drives the edit sessions of server files; their changes arrive as `Event::Sftp(SftpEvent::Edit)`.
+    Edit(EditCmd),
 }
 
 /// Notifications from the runtime to the caller.
@@ -299,6 +303,8 @@ pub struct RuntimeParts {
     pub events: Receiver<Event>,
     /// Valid while the runtime runs, i.e. until every command sender is dropped.
     pub handle: tokio::runtime::Handle,
+    /// Files edited from a server that the server does not have yet, for the quit guard.
+    pub unsynced_edits: Arc<AtomicUsize>,
 }
 
 /// Starts the SSH runtime thread. It stops once every command sender is dropped.
@@ -308,14 +314,21 @@ pub fn spawn_runtime(options: RuntimeOptions) -> io::Result<RuntimeParts> {
     let handle = runtime.handle().clone();
     let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
     let (event_tx, event_rx) = std_mpsc::channel();
+    let unsynced_edits = Arc::<AtomicUsize>::default();
+    let unsynced = unsynced_edits.clone();
     std::thread::Builder::new().name("ssh-runtime".into()).spawn(move || {
-        runtime.block_on(command_loop(cmd_rx, event_tx, options));
+        runtime.block_on(command_loop(cmd_rx, event_tx, options, unsynced));
         runtime.shutdown_background();
     })?;
-    Ok(RuntimeParts { cmds: cmd_tx, events: event_rx, handle })
+    Ok(RuntimeParts { cmds: cmd_tx, events: event_rx, handle, unsynced_edits })
 }
 
-async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Sender<Event>, options: RuntimeOptions) {
+async fn command_loop(
+    mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>,
+    events: Sender<Event>,
+    options: RuntimeOptions,
+    unsynced_edits: Arc<AtomicUsize>,
+) {
     let pool: Pool<SshConnection> = Pool::default();
     let mut forwards = ForwardManager::new(pool.clone());
     let sftp = SftpChannels::new(
@@ -339,6 +352,7 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
         },
         TransferOptions::default(),
     );
+    let edits = Edits::spawn(transfers.clone(), sftp.clone(), EditOptions::standard(), unsynced_edits);
     while let Some(cmd) = cmds.recv().await {
         match cmd {
             Cmd::Connect { key, holder, target, auth, known_key_algs } => {
@@ -409,6 +423,7 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
             Cmd::CloseSftp { key, user } => sftp.close(&key, &user),
             Cmd::Sftp { key, generation, user, op_id, op } => sftp.run(key, generation, user, op_id, op),
             Cmd::Transfer(cmd) => transfers.command(cmd),
+            Cmd::Edit(cmd) => edits.command(cmd),
         }
     }
 }
