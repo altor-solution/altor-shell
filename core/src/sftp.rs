@@ -16,6 +16,7 @@ use russh_sftp::protocol::{FileAttributes, FileType, SftpHandle, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
 
+use crate::sftp_transfer::TransferUpdate;
 use crate::ssh::{ConnKey, Connection, Lease, TabId};
 
 /// How long the server may take to answer one request. The library default (10 s) is too short for a loaded server,
@@ -137,6 +138,8 @@ pub enum SftpEvent {
     Done { key: ConnKey, generation: u64, user: SftpUser, op_id: u64, result: Result<FsReply, FsError> },
     /// Something changed in `dir`: every view of it should reload.
     Changed { key: ConnKey, dir: String },
+    /// A queued upload or download changed state.
+    Transfer(TransferUpdate),
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -150,8 +153,8 @@ pub trait SftpOpener: Connection {
     fn open_sftp(&self) -> impl Future<Output = Result<Self::Stream, String>> + Send;
 }
 
-struct Ready {
-    session: RawSftpSession,
+pub(crate) struct Ready {
+    pub(crate) session: RawSftpSession,
     home: String,
 }
 
@@ -184,49 +187,107 @@ pub struct SftpChannels {
     slots: Arc<Mutex<Slots>>,
     emit: Arc<dyn Fn(SftpEvent) + Send + Sync>,
     timeout_secs: u64,
+    /// Remote paths a transfer reads or writes, counted per connection: they and the folders above them cannot be
+    /// renamed or deleted until the transfer lets go.
+    busy: Arc<Mutex<HashMap<ConnKey, HashMap<String, usize>>>>,
 }
 
 impl SftpChannels {
     pub fn new(emit: impl Fn(SftpEvent) + Send + Sync + 'static, request_timeout_secs: u64) -> SftpChannels {
-        SftpChannels { slots: Arc::default(), emit: Arc::new(emit), timeout_secs: request_timeout_secs }
+        let busy = Arc::default();
+        SftpChannels { slots: Arc::default(), emit: Arc::new(emit), timeout_secs: request_timeout_secs, busy }
     }
 
     /// Adds `user` to the connection's channel, opening it when nobody has; answered with `Opened` or `OpenFailed`.
     /// Must run inside a tokio runtime.
     pub fn open<C: SftpOpener>(&self, conn: Arc<C>, lease: Lease, user: SftpUser) {
         let slot_key = (lease.key.clone(), lease.generation);
-        let mut slots = self.lock();
-        let (waiting, fresh) = match slots.by_conn.get_mut(&slot_key) {
-            Some(slot) => {
-                slot.users.insert(user.clone());
-                match &slot.state {
-                    State::Opening(done) => (Some(done.clone()), None),
-                    State::Ready(ready) => {
-                        let (key, generation, home) = (lease.key.clone(), lease.generation, ready.home.clone());
-                        drop(slots);
-                        (self.emit)(SftpEvent::Opened { key, user, generation, home });
-                        return;
-                    }
-                }
+        match self.join(conn, lease, user.clone()) {
+            Ok(ready) => {
+                let (key, generation) = slot_key;
+                (self.emit)(SftpEvent::Opened { key, user, generation, home: ready.home.clone() });
             }
-            None => {
-                let id = slots.next_id;
-                slots.next_id += 1;
-                let (done_tx, done_rx) = watch::channel(None);
-                let (watch_tx, watch_rx) = oneshot::channel();
-                let state = State::Opening(done_rx.clone());
-                let users = HashSet::from([user.clone()]);
-                slots.by_conn.insert(slot_key.clone(), Slot { id, users, state, _watch: watch_tx });
-                (Some(done_rx), Some((id, done_tx, watch_rx)))
+            Err(done) => {
+                tokio::spawn(self.clone().announce(slot_key, user, done));
             }
+        }
+    }
+
+    /// Adds `user` to the connection's channel like `open`, but hands the session back instead of announcing it: the
+    /// transfer queue drives the channel itself rather than one `run` at a time.
+    pub(crate) async fn session<C: SftpOpener>(
+        &self,
+        conn: Arc<C>,
+        lease: Lease,
+        user: SftpUser,
+    ) -> Result<Arc<Ready>, FsError> {
+        let mut done = match self.join(conn, lease, user) {
+            Ok(ready) => return Ok(ready),
+            Err(done) => done,
         };
+        match done.wait_for(Option::is_some).await {
+            Ok(outcome) => outcome.clone().unwrap_or_else(|| Err(FsError::disconnected())),
+            Err(_) => Err(FsError::disconnected()),
+        }
+    }
+
+    /// Registers `user` on the channel: the ready session, or the outcome to wait for while it is still opening.
+    fn join<C: SftpOpener>(
+        &self,
+        conn: Arc<C>,
+        lease: Lease,
+        user: SftpUser,
+    ) -> Result<Arc<Ready>, watch::Receiver<OpenOutcome>> {
+        let slot_key = (lease.key, lease.generation);
+        let mut slots = self.lock();
+        if let Some(slot) = slots.by_conn.get_mut(&slot_key) {
+            slot.users.insert(user);
+            return match &slot.state {
+                State::Opening(done) => Err(done.clone()),
+                State::Ready(ready) => Ok(ready.clone()),
+            };
+        }
+        let id = slots.next_id;
+        slots.next_id += 1;
+        let (done_tx, done_rx) = watch::channel(None);
+        let (watch_tx, watch_rx) = oneshot::channel();
+        let state = State::Opening(done_rx.clone());
+        slots.by_conn.insert(slot_key.clone(), Slot { id, users: HashSet::from([user]), state, _watch: watch_tx });
         drop(slots);
-        if let Some((id, done_tx, watch_rx)) = fresh {
-            tokio::spawn(self.clone().establish(conn, slot_key.clone(), id, done_tx, watch_rx));
+        tokio::spawn(self.clone().establish(conn, slot_key, id, done_tx, watch_rx));
+        Err(done_rx)
+    }
+
+    /// Hands `event` to whoever listens to this runtime's SFTP side.
+    pub(crate) fn emit(&self, event: SftpEvent) {
+        (self.emit)(event);
+    }
+
+    /// Counts `path` of connection `key` as in use by a transfer once more.
+    pub(crate) fn mark_busy(&self, key: &ConnKey, path: &str) {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        *busy.entry(key.clone()).or_default().entry(path.to_owned()).or_insert(0) += 1;
+    }
+
+    /// Takes back one `mark_busy` of `path`.
+    pub(crate) fn unmark_busy(&self, key: &ConnKey, path: &str) {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(paths) = busy.get_mut(key) else { return };
+        if let Some(count) = paths.get_mut(path) {
+            *count -= 1;
+            if *count == 0 {
+                paths.remove(path);
+            }
         }
-        if let Some(done) = waiting {
-            tokio::spawn(self.clone().announce(slot_key, user, done));
+        if paths.is_empty() {
+            busy.remove(key);
         }
+    }
+
+    /// Whether `path` is, or holds, something a transfer on `key` is using.
+    fn is_busy(&self, key: &ConnKey, path: &str) -> bool {
+        let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        busy.get(key).is_some_and(|paths| paths.keys().any(|used| is_same_or_ancestor(path, used)))
     }
 
     /// Takes `user` off every channel of `key`; a channel nobody uses any more is closed.
@@ -251,6 +312,16 @@ impl SftpChannels {
     /// Runs `op` on the channel of connection `generation`; always answered with `Done`, preceded by one `Changed`
     /// per folder the operation altered. An old or unknown generation answers `Disconnected` without any traffic.
     pub fn run(&self, key: ConnKey, generation: u64, user: SftpUser, op_id: u64, op: FsOp) {
+        let moved = match &op {
+            FsOp::Rename { from, .. } => Some(from),
+            FsOp::Delete { path, .. } => Some(path),
+            _ => None,
+        };
+        if moved.is_some_and(|path| self.is_busy(&key, path)) {
+            let result = Err(FsError::new(FsErrorKind::Busy, "a transfer is using it"));
+            (self.emit)(SftpEvent::Done { key, generation, user, op_id, result });
+            return;
+        }
         let ready = match self.lock().by_conn.get(&(key.clone(), generation)).map(|slot| &slot.state) {
             Some(State::Ready(ready)) => Some(ready.clone()),
             _ => None,
@@ -362,7 +433,7 @@ async fn open_session<C: SftpOpener>(conn: &C, timeout_secs: u64) -> Result<Read
 // ---------------------------------------------------------------------------------------------------------------
 // File operations
 
-fn fs_error(e: SftpError) -> FsError {
+pub(crate) fn fs_error(e: SftpError) -> FsError {
     match &e {
         SftpError::Status(status) => match status.status_code {
             StatusCode::NoSuchFile => FsError::new(FsErrorKind::NotFound, "no such file or folder"),
@@ -381,7 +452,7 @@ fn fs_error(e: SftpError) -> FsError {
     }
 }
 
-fn is_eof(e: &SftpError) -> bool {
+pub(crate) fn is_eof(e: &SftpError) -> bool {
     matches!(e, SftpError::Status(status) if status.status_code == StatusCode::Eof)
 }
 
@@ -446,7 +517,7 @@ async fn ensure_absent(s: &RawSftpSession, path: &str) -> Result<(), FsError> {
 }
 
 /// The names in `dir` with their attributes, `.` / `..` and names that cannot be one path component left out.
-async fn read_dir(s: &RawSftpSession, dir: &str) -> Result<Vec<(String, FileAttributes)>, FsError> {
+pub(crate) async fn read_dir(s: &RawSftpSession, dir: &str) -> Result<Vec<(String, FileAttributes)>, FsError> {
     let handle = s.opendir(dir).await.map_err(fs_error)?.handle;
     let result = read_batches(s, &handle).await;
     let _ = s.close(handle).await;
@@ -672,17 +743,21 @@ pub fn local_key(path: &Path) -> String {
 pub(crate) mod test_server {
     use std::collections::HashMap;
     use std::io;
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use russh_sftp::extensions::Statvfs;
+    use russh_sftp::extensions::{POSIX_RENAME, PosixRenameExtension, Statvfs};
     use russh_sftp::protocol::{
-        Attrs, ExtendedReply, File, FileAttributes, Handle, Name, Packet, SftpHandle, Status, StatusCode,
+        Attrs, Data, ExtendedReply, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status, StatusCode,
     };
     use russh_sftp::server::{Handler, StatusReply};
 
     use super::{remote_name, remote_parent};
+
+    /// Run once by the server when a knob fires.
+    pub type Hook = Box<dyn FnOnce() + Send>;
 
     /// Entries per `readdir` answer of an endless folder.
     const ENDLESS_BATCH: u64 = 500;
@@ -704,6 +779,25 @@ pub(crate) mod test_server {
         pub opened: AtomicUsize,
         /// Sessions still running.
         pub live: AtomicUsize,
+        /// Bytes served by reads plus bytes received by writes, over every session.
+        pub transferred: AtomicU64,
+        /// Runs once, when `transferred` first reaches the threshold: drops the connection, creates a file
+        /// mid-transfer and the like.
+        pub on_transfer: Mutex<Option<(u64, Hook)>>,
+        /// The next write is not answered until `release` is notified, and the session serves nothing meanwhile: an
+        /// outage that closes nothing, lasting for as long as the test likes.
+        pub hold_write: AtomicBool,
+        pub release: tokio::sync::Notify,
+        /// The first write once `transferred` reaches this is acknowledged but never applied — the hole a server
+        /// applying pipelined writes out of order leaves when it dies between two of them.
+        pub lose_write_at: Mutex<Option<u64>>,
+        /// File handles open for writing now, and the most ever open at once.
+        pub open_writes: AtomicUsize,
+        pub peak_writes: AtomicUsize,
+        /// Permission bits by path, in place of what the file system reports; set by `fsetstat`, moved by renames.
+        pub modes: Mutex<HashMap<String, u32>>,
+        /// Path -> real path of a regular file served under another name, for names this machine cannot hold.
+        pub aliases: Mutex<HashMap<String, String>>,
     }
 
     enum Dir {
@@ -711,10 +805,17 @@ pub(crate) mod test_server {
         Endless(u64),
     }
 
+    struct OpenFile {
+        file: std::fs::File,
+        path: String,
+        write: bool,
+    }
+
     pub struct FsHandler {
         root: PathBuf,
         knobs: Arc<Knobs>,
         dirs: HashMap<String, Dir>,
+        files: HashMap<String, OpenFile>,
         next: u32,
     }
 
@@ -722,11 +823,45 @@ pub(crate) mod test_server {
         pub fn new(root: PathBuf, knobs: Arc<Knobs>) -> FsHandler {
             knobs.opened.fetch_add(1, Ordering::SeqCst);
             knobs.live.fetch_add(1, Ordering::SeqCst);
-            FsHandler { root, knobs, dirs: HashMap::new(), next: 0 }
+            FsHandler { root, knobs, dirs: HashMap::new(), files: HashMap::new(), next: 0 }
         }
 
         fn real(&self, path: &str) -> PathBuf {
+            let path = self.knobs.aliases.lock().unwrap().get(path).cloned().unwrap_or_else(|| path.to_owned());
             self.root.join(path.trim_start_matches('/'))
+        }
+
+        /// Counts `bytes` moved and runs the `on_transfer` hook once its threshold is reached.
+        fn moved(&self, bytes: usize) {
+            let total = self.knobs.transferred.fetch_add(bytes as u64, Ordering::SeqCst) + bytes as u64;
+            let hook = {
+                let mut hook = self.knobs.on_transfer.lock().unwrap();
+                if hook.as_ref().is_some_and(|(at, _)| total >= *at) { hook.take() } else { None }
+            };
+            if let Some((_, run)) = hook {
+                run();
+            }
+        }
+
+        fn with_mode(&self, path: &str, mut attrs: FileAttributes) -> FileAttributes {
+            if let Some(mode) = self.knobs.modes.lock().unwrap().get(path) {
+                attrs.permissions = Some(attrs.permissions.unwrap_or(0) & !0o7777 | mode);
+            }
+            attrs
+        }
+
+        fn open_file(&mut self, handle: &SftpHandle) -> Result<&mut OpenFile, StatusReply> {
+            let key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+            self.files.get_mut(&key).ok_or_else(|| StatusCode::Failure.into())
+        }
+
+        /// A rename moves the permission bits recorded for the old name, and drops any recorded for what it replaced.
+        fn move_mode(&self, from: &str, to: &str) {
+            let mut modes = self.knobs.modes.lock().unwrap();
+            match modes.remove(from) {
+                Some(mode) => modes.insert(to.to_owned(), mode),
+                None => modes.remove(to),
+            };
         }
 
         fn denied(&self, path: &str) -> bool {
@@ -747,7 +882,8 @@ pub(crate) mod test_server {
                 attrs.set_symlink(true);
                 return Ok(attrs);
             }
-            std::fs::symlink_metadata(self.real(path)).map(|m| FileAttributes::from(&m)).map_err(io_status)
+            let meta = std::fs::symlink_metadata(self.real(path)).map_err(io_status)?;
+            Ok(self.with_mode(path, FileAttributes::from(&meta)))
         }
     }
 
@@ -777,7 +913,7 @@ pub(crate) mod test_server {
         }
 
         async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusReply> {
-            let path = if path == "." { "/".to_owned() } else { path };
+            let path = if path == "." { "/".to_owned() } else { self.target_of(&path) };
             Ok(Name { id, files: vec![File::dummy(path)] })
         }
 
@@ -803,6 +939,10 @@ pub(crate) mod test_server {
                     attrs.set_symlink(true);
                     files.push(File::new(remote_name(link), attrs));
                 }
+                let aliases = self.knobs.aliases.lock().unwrap().clone();
+                for alias in aliases.keys().filter(|a| remote_parent(a) == path) {
+                    files.push(File::new(remote_name(alias), self.attrs_of(alias)?));
+                }
                 Dir::Files(Some(files))
             };
             self.next += 1;
@@ -825,7 +965,79 @@ pub(crate) mod test_server {
         }
 
         async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, StatusReply> {
-            self.dirs.remove(&String::from_utf8_lossy(handle.as_bytes()).into_owned());
+            let key = String::from_utf8_lossy(handle.as_bytes()).into_owned();
+            self.dirs.remove(&key);
+            if self.files.remove(&key).is_some_and(|f| f.write) {
+                self.knobs.open_writes.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(ok(id))
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<Handle, StatusReply> {
+            if self.denied(&filename) {
+                return Err(StatusCode::PermissionDenied.into());
+            }
+            let path = self.target_of(&filename);
+            let file = std::fs::OpenOptions::from(pflags).open(self.real(&path)).map_err(io_status)?;
+            let write = pflags.contains(OpenFlags::WRITE);
+            if write {
+                let now = self.knobs.open_writes.fetch_add(1, Ordering::SeqCst) + 1;
+                self.knobs.peak_writes.fetch_max(now, Ordering::SeqCst);
+            }
+            self.next += 1;
+            let handle = format!("f{}", self.next);
+            self.files.insert(handle.clone(), OpenFile { file, path, write });
+            Ok(Handle { id, handle: handle.into() })
+        }
+
+        async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Result<Data, StatusReply> {
+            let open = self.open_file(&handle)?;
+            open.file.seek(SeekFrom::Start(offset)).map_err(io_status)?;
+            let mut data = Vec::with_capacity(len as usize);
+            (&mut open.file).take(u64::from(len)).read_to_end(&mut data).map_err(io_status)?;
+            if data.is_empty() {
+                return Err(StatusCode::Eof.into());
+            }
+            self.moved(data.len());
+            Ok(Data { id, data })
+        }
+
+        async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Result<Status, StatusReply> {
+            let before = self.knobs.transferred.load(Ordering::SeqCst);
+            if self.knobs.hold_write.swap(false, Ordering::SeqCst) {
+                self.knobs.release.notified().await;
+            }
+            let lost = {
+                let mut lose = self.knobs.lose_write_at.lock().unwrap();
+                if lose.is_some_and(|at| before >= at) { lose.take().is_some() } else { false }
+            };
+            if !lost {
+                let open = self.open_file(&handle)?;
+                open.file.seek(SeekFrom::Start(offset)).map_err(io_status)?;
+                open.file.write_all(&data).map_err(io_status)?;
+            }
+            self.moved(data.len());
+            Ok(ok(id))
+        }
+
+        async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, StatusReply> {
+            let open = self.open_file(&handle)?;
+            let path = open.path.clone();
+            let attrs = FileAttributes::from(&open.file.metadata().map_err(io_status)?);
+            Ok(Attrs { id, attrs: self.with_mode(&path, attrs) })
+        }
+
+        async fn fsetstat(&mut self, id: u32, handle: SftpHandle, attrs: FileAttributes) -> Result<Status, StatusReply> {
+            let path = self.open_file(&handle)?.path.clone();
+            if let Some(mode) = attrs.permissions {
+                self.knobs.modes.lock().unwrap().insert(path, mode & 0o7777);
+            }
             Ok(ok(id))
         }
 
@@ -860,6 +1072,7 @@ pub(crate) mod test_server {
             if self.knobs.links.lock().unwrap().remove(&filename).is_none() {
                 std::fs::remove_file(self.real(&filename)).map_err(io_status)?;
             }
+            self.knobs.modes.lock().unwrap().remove(&filename);
             Ok(ok(id))
         }
 
@@ -868,10 +1081,11 @@ pub(crate) mod test_server {
                 return Err(StatusCode::PermissionDenied.into());
             }
             // SFTP v3 refuses to rename over an existing name.
-            if self.real(&newpath).exists() {
+            if self.real(&newpath).exists() || self.is_link(&newpath) {
                 return Err(StatusCode::Failure.into());
             }
             std::fs::rename(self.real(&oldpath), self.real(&newpath)).map_err(io_status)?;
+            self.move_mode(&oldpath, &newpath);
             Ok(ok(id))
         }
 
@@ -883,7 +1097,18 @@ pub(crate) mod test_server {
             Ok(ok(id))
         }
 
-        async fn extended(&mut self, id: u32, request: String, _data: Vec<u8>) -> Result<Packet, StatusReply> {
+        async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, StatusReply> {
+            if request == POSIX_RENAME {
+                let mut bytes = data.into();
+                let paths: PosixRenameExtension =
+                    russh_sftp::de::from_bytes(&mut bytes).map_err(|_| StatusReply::from(StatusCode::BadMessage))?;
+                if self.denied(&paths.oldpath) || self.denied(&paths.newpath) {
+                    return Err(StatusCode::PermissionDenied.into());
+                }
+                std::fs::rename(self.real(&paths.oldpath), self.real(&paths.newpath)).map_err(io_status)?;
+                self.move_mode(&paths.oldpath, &paths.newpath);
+                return Ok(ok(id).into());
+            }
             if request != "statvfs@openssh.com" || self.knobs.no_statvfs.load(Ordering::SeqCst) {
                 return Err(StatusCode::OpUnsupported.into());
             }

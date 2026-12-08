@@ -26,6 +26,7 @@ use zeroize::Zeroizing;
 use crate::forward::{ChannelOpener, ForwardManager, ForwardSpec, ForwardTransport, ForwardUpdate, RemoteRoutes};
 use crate::known_hosts::HostKeyMismatch;
 use crate::sftp::{self, FsError, FsOp, SftpChannels, SftpEvent, SftpOpener, SftpUser};
+use crate::sftp_transfer::{Connect, Joined, TransferCmd, TransferOptions, Transfers};
 use crate::term::{OUTPUT_QUEUE, PtyEvent, Transport};
 
 /// A saved host's id in the vault.
@@ -47,6 +48,8 @@ pub enum ConnKey {
 pub enum HolderId {
     Tab(TabId),
     Forward(RuleId),
+    /// The connection's transfer queue, which outlives the tab that started it.
+    Transfers,
 }
 
 /// A holder's claim on one connection of `key`. `generation` tells connections of the same key apart: a lease on a
@@ -66,6 +69,7 @@ pub struct Target {
 }
 
 /// How to authenticate. Secrets are wiped from memory when dropped and never logged.
+#[derive(Clone)]
 pub enum Auth {
     /// A stored password, or `None` to ask for one.
     Password(Option<Zeroizing<String>>),
@@ -213,6 +217,8 @@ pub enum Cmd {
     CloseSftp { key: ConnKey, user: SftpUser },
     /// Runs `op` on the SFTP channel of connection `generation`; answered by `Event::Sftp(SftpEvent::Done)`.
     Sftp { key: ConnKey, generation: u64, user: SftpUser, op_id: u64, op: FsOp },
+    /// Drives the transfer queues; their changes arrive as `Event::Sftp(SftpEvent::Transfer)`.
+    Transfer(TransferCmd),
 }
 
 /// Notifications from the runtime to the caller.
@@ -319,6 +325,20 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
         },
         sftp::REQUEST_TIMEOUT_SECS,
     );
+    let transfers = Transfers::spawn(
+        pool.clone(),
+        sftp.clone(),
+        {
+            let (pool, events) = (pool.clone(), events.clone());
+            Box::new(move |key: ConnKey, connect: Connect| -> Joined<SshConnection> {
+                let Connect { target, auth, known_key_algs } = connect;
+                let request =
+                    ConnectRequest { key: key.clone(), target, auth, known_key_algs, events: events.clone(), options };
+                Box::pin(join_connection(&pool, key, HolderId::Transfers, request, events.clone()))
+            })
+        },
+        TransferOptions::default(),
+    );
     while let Some(cmd) = cmds.recv().await {
         match cmd {
             Cmd::Connect { key, holder, target, auth, known_key_algs } => {
@@ -327,9 +347,14 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
                 // Registered here, in command order, so a later `Release` always sees this holder.
                 let joined = join_connection(&pool, key.clone(), holder.clone(), request, events.clone());
                 let events = events.clone();
+                let transfers = transfers.clone();
                 tokio::spawn(async move {
                     let event = match joined.await {
-                        Ok((lease, _)) => Event::Connected { key, holder, generation: lease.generation },
+                        Ok((lease, _)) => {
+                            // Transfers that gave up for want of this connection pick up where they stopped.
+                            transfers.connected(key.clone());
+                            Event::Connected { key, holder, generation: lease.generation }
+                        }
                         Err(error) => Event::Failed { key, holder, error },
                     };
                     let _ = events.send(event);
@@ -383,6 +408,7 @@ async fn command_loop(mut cmds: tokio_mpsc::UnboundedReceiver<Cmd>, events: Send
             },
             Cmd::CloseSftp { key, user } => sftp.close(&key, &user),
             Cmd::Sftp { key, generation, user, op_id, op } => sftp.run(key, generation, user, op_id, op),
+            Cmd::Transfer(cmd) => transfers.command(cmd),
         }
     }
 }
