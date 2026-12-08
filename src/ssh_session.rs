@@ -366,6 +366,7 @@ impl SshSession {
             Event::Lost { key, generation, reason, kind } => {
                 tabs.ssh_lost(&key, generation, &reason, kind, self.autoreconnect, Instant::now());
             }
+            Event::Sftp(_) => {}
         }
     }
 
@@ -598,6 +599,7 @@ fn tab_of(holder: &HolderId) -> Option<TabId> {
     match holder {
         HolderId::Tab(n) => TabId::try_from(*n).ok(),
         HolderId::Forward(_) => None,
+        HolderId::Transfers => None,
     }
 }
 
