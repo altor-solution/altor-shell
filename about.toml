@@ -16,6 +16,7 @@ accepted = [
     "CDLA-Permissive-2.0",
     "MPL-2.0",
     "LicenseRef-Slint-Royalty-free-2.0",
+    "AGPL-3.0-only", # the workspace's own server crate (server/LICENSE)
 ]
 
 targets = [

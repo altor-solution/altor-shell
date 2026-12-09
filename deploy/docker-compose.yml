@@ -9,9 +9,35 @@ services:
       context: ..
     image: altor-server:local
     restart: unless-stopped
+    # Least privilege: read-only root filesystem (the data volume is the only writable mount;
+    # SQLite keeps its WAL and temp files next to the database there), no capabilities, no
+    # privilege gain. Docker's default seccomp profile stays on. The server needs no outbound
+    # network access.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # SQLite's temporary files go to the volume too, not the read-only root.
+      SQLITE_TMPDIR: /data
     volumes:
       - altor-data:/data
     # No published ports: only caddy reaches 1234, over the compose network.
+    #
+    # Accounts mode (see docs/server-setup.md "Accounts mode"). Create the pepper outside the
+    # data volume, once:
+    #   mkdir pepper && sudo chown 65532:65532 pepper
+    #   docker compose run --rm -v "$PWD/pepper:/pepper" altor-server \
+    #     init --accounts --data /data/accounts --pepper-file /pepper/altor-pepper.key
+    # Back up pepper/altor-pepper.key separately from the data volume, then use instead of the
+    # default command:
+    # command: ["serve", "--data", "/data/accounts", "--bind", "0.0.0.0", "--port", "1234",
+    #           "--behind-proxy", "--public-url", "https://${ALTOR_DOMAIN}",
+    #           "--pepper-file", "/run/secrets/altor-pepper"]
+    # secrets:
+    #   - altor-pepper
+    # The admin API (--admin-bind) is off by default. If you enable it, bind it to 127.0.0.1 or a
+    # private network and never publish its port.
 
   caddy:
     image: caddy:2.11@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
@@ -33,3 +59,8 @@ volumes:
   altor-data:
   caddy-data:
   caddy-config:
+
+# Accounts mode: the pepper file, mounted read-only at /run/secrets/altor-pepper.
+# secrets:
+#   altor-pepper:
+#     file: ./pepper/altor-pepper.key

@@ -1,0 +1,53 @@
+# cargo-deny supply-chain gate, run in CI (supply-chain job):
+#   cargo deny check advisories bans licenses sources
+# An `ignore` or licence exception needs a written reason next to it.
+
+[graph]
+# The shipped targets, as in about.toml.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+
+[advisories]
+version = 2
+# Unmaintained crates are reported but only an actual vulnerability fails the run.
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+# Same list as about.toml `accepted` (GPL-3.0-only deliberately absent, so Slint resolves to its
+# Royalty-free licence). AGPL-3.0-only is allowed for the server crate alone, below.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "OFL-1.1",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "LicenseRef-Slint-Royalty-free-2.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # The workspace's own server crate (server/LICENSE).
+    { allow = ["AGPL-3.0-only"], crate = "altor-server" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

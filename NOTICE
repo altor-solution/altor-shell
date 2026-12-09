@@ -2,6 +2,12 @@ altor-shell
 Copyright (c) 2026 altor-shell contributors
 Licensed under the MIT License (see LICENSE).
 
+The server/ crate (altor-server) is licensed under the GNU Affero General
+Public License v3.0 only (see server/LICENSE); all other crates are MIT
+(see LICENSE). altor-core uses altor-server only as a dev-dependency for
+integration tests, so it is not part of the shipped MIT app binaries. Server
+code committed before the relicense remains available under the MIT License.
+
 This product includes or links third-party software:
 
 - alacritty_terminal (https://github.com/alacritty/alacritty)

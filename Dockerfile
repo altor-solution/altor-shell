@@ -30,6 +30,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # static: no libc, no shell. nonroot = uid 65532.
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/altor-server /altor-server
+COPY LICENSE /licenses/LICENSE-MIT
+COPY server/LICENSE /licenses/LICENSE-AGPL
+COPY NOTICE /licenses/NOTICE
 # Owned by the runtime user so a fresh named volume is writable; a bind mount needs the same owner.
 COPY --from=build --chown=65532:65532 /out/data /data
 USER 65532:65532

@@ -111,7 +111,9 @@ jobs:
       - run: |
           name="altor-server-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "stage/$name" dist
-          cp "target/${{ matrix.target }}/release/altor-server" LICENSE NOTICE "stage/$name/"
+          cp "target/${{ matrix.target }}/release/altor-server" NOTICE "stage/$name/"
+          cp server/LICENSE "stage/$name/LICENSE"
+          cp LICENSE "stage/$name/LICENSE-MIT"
           tar -czf "dist/$name.tar.gz" -C stage "$name"
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
