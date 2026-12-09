@@ -4,7 +4,7 @@ description = "Self-hosted sync server for altor-shell vaults."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "AGPL-3.0-only"
 
 [dependencies]
 altor-proto = { workspace = true }

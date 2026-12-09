@@ -114,7 +114,9 @@ binaries and the multi-arch image, and publishes the GitHub Release.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Third-party components and their licences are listed in [NOTICE](NOTICE);
+The app, core and proto crates are MIT — see [LICENSE](LICENSE). The sync server (`server/`,
+`altor-server`) is AGPL-3.0-only — see [server/LICENSE](server/LICENSE); to run your own, see
+[docs/server-setup.md](docs/server-setup.md). Third-party components and their licences are listed in [NOTICE](NOTICE);
 the full per-crate list ships with every installer as `THIRD-PARTY-NOTICES.html` (also attached to each
 release, and opened from **Settings → About → Third-party notices**).
 
