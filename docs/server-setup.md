@@ -10,6 +10,9 @@ static binary with one SQLite file and one access token. Three ways to run it:
 Whatever you pick: **create the token with `init` before the first `serve`.** `serve` refuses to
 start (exit 1) on a database without a token.
 
+For several people, each with their own login and vault, run the server in
+[accounts mode](#accounts-mode) instead of the single-token mode described first.
+
 ## What the server stores
 
 - The vault document: vault id, KDF salt and parameters, the wrapped vault key and a key-check
@@ -185,3 +188,191 @@ sudo systemctl start altor-server
 Caution: a restored backup is older than what your devices have already synced. Changes made after
 the backup are gone from the server, and its revision counter goes back; devices that synced past
 that point must resync from scratch.
+
+## Accounts mode
+
+With `--data` pointing at a directory created by `init --accounts`, the server holds many
+accounts: a control database (`control.sqlite`: logins, sessions, devices, vault documents) and
+one SQLite file per account under `tenants/`. Each account has a login, a password and a Secret
+Key; the server only ever sees a key derived from both, never the password or the Secret Key.
+Token mode (`--data <file>`) is unchanged; a token-mode database cannot be converted —
+devices sign in to the new server instead.
+
+### Create the data directory and the pepper
+
+```bash
+altor-server init --accounts --data /var/lib/altor-server/accounts \
+  --pepper-file /etc/altor-server/pepper.key        # default: <data>/pepper.key
+```
+
+The pepper file holds the server-side key every stored auth hash is keyed with.
+
+- **Lose it and nobody can sign in** — every account would need a reset. Back it up.
+- Keep it **out of the data directory and out of the database backup**: a stolen backup without
+  the pepper cannot be used to test password guesses offline. A leaked pepper alone weakens only
+  that defence-in-depth layer; the vaults stay encrypted with keys the server never holds.
+- `init` refuses to overwrite an existing pepper or control database.
+
+### Add an account
+
+```bash
+altor-server user add alice --data /var/lib/altor-server/accounts --public-url https://sync.example.com
+```
+
+prints a one-time setup code (valid 7 days) and, with `--public-url`, an
+`altor://setup?server=…&login=…&code=…` link. Hand it to the user over a trusted channel; the
+app creates the password, the Secret Key and the vault on first setup. Logins use `a-z 0-9 . _ @ + -`
+(1–254 characters, lowercased).
+
+Other account commands (all take `--data`):
+
+| Command | Effect |
+|---|---|
+| `user list` | logins, status, creation date, device count |
+| `user disable <login>` / `user enable <login>` | block sign-in and revoke every session / allow it again |
+| `user setup-code <login>` | new setup code for an account still waiting for setup |
+| `user totp-off <login>` | turn TOTP off when the user lost their authenticator |
+| `user delete <login>` | sign-in blocked, sessions revoked, vault moved to trash |
+| `user reset <login>` | forgotten password: vault and credentials wiped (moved to trash), new setup code printed |
+| `admin-token [--rotate]` | create (or replace) the admin API token, printed once |
+| `purge-trash [--trash-grace-days N]` | finish pending trash moves, remove entries past the grace period |
+
+`user delete`, `user reset` and `purge-trash` refuse while `serve` runs (see
+[below](#accounts-mode-commands-that-move-vault-files)).
+
+### Serve
+
+```bash
+altor-server serve --data /var/lib/altor-server/accounts --pepper-file /etc/altor-server/pepper.key \
+  --behind-proxy --public-url https://sync.example.com
+```
+
+| Flag | Meaning |
+|---|---|
+| `--pepper-file` | the pepper (default `<data>/pepper.key`); `serve` refuses to start without it |
+| `--public-url` | stored so setup codes issued later (CLI, admin API) come with a setup link |
+| `--behind-proxy` | take the client address from `X-Forwarded-For` (see below) |
+| `--trusted-proxies <CIDR,…>` | with `--behind-proxy`: every proxy in front of the server (see below) |
+| `--admin-bind <addr:port>` | serve the admin API there; **off by default** |
+| `--trash-grace-days N` | days a deleted or reset vault stays in trash (default 30) |
+
+`serve` takes a lock on `<data>/serve.lock`; a second server on the same directory refuses to
+start.
+
+#### Client addresses: `--behind-proxy` and `--trusted-proxies`
+
+Sign-in is rate limited per client address (a burst of 10 requests to `/v1/auth/*`, then one per
+6 seconds) and failed sign-ins back off per login **and client network** (/24 for IPv4, /56 for
+IPv6). Behind Caddy every request arrives from Caddy's address, so **without `--behind-proxy`
+all users share one budget** and one attacker can throttle everyone.
+
+- `--behind-proxy` alone: the last `X-Forwarded-For` entry — the one the directly connected proxy
+  appended — is the client. Right for one proxy (Caddy) in front of the server.
+- **Never use `--behind-proxy` on a port clients can reach directly**: anyone connecting to it
+  can write their own `X-Forwarded-For`, pick a fresh address per request and escape the limits.
+- Several proxies (e.g. CDN → Caddy → server): list every one of them, the directly connected
+  one included, as addresses or CIDR ranges:
+  `--trusted-proxies 127.0.0.1,173.245.48.0/20,…`. The server walks `X-Forwarded-For` right to
+  left, skipping trusted addresses; the first other entry is the client. A request whose direct
+  peer is not in the list is keyed by that peer and its header is ignored. Caddy drops incoming
+  `X-Forwarded-For` from clients it does not trust, so set Caddy's own
+  [`trusted_proxies`](https://caddyserver.com/docs/caddyfile/options#trusted-proxies) global
+  option to the CDN's ranges as well.
+- The admin listener never reads `X-Forwarded-For`.
+
+#### Sign-in rules worth knowing
+
+- **Sessions** last 30 days from the last use (sliding) and at most 180 days from sign-in; then
+  the device signs in again. Revoking a device, disabling, deleting or resetting an account ends
+  its sessions at once.
+- **Backoff**: 5 failed sign-ins for one login from one network within 15 minutes lock that
+  login for that network, doubling per further failure up to 15 minutes. Failures from other
+  networks never lock the owner out; past 100 failures an hour from anywhere, each attempt for
+  that login is only slowed by 2 seconds. Users sharing a /24 (CGNAT) with an attacker can be
+  locked out of signing in for up to 15 minutes; devices already signed in are not affected.
+- **TOTP**: users turn it on and off in the app (turning it off needs the password and a current
+  code). While it is on, enrolling again is refused (`409 totp_enabled`). Lost authenticator:
+  `user totp-off <login>`. Besides the per-network backoff, 10 wrong codes for one account within
+  24 hours, from any networks, lock its code step (1 s, doubling, at most 15 minutes) — only
+  someone who already has the password and Secret Key gets that far.
+- **Prelogin** answers unknown logins with made-up KDF parameters so it does not reveal which
+  logins exist. It returns an account's **real** salt and Argon2 parameters, though, so an account
+  created with non-default parameters, or whose Secret Key was changed (`key_version` above 1),
+  is distinguishable from an unknown login.
+- **Register during a pending reset**: if the old vault file of a reset account could not be
+  moved yet, setup answers `503 try_again` until the move succeeds.
+
+#### Delete, reset and trash
+
+`user delete` / `user reset` (or the admin API) move the account's vault file to
+`<data>/trash/<id>-<time>-delete|reset/`. After `--trash-grace-days` (default 30) the running
+server purges it — at startup and every 24 h — or `purge-trash` does when the server is stopped.
+A deleted account's control row is removed with its trash entry; a reset keeps the account (it
+waits for setup with its new code), so its trash entry is the old vault file only. When the OS
+refuses the move (the file is still open), the account shows `trash_pending` and the next purge
+retries.
+
+#### Admin API
+
+Off unless `--admin-bind` is given. Bind it to `127.0.0.1` or a private network only — never a
+published or public address. Requests need `Authorization: Bearer <admin token>` from
+`admin-token`. Routes: `POST /admin/v1/accounts` (`{"login"}` → setup code and link),
+`GET /admin/v1/accounts?login=<login>` (find an account's id, e.g. after a create whose reply was
+lost and whose retry got `409 login_taken`),
+`GET|PATCH|DELETE /admin/v1/accounts/{id}` (`PATCH {"status":"active"|"disabled"}`),
+`POST /admin/v1/accounts/{id}/setup-code`, `POST /admin/v1/accounts/{id}/reset`.
+
+### Accounts mode with Docker Compose
+
+`deploy/docker-compose.yml` carries a commented accounts-mode variant: the pepper created in a
+host directory outside the data volume and mounted as a compose secret
+(`/run/secrets/altor-pepper`), and `serve --behind-proxy --public-url https://${ALTOR_DOMAIN}`.
+Run account commands with `docker compose exec altor-server /altor-server user … --data /data/accounts`
+— or, for the ones that refuse while the server runs, through the admin API.
+
+## Hardening
+
+- **Container**: the compose file runs the server with a read-only root filesystem
+  (`read_only: true`, `SQLITE_TMPDIR=/data`), no capabilities (`cap_drop: [ALL]`),
+  `no-new-privileges`, as the distroless `nonroot` user, with Docker's default seccomp profile
+  (keep it — do not add `seccomp=unconfined`). The data volume is the only writable mount.
+- **No egress**: the server makes no outbound connections. Firewall outbound traffic from it if
+  you can; only Caddy needs the internet (ACME).
+- **systemd**: `deploy/altor-server.service` runs as a dynamic user with `ProtectSystem=strict`,
+  `NoNewPrivileges` and an empty capability set.
+- **File descriptors**: accounts mode keeps up to 256 account databases open (each with its WAL),
+  so allow at least 4096 open files: `LimitNOFILE=4096` in the systemd unit (already set); Docker's
+  default limit is higher.
+- **Supply chain**: CI runs `cargo deny` (advisories, licences, crates.io-only sources) and
+  `cargo audit` on every push and pull request.
+
+## Backup (accounts mode)
+
+Back up **every** SQLite file — `control.sqlite` and each `tenants/<id>.sqlite` — with
+`VACUUM INTO` (a consistent copy, safe while the server runs), and the pepper file separately:
+
+```bash
+data=/var/lib/private/altor-server/accounts; out=/root/altor-$(date +%F); mkdir -p "$out/tenants"
+sqlite3 "$data/control.sqlite" "VACUUM INTO '$out/control.sqlite'"
+for f in "$data"/tenants/*.sqlite; do sqlite3 "$f" "VACUUM INTO '$out/tenants/$(basename "$f")'"; done
+# The pepper: to a different place than the database backup.
+```
+
+Restore like token mode: stop the server, put the files back (delete stale `-wal`/`-shm` files),
+fix ownership, start. A restore without the matching pepper file leaves every account unable to
+sign in. The same caution as above applies: devices that synced past the backup must resync.
+
+## Accounts mode: commands that move vault files
+
+`altor-server user delete`, `user reset` and `purge-trash` refuse to run while `serve` is running on the
+same data directory (it holds `<data>/serve.lock`). Use the admin API instead —
+`DELETE /admin/v1/accounts/{id}`, `POST /admin/v1/accounts/{id}/reset` — and leave purging to the server,
+which does it at startup and every 24 h. The other `user` commands work while the server runs.
+
+## Licence
+
+`altor-server` is licensed under the GNU Affero General Public License v3.0 only (see `server/LICENSE`);
+the rest of Altor Shell is MIT. Running the unmodified server needs nothing beyond keeping the licence texts
+that ship in the image (`/licenses`) and the release tarball. If you modify the server and let others use it
+over a network, AGPL section 13 requires you to offer those users the corresponding source of your modified
+version.

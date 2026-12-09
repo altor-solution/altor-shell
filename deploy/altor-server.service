@@ -19,6 +19,8 @@ StateDirectoryMode=0700
 UMask=0077
 Restart=on-failure
 RestartSec=5
+# Accounts mode keeps one SQLite file open per active account.
+LimitNOFILE=4096
 
 NoNewPrivileges=yes
 ProtectSystem=strict
