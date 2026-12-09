@@ -45,16 +45,22 @@ export component TabRename inherits Rectangle {
     in property <string> initial;
     callback commit(string);
     callback cancel;
+    // Set once Enter, Escape or a focus loss has answered, so the focus loss that follows removal answers nothing.
+    property <bool> done;
+    // Opaque, so what the field covers (a group head's chevron and count) does not show through.
     border-radius: Theme.radius-control;
-    background: Theme.field;
+    background: Theme.surface-overlay;
     border-width: 1px;
-    border-color: Theme.accent.with-alpha(0.5);
+    border-color: Theme.accent;
     FocusScope {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
             if e.text == Key.Escape {
-                root.cancel();
+                if !root.done {
+                    root.done = true;
+                    root.cancel();
+                }
                 return accept;
             }
             return reject;
@@ -68,10 +74,21 @@ export component TabRename inherits Rectangle {
             text: root.initial;
             color: Theme.text;
             font-size: Theme.font-md;
-            selection-background-color: Theme.selection;
-            accepted => { root.commit(self.text); }
+            selection-background-color: Theme.accent.with-alpha(0.35);
+            selection-foreground-color: Theme.text;
+            accepted => {
+                if !root.done {
+                    root.done = true;
+                    root.commit(self.text);
+                }
+            }
+            // Clicking elsewhere keeps what was typed, as Enter does; only Escape discards it.
             changed has-focus => {
-                if !self.has-focus { root.cancel(); }
+                if !self.has-focus && !root.done {
+                    root.done = true;
+                    // Untouched text answers as Escape, so a default title is not pinned as a custom one.
+                    if self.text == root.initial { root.cancel(); } else { root.commit(self.text); }
+                }
             }
         }
     }

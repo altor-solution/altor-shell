@@ -15,6 +15,7 @@ export global Prefs {
     in-out property <int> app-theme;
     in-out property <string> font-family: "JetBrains Mono (bundled)";
     in-out property <int> font-size: 13;
+    in-out property <int> sftp-parallel: 3;
     in-out property <string> terminal-theme;
     in property <[ThemeChip]> themes;
     in-out property <bool> select-to-copy;
@@ -29,6 +30,7 @@ export global Prefs {
     // The font list is about to open: fill Ov.sel-options.
     callback font-open();
     callback font-size-picked(int);
+    callback sftp-parallel-picked(int);
     callback terminal-theme-picked(string);
     callback toggle-picked(string, bool);
     // Security: open the change-password dialog; keep or forget the vault key in the OS keychain.
@@ -373,17 +375,6 @@ export component SettingsPage inherits Rectangle {
                     spacing: 28px;
                     alignment: start;
                     if root.section == 0: SetSection {
-                        title: "Interface";
-                        SetRow {
-                            label: "Theme";
-                            Seg {
-                                items: ["Dark", "Light", "System"];
-                                current <=> Prefs.app-theme;
-                                selected(i) => { Prefs.app-theme-picked(i); }
-                            }
-                        }
-                    }
-                    if root.section == 0: SetSection {
                         title: "Terminal text";
                         SetRow {
                             label: "Font";
@@ -459,6 +450,17 @@ export component SettingsPage inherits Rectangle {
                             label: "Right-click to paste";
                             on <=> Prefs.right-click-paste;
                             toggled(v) => { Prefs.toggle-picked("right_click_paste", v); }
+                        }
+                        SetRow {
+                            rule: true;
+                            label: "Parallel file transfers";
+                            tip: "Files copied at once per connection in the Files view";
+                            Stepper {
+                                lo: 1;
+                                hi: 8;
+                                value <=> Prefs.sftp-parallel;
+                                changed(v) => { Prefs.sftp-parallel-picked(v); }
+                            }
                         }
                     }
                     if root.section == 1: SetSection {
@@ -643,12 +645,15 @@ export component SettingsPage inherits Rectangle {
                             padding-left: 16px;
                             padding-right: 16px;
                             spacing: 14px;
-                            Rectangle {
-                                width: 38px;
-                                height: 38px;
-                                border-radius: 10px;
-                                background: @linear-gradient(135deg, Theme.accent 0%, Theme.violet 100%);
-                                Text { text: "AS"; color: Theme.on-accent; font-size: Theme.font-md; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 38px;
+                                    height: 38px;
+                                    border-radius: 10px;
+                                    background: @linear-gradient(135deg, Theme.accent 0%, Theme.violet 100%);
+                                    Text { text: "AS"; color: Theme.on-accent; font-size: Theme.font-md; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
                             }
                             VerticalLayout {
                                 alignment: center;
@@ -665,13 +670,17 @@ export component SettingsPage inherits Rectangle {
                             VerticalLayout {
                                 alignment: center;
                                 Btn {
-                                    kind: 3;
+                                    kind: 4;
                                     small: true;
                                     label: "Third-party notices";
                                     clicked => { Prefs.open-notices(); }
                                 }
                             }
-                            AboutSlint { width: 160px; height: 64px; }
+                            // Its own height (logo, version and link lines), so the card grows around it instead of it spilling out.
+                            VerticalLayout {
+                                alignment: center;
+                                AboutSlint { width: 160px; }
+                            }
                         }
                     }
                 }

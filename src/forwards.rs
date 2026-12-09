@@ -53,7 +53,31 @@ struct Editor {
     host_id: Option<HostId>,
 }
 
+/// Order of the rule list, picked from the sort menu; not kept across launches.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Sort {
+    #[default]
+    Name,
+    /// By the host the rule goes through, then name.
+    Host,
+    /// Rules that are running or starting first, then by name.
+    Running,
+}
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::Host => "Host",
+            Sort::Running => "Running first",
+        }
+    }
+}
+
 struct PageState {
+    /// The list header's filter text.
+    query: String,
+    sort: Sort,
     /// Rules started on this device; a rule missing here is stopped.
     runs: HashMap<RuleId, Run>,
     /// Stopped rules with a reason worth showing (an auto-start that was refused).
@@ -178,6 +202,8 @@ pub fn install(ctx: &Rc<AppCtx>) {
     }
     PAGE.with(|page| {
         *page.borrow_mut() = Some(PageState {
+            query: String::new(),
+            sort: Sort::default(),
             runs: HashMap::new(),
             held: HashMap::new(),
             waiting: Vec::new(),
@@ -204,6 +230,17 @@ pub fn install(ctx: &Rc<AppCtx>) {
     bridge.on_select({
         let ctx = ctx.clone();
         move |id| open_editor(&ctx, Some(id.to_string()))
+    });
+    bridge.on_filter_edited({
+        let ctx = ctx.clone();
+        move |text| {
+            with_page(|page| page.query = text.to_string());
+            show_rows(&ctx);
+        }
+    });
+    bridge.on_sort_menu({
+        let ctx = ctx.clone();
+        move |x, y| sort_menu(&ctx, x, y)
     });
     bridge.on_bind_edited({
         let ctx = ctx.clone();
@@ -362,8 +399,11 @@ fn publish(ctx: &Rc<AppCtx>) {
             render_rows(&bridge, saved);
         }
         with_page(|page| {
-            let active = page.editor.as_ref().and_then(|e| e.id.as_ref()).and_then(|id| page.runs.get(id)).is_some_and(Run::active);
-            bridge.set_ed_active(active);
+            // With the editor closed the drawer slides out still showing its last state.
+            if let Some(editor) = &page.editor {
+                let active = editor.id.as_ref().and_then(|id| page.runs.get(id)).is_some_and(Run::active);
+                bridge.set_ed_active(active);
+            }
         });
     }
     if badges_changed {
@@ -373,11 +413,84 @@ fn publish(ctx: &Rc<AppCtx>) {
     }
 }
 
+/// Whether `rule`, going through the host named `host_label`, answers the filter: its label, host name, or the
+/// `address:port` it listens on or forwards to.
+fn rule_matches(rule: &Forward, host_label: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let listen = format!("{}:{}", bind_of(&rule.bind_addr), rule.bind_port);
+    let dest = if rule.kind == ForwardKind::Dynamic { String::new() } else { format!("{}:{}", rule.dest_host, rule.dest_port) };
+    [rule.label.as_str(), host_label, &listen, &dest].iter().any(|field| field.to_lowercase().contains(&q))
+}
+
+/// The rules the filter keeps, in the order `sort` asks for; `active` says which are running or starting. `saved`
+/// holds them by name, which ties keep.
+fn shown_rules<'a>(saved: &'a Saved, query: &str, sort: Sort, active: &dyn Fn(&str) -> bool) -> Vec<&'a (RuleId, Forward)> {
+    let host_of = |f: &Forward| saved.host_label(f.host_id.as_deref());
+    let mut shown: Vec<&(RuleId, Forward)> = saved.rules.iter().filter(|(_, f)| rule_matches(f, &host_of(f), query)).collect();
+    match sort {
+        Sort::Name => {}
+        Sort::Host => shown.sort_by_cached_key(|(_, f)| host_of(f).to_lowercase()),
+        Sort::Running => shown.sort_by_key(|(id, _)| !active(id)),
+    }
+    shown
+}
+
+/// Typing in the title-bar search field while Port Forwarding is shown: filters the rules, and the list's own filter
+/// field shows the same text.
+pub fn on_search(ctx: &Rc<AppCtx>, text: &str) {
+    with_page(|page| page.query = text.to_string());
+    if let Some(ui) = ctx.app.upgrade() {
+        let b = ui.global::<ForwardsBridge>();
+        if b.get_query() != text {
+            b.set_query(text.into());
+        }
+    }
+    show_rows(ctx);
+}
+
+/// Puts the filtered, sorted rules in the list without touching anything else.
+fn show_rows(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    if let Some(saved) = Saved::read(ctx) {
+        render_rows(&ui.global::<ForwardsBridge>(), &saved);
+    }
+}
+
+/// Row ids of the sort button's menu.
+const SORT_NAME: &str = "name";
+const SORT_HOST: &str = "host";
+const SORT_RUNNING: &str = "running";
+
+fn sort_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let current = with_page(|page| page.sort).unwrap_or_default();
+    let items = vec![
+        MenuItem::new(SORT_NAME, Sort::Name.label()).check(current == Sort::Name),
+        MenuItem::new(SORT_HOST, Sort::Host.label()).check(current == Sort::Host),
+        MenuItem::new(SORT_RUNNING, Sort::Running.label()).check(current == Sort::Running),
+    ];
+    overlay::show_item_menu(&ui, Anchor { x, y, right: true }, items, {
+        let ctx = ctx.clone();
+        move |id| {
+            let sort = match id.as_str() {
+                SORT_HOST => Sort::Host,
+                SORT_RUNNING => Sort::Running,
+                _ => Sort::Name,
+            };
+            with_page(|page| page.sort = sort);
+            show_rows(&ctx);
+        }
+    });
+}
+
 fn render_rows(bridge: &ForwardsBridge<'_>, saved: &Saved) {
-    let rows: Vec<ForwardRow> = with_page(|page| {
-        saved
-            .rules
-            .iter()
+    let (rows, empty, sort): (Vec<ForwardRow>, String, Sort) = with_page(|page| {
+        let active = |id: &str| page.runs.get(id).is_some_and(Run::active);
+        let rows: Vec<ForwardRow> = shown_rules(saved, &page.query, page.sort, &active)
+            .into_iter()
             .map(|(id, f)| {
                 let run = page.runs.get(id);
                 let (status, tone) = status_cell(run, page.held.get(id));
@@ -392,10 +505,22 @@ fn render_rows(bridge: &ForwardsBridge<'_>, saved: &Saved) {
                     busy: matches!(run.map(|r| &r.status), Some(RunStatus::Starting | RunStatus::Waiting)),
                 }
             })
-            .collect()
+            .collect();
+        let empty = if !rows.is_empty() {
+            String::new()
+        } else if saved.rules.is_empty() {
+            "No forwarding rules yet. Add one with + New rule.".to_owned()
+        } else {
+            format!("No rule matches \"{}\".", page.query.trim())
+        };
+        (rows, empty, page.sort)
     })
     .unwrap_or_default();
+    let total = saved.rules.len();
+    bridge.set_count_text(format!("{total} {}", if total == 1 { "rule" } else { "rules" }).into());
     bridge.set_rows(ModelRc::new(VecModel::from(rows)));
+    bridge.set_empty_text(empty.into());
+    bridge.set_sort_label(sort.label().into());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -792,6 +917,43 @@ mod tests {
 
     fn rule(kind: ForwardKind, bind_addr: &str, bind_port: u16, dest_host: &str, dest_port: u16) -> Forward {
         Forward { kind, bind_addr: bind_addr.into(), bind_port, dest_host: dest_host.into(), dest_port, ..Forward::default() }
+    }
+
+    fn saved() -> Saved {
+        let named = |label: &str, host: &str, kind, bind: &str, port, dest: &str, dest_port| {
+            (label.to_lowercase(), Forward { label: label.into(), host_id: Some(host.into()), ..rule(kind, bind, port, dest, dest_port) })
+        };
+        let hosts = vec![("h1".to_owned(), Host { label: "Zulu".into(), ..Host::default() }), ("h2".to_owned(), Host { label: "alpha".into(), ..Host::default() })];
+        let rules = vec![
+            named("db tunnel", "h1", ForwardKind::Local, "127.0.0.1", 5433, "localhost", 5432),
+            named("proxy", "h2", ForwardKind::Dynamic, "127.0.0.1", 1080, "", 0),
+            named("web", "h1", ForwardKind::Remote, "0.0.0.0", 8080, "10.0.0.7", 3000),
+        ];
+        Saved { rules, hosts }
+    }
+
+    fn listed(saved: &Saved, query: &str, sort: Sort, running: &[&str]) -> Vec<String> {
+        shown_rules(saved, query, sort, &|id| running.contains(&id)).into_iter().map(|(_, f)| f.label.clone()).collect()
+    }
+
+    #[test]
+    fn filter_finds_a_rule_by_label_host_or_the_address_it_listens_on_or_forwards_to() {
+        let saved = saved();
+        assert_eq!(listed(&saved, "TUNNEL", Sort::Name, &[]), ["db tunnel"], "label, any case");
+        assert_eq!(listed(&saved, "alpha", Sort::Name, &[]), ["proxy"], "host name");
+        assert_eq!(listed(&saved, "0.0.0.0:8080", Sort::Name, &[]), ["web"], "listen address and port");
+        assert_eq!(listed(&saved, "localhost:5432", Sort::Name, &[]), ["db tunnel"], "destination address and port");
+        assert_eq!(listed(&saved, "127.0.0.1", Sort::Name, &[]), ["db tunnel", "proxy"]);
+        assert_eq!(listed(&saved, "", Sort::Name, &[]), ["db tunnel", "proxy", "web"], "no filter lists every rule");
+        assert!(listed(&saved, ":0", Sort::Name, &[]).is_empty(), "a SOCKS rule has no destination to match");
+    }
+
+    #[test]
+    fn sort_orders_by_host_or_puts_running_rules_first_and_ties_stay_in_name_order() {
+        let saved = saved();
+        assert_eq!(listed(&saved, "", Sort::Host, &[]), ["proxy", "db tunnel", "web"], "alpha, then Zulu's two by name");
+        assert_eq!(listed(&saved, "", Sort::Running, &["web", "proxy"]), ["proxy", "web", "db tunnel"]);
+        assert_eq!(listed(&saved, "tunnel", Sort::Running, &["web"]), ["db tunnel"], "the filter applies before the order");
     }
 
     #[test]

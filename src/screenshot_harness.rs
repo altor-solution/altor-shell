@@ -9,7 +9,9 @@
 //! - menus: menu-host (a host's context menu with its child menu open and a child row highlighted from the keyboard),
 //!   menu-tab (a terminal's context menu in Custom mode, "Move to group" open), select (the Settings font list);
 //! - dialogs: confirm (a dangerous text confirm), hostkey-new, hostkey-mismatch, unlock, quick-connect, keygen
-//!   (Generate key), group-dialog (host group).
+//!   (Generate key), group-dialog (host group);
+//! - files: ovh-relay's Files view with made-up listings (`C:\Users\tu\app` and `/srv/app`, build.tar.gz selected and
+//!   uploading at 62%), files-menu (the same with a server row's context menu open).
 
 use std::path::Path;
 use std::rc::Rc;
@@ -25,9 +27,12 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
-use crate::tabs::{Active, ROW_DROP, ROW_TERM, Signin, Status, TabId};
+use crate::tabs::{Active, ROW_DROP, ROW_TERM, Signin, Status, TabId, TabView};
 use crate::vault_ui::KeyStore;
-use crate::{App, ForwardsBridge, HostsBridge, KeysBridge, KnownHostsBridge, Nav, Ov, Page, Prefs, SshUi, Terms, overlay, ssh_session};
+use crate::{
+    App, FileRow, FilesBridge, ForwardsBridge, HostsBridge, Icons, KeysBridge, KnownHostsBridge, Nav, Ov, Page, Prefs, SshUi, Terms,
+    overlay, ssh_session,
+};
 
 /// Master password of the demo vault.
 pub const PASSWORD: &str = "correct horse battery";
@@ -286,6 +291,79 @@ fn drag_over_empty_group(ui: &App, ctx: &Rc<AppCtx>, id: TabId) {
     }
 }
 
+/// A pane row as `files::draw` puts it on the bridge. kind: 0 up, 1 folder, 2 file.
+fn file_row(name: &str, kind: i32, size: &str, modified: &str, perms: &str, selected: bool) -> FileRow {
+    FileRow { name: name.into(), kind, link: false, size: size.into(), modified: modified.into(), perms: perms.into(), selected }
+}
+
+fn trail(parts: &[&str]) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(parts.iter().map(|p| SharedString::from(*p)).collect::<Vec<_>>()))
+}
+
+/// ovh-relay's Files view with made-up listings, written straight onto the bridge: the Files hub never hears of the
+/// tab, so it draws nothing over them and nothing goes to the network. Rows are in the hub's order (folders first, by
+/// name) and the feet and the bar read as the hub words them.
+fn files_page(ui: &App, ctx: &Rc<AppCtx>) {
+    let Some([ovh, ..]) = demo_terminals(ctx) else { return };
+    if let Ok(mut tabs) = ctx.tabs.try_borrow_mut() {
+        tabs.set_view(ovh, TabView::Files);
+    }
+    let f = ui.global::<FilesBridge>();
+    f.set_local_trail(trail(&["C:", "Users", "tu", "app"]));
+    f.set_local_rows(ModelRc::new(VecModel::from(vec![
+        file_row("..", 0, "", "", "", false),
+        file_row("dist", 1, "—", "Today 19:40", "", false),
+        file_row("scripts", 1, "—", "Dec 2", "", false),
+        file_row("src", 1, "—", "Today 19:12", "", false),
+        file_row("build.tar.gz", 2, "48.2 MB", "Today 19:41", "", true),
+        file_row("docker-compose.yml", 2, "2.4 KB", "Dec 6", "", false),
+        file_row("package.json", 2, "1.8 KB", "Dec 6", "", false),
+        file_row("README.md", 2, "6.0 KB", "Nov 30", "", false),
+    ])));
+    f.set_local_foot("7 items · 1 selected (48.2 MB)".into());
+    f.set_local_up(true);
+    f.set_server_title("OVH-RELAY".into());
+    f.set_server_trail(trail(&["/", "srv", "app"]));
+    f.set_server_rows(ModelRc::new(VecModel::from(vec![
+        file_row("..", 0, "", "", "", false),
+        file_row("logs", 1, "—", "Today 19:44", "drwxr-xr-x", false),
+        file_row("releases", 1, "—", "Today 08:02", "drwxr-xr-x", false),
+        file_row("shared", 1, "—", "Nov 28", "drwxr-xr-x", false),
+        file_row(".env", 2, "1.2 KB", "Nov 28", "-rw-------", false),
+        file_row("Caddyfile", 2, "612 B", "Dec 1", "-rw-r--r--", false),
+        file_row("deploy.sh", 2, "3.1 KB", "Dec 6", "-rwxr-xr-x", false),
+        file_row("docker-compose.yml", 2, "2.4 KB", "Dec 6", "-rw-r--r--", true),
+    ])));
+    f.set_server_foot("7 items · 1 selected (2.4 KB) · 41.0 GB free on /srv/app".into());
+    f.set_server_up(true);
+    f.set_active_side(0);
+    f.set_xfer_visible(true);
+    f.set_xfer_text("Uploading build.tar.gz · 62% · 29.9 MB of 48.2 MB · 4.1 MB/s · 4 s left · 2 more queued".into());
+    f.set_xfer_progress(0.62);
+    f.set_xfer_job(7);
+    f.set_xfer_failed(0);
+}
+
+/// The context menu of the server's docker-compose.yml, with the rows the Files view gives one file
+/// (`files::server_menu`) and "Download to this device" lit from the keyboard.
+fn files_menu(ui: &App) {
+    let icons = ui.global::<Icons>();
+    let items = vec![
+        overlay::Item::new("open", "Open").icon(icons.get_file()).kbd("Enter"),
+        overlay::Item::new("download", "Download to this device").icon(icons.get_download()),
+        overlay::Item::new("terminal", "Open in terminal here").icon(icons.get_terminal()),
+        overlay::Item::separator(),
+        overlay::Item::new("rename", "Rename").icon(icons.get_rename()).kbd("F2"),
+        overlay::Item::new("copy", "Copy path").icon(icons.get_copy()).kbd("Ctrl+Shift+C"),
+        overlay::Item::new("perms", "Permissions…").icon(icons.get_lock()).kbd("644"),
+        overlay::Item::new("delete", "Delete…").icon(icons.get_trash()).kbd("Del").danger(),
+    ];
+    overlay::show_context_menu(ui, 1120.0, 340.0, items, |_| {});
+    let ov = ui.global::<Ov>();
+    ov.set_pop_kb(true);
+    ov.set_pop_cur(1);
+}
+
 fn show(ui: &App, ctx: &Rc<AppCtx>) {
     match page().as_str() {
         "hosts" | "" => {
@@ -416,6 +494,16 @@ fn show(ui: &App, ctx: &Rc<AppCtx>) {
             vault_page(ui, Page::Hosts);
             let body = "ovh-relay and its saved settings are removed from this vault. Open sessions stay connected.";
             overlay::show_confirm(ui, "Delete ovh-relay?", body, "Delete host", "Cancel", true, || {});
+        }
+        "files" => files_page(ui, ctx),
+        "files-menu" => {
+            files_page(ui, ctx);
+            let weak = ui.as_weak();
+            Timer::single_shot(Duration::from_millis(300), move || {
+                if let Some(ui) = weak.upgrade() {
+                    files_menu(&ui);
+                }
+            });
         }
         "select" => {
             ui.invoke_show_vault();

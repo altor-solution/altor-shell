@@ -15,7 +15,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
-use crate::overlay::Item as MenuItem;
+use crate::overlay::{Anchor, Item as MenuItem};
 use crate::{Icons, KeyRow, KeysBridge, Nav, Ov, Page, hosts, overlay};
 
 pub type KeyId = String;
@@ -55,9 +55,33 @@ struct Decrypting {
     saved_passphrase: Zeroizing<String>,
 }
 
+/// Order of the list, picked from the sort menu; not kept across launches.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum Sort {
+    #[default]
+    Name,
+    /// Keys that most hosts sign in with first.
+    MostUsed,
+    /// By key type, then name.
+    Type,
+}
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "Name",
+            Sort::MostUsed => "Most used",
+            Sort::Type => "Type",
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     entries: Vec<KeyEntry>,
+    /// The list header's filter text.
+    query: String,
+    sort: Sort,
     selected: Option<KeyId>,
     pending: Option<Pending>,
     generating: Option<Generating>,
@@ -113,6 +137,17 @@ pub fn install(ctx: &Rc<AppCtx>) {
             }
         }
     });
+    b.on_filter_edited({
+        let ctx = ctx.clone();
+        move |text| {
+            STATE.with(|s| s.borrow_mut().query = text.to_string());
+            show_list(&ctx);
+        }
+    });
+    b.on_sort_menu({
+        let ctx = ctx.clone();
+        move |x, y| sort_menu(&ctx, x, y)
+    });
     overlay::on_context_menu("key", {
         let ctx = ctx.clone();
         move |index, x, y| key_menu(&ctx, index, x, y)
@@ -167,18 +202,19 @@ pub fn refresh(ctx: &Rc<AppCtx>, _ids: &[String]) {
             // Locked: nothing of an import or generation in progress may outlive the vault.
             None => {
                 discard_work();
+                // The drawer keeps showing the last key while it closes; a locked vault leaves nothing of it behind.
+                let b = ui.global::<KeysBridge>();
+                b.set_sel_title("".into());
+                b.set_sel_label("".into());
+                b.set_sel_public("".into());
+                b.set_sel_used(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
                 Vec::new()
             }
         },
         Err(_) => return,
     };
-    let rows: Vec<KeyRow> = entries
-        .iter()
-        .map(|e| KeyRow { label: e.label.as_str().into(), sub: sub_line(e).into(), fingerprint: short_fingerprint(&e.fingerprint).into() })
-        .collect();
-    let count = rows.len();
+    let count = entries.len();
     let b = ui.global::<KeysBridge>();
-    b.set_keys(ModelRc::new(VecModel::from(rows)));
     b.set_count_text(format!("{count} {}", if count == 1 { "key" } else { "keys" }).into());
     ui.global::<Nav>().set_keychain_count(count.to_string().into());
     STATE.with(|s| {
@@ -188,7 +224,94 @@ pub fn refresh(ctx: &Rc<AppCtx>, _ids: &[String]) {
         }
         s.entries = entries;
     });
+    show_list(ctx);
     show_detail(ctx);
+}
+
+/// The keys the filter keeps, as places in `entries` (which is ordered by name), in the order `sort` asks for.
+fn shown_of(entries: &[KeyEntry], query: &str, sort: Sort) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    let mut shown: Vec<usize> = (0..entries.len())
+        .filter(|&i| {
+            let e = &entries[i];
+            q.is_empty() || [&e.label, &e.kind, &e.fingerprint].iter().any(|field| field.to_lowercase().contains(&q))
+        })
+        .collect();
+    // Stable sorts: keys that tie stay in name order.
+    match sort {
+        Sort::Name => {}
+        Sort::MostUsed => shown.sort_by_key(|&i| std::cmp::Reverse(entries[i].used_by.len())),
+        Sort::Type => shown.sort_by_cached_key(|&i| entries[i].kind.to_lowercase()),
+    }
+    shown
+}
+
+/// Typing in the title-bar search field while Keychain is shown: filters the list, and the list's own filter field
+/// shows the same text.
+pub fn on_search(ctx: &Rc<AppCtx>, text: &str) {
+    STATE.with(|s| s.borrow_mut().query = text.to_string());
+    if let Some(ui) = ctx.app.upgrade() {
+        let b = ui.global::<KeysBridge>();
+        if b.get_query() != text {
+            b.set_query(text.into());
+        }
+    }
+    show_list(ctx);
+}
+
+/// Puts the filtered, sorted keys in the list.
+fn show_list(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let b = ui.global::<KeysBridge>();
+    let (rows, empty, sort) = STATE.with(|s| {
+        let s = s.borrow();
+        let shown = shown_of(&s.entries, &s.query, s.sort);
+        let rows: Vec<KeyRow> = shown
+            .iter()
+            .map(|&i| {
+                let e = &s.entries[i];
+                KeyRow { label: e.label.as_str().into(), sub: sub_line(e).into(), fingerprint: short_fingerprint(&e.fingerprint).into(), index: i as i32 }
+            })
+            .collect();
+        let empty = if !rows.is_empty() {
+            String::new()
+        } else if s.entries.is_empty() {
+            "No keys yet. Generate one, import a key file, or drop one on the window.".to_owned()
+        } else {
+            format!("No key matches \"{}\".", s.query.trim())
+        };
+        (rows, empty, s.sort)
+    });
+    b.set_keys(ModelRc::new(VecModel::from(rows)));
+    b.set_empty_text(empty.into());
+    b.set_sort_label(sort.label().into());
+}
+
+/// Row ids of the sort button's menu.
+const SORT_NAME: &str = "name";
+const SORT_MOST_USED: &str = "most-used";
+const SORT_TYPE: &str = "type";
+
+fn sort_menu(ctx: &Rc<AppCtx>, x: f32, y: f32) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let current = STATE.with(|s| s.borrow().sort);
+    let items = vec![
+        MenuItem::new(SORT_NAME, Sort::Name.label()).check(current == Sort::Name),
+        MenuItem::new(SORT_MOST_USED, Sort::MostUsed.label()).check(current == Sort::MostUsed),
+        MenuItem::new(SORT_TYPE, Sort::Type.label()).check(current == Sort::Type),
+    ];
+    overlay::show_item_menu(&ui, Anchor { x, y, right: true }, items, {
+        let ctx = ctx.clone();
+        move |id| {
+            let sort = match id.as_str() {
+                SORT_MOST_USED => Sort::MostUsed,
+                SORT_TYPE => Sort::Type,
+                _ => Sort::Name,
+            };
+            STATE.with(|s| s.borrow_mut().sort = sort);
+            show_list(&ctx);
+        }
+    });
 }
 
 /// Ctrl/Cmd+V on the Keychain page with no dialog open. True when the clipboard text was taken as a key; false lets
@@ -313,10 +436,9 @@ fn show_detail(ctx: &Rc<AppCtx>) {
                 let used: Vec<SharedString> = e.used_by.iter().map(|(_, label)| label.as_str().into()).collect();
                 b.set_sel_used(ModelRc::new(VecModel::from(used)));
             }
-            None => {
-                b.set_selected(-1);
-                b.set_sel_used(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
-            }
+            // Closing only clears the selection: the drawer slides out still showing the key's details, which the
+            // next key opened replaces.
+            None => b.set_selected(-1),
         }
     });
 }
@@ -890,6 +1012,56 @@ mod tests {
         let options = options_of(&v);
         assert_eq!(options[0], (a, "Alpha · ED25519".to_owned()));
         assert_eq!(options[1].1, "beta · ED25519");
+    }
+
+    fn entry(label: &str, kind: &str, fingerprint: &str, hosts: usize) -> KeyEntry {
+        KeyEntry {
+            id: label.to_lowercase(),
+            label: label.into(),
+            kind: kind.into(),
+            public: String::new(),
+            fingerprint: fingerprint.into(),
+            encrypted: false,
+            used_by: (0..hosts).map(|n| (format!("h{n}"), format!("host {n}"))).collect(),
+        }
+    }
+
+    /// Labels of the listed keys, in list order, for `entries` (ordered by name as `entries_of` gives them).
+    fn listed(entries: &[KeyEntry], query: &str, sort: Sort) -> Vec<String> {
+        shown_of(entries, query, sort).into_iter().map(|i| entries[i].label.clone()).collect()
+    }
+
+    fn sample() -> Vec<KeyEntry> {
+        vec![
+            entry("backup", "RSA", "SHA256:9Zk0backupAAAA", 0),
+            entry("ci-deploy", "ED25519", "SHA256:Qw12cideployBB", 1),
+            entry("Laptop", "ED25519", "SHA256:Lp77laptopCCCC", 3),
+        ]
+    }
+
+    #[test]
+    fn filter_finds_a_key_by_label_type_or_fingerprint_ignoring_case() {
+        let keys = sample();
+        assert_eq!(listed(&keys, "LAP", Sort::Name), ["Laptop"], "label");
+        assert_eq!(listed(&keys, "rsa", Sort::Name), ["backup"], "type");
+        assert_eq!(listed(&keys, "sha256:qw12", Sort::Name), ["ci-deploy"], "fingerprint");
+        assert_eq!(listed(&keys, "  ed25519 ", Sort::Name), ["ci-deploy", "Laptop"], "surrounding spaces are ignored");
+        assert_eq!(listed(&keys, "", Sort::Name), ["backup", "ci-deploy", "Laptop"], "no filter lists every key");
+        assert!(listed(&keys, "nothing like this", Sort::Name).is_empty());
+    }
+
+    #[test]
+    fn sort_puts_the_most_used_keys_first_or_groups_by_type_and_ties_stay_in_name_order() {
+        let keys = sample();
+        assert_eq!(listed(&keys, "", Sort::MostUsed), ["Laptop", "ci-deploy", "backup"]);
+        assert_eq!(listed(&keys, "", Sort::Type), ["ci-deploy", "Laptop", "backup"], "ED25519 before RSA, each by name");
+    }
+
+    #[test]
+    fn the_listed_position_still_points_at_the_key_in_the_name_ordered_entries() {
+        let keys = sample();
+        let shown = shown_of(&keys, "ed25519", Sort::MostUsed);
+        assert_eq!(shown, [2, 1], "indexes are places in `entries`, whatever the filter and sort");
     }
 
     #[test]

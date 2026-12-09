@@ -6,6 +6,7 @@ import { Tone } from "controls.slint";
 // id: the terminal (kind 1), else the custom group behind the row (-1 for none).
 // bucket: key of the group the row belongs to. icon-kind (heads): 0 none, 1 hash, 2 folder. tint -1: none.
 // count / folded (heads): terminals in the group, folded. drop-target (drop zone): the drag would land here.
+// edge: where the row's group stops showing; a folded group's body stays laid out and is clipped at this edge.
 export struct TermRow {
     kind: int,
     id: int,
@@ -25,6 +26,7 @@ export struct TermRow {
     drop-target: bool,
     y: length,
     h: length,
+    edge: length,
 }
 
 export global Terms {

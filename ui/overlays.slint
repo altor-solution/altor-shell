@@ -412,6 +412,11 @@ export component OverlayFrame inherits Rectangle {
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
+            // A closing dialog is still drawn while it fades out, and may still hold the focus: its keys go nowhere,
+            // so an Enter there cannot confirm it a second time.
+            if !root.open {
+                return accept;
+            }
             if Ov.overlay-key(e) {
                 return accept;
             }
@@ -435,16 +440,48 @@ export component OverlayFrame inherits Rectangle {
             body := VerticalLayout {
                 @children
             }
+            // Over a closing dialog: its buttons take no more clicks while it fades out.
+            if !root.open: TouchArea { }
         }
     }
 }
 
-// Generic modal: feature dialogs are its children, each shown while Ov.modal holds its id.
+// Generic modal: feature dialogs are its children, each mounted while `shown` holds its id. `shown` follows Ov.modal
+// at once when a dialog opens or replaces another, and keeps the closed dialog's id until its fade-out has played, so
+// the card leaves with its content drawn; Ov.modal itself changes at once, as the flows that watch it expect.
 export component ModalHost inherits OverlayFrame {
+    out property <string> shown;
+    property <string> live: Ov.modal;
+    // A dialog reopened while its own copy is still fading out is built afresh a frame later, so it starts from its
+    // init (the focus it takes there included) rather than carrying on in the leaving copy.
+    property <bool> rebuild;
+    changed live => {
+        if root.live != "" && root.live != root.shown {
+            root.shown = root.live;
+        } else if root.live != "" {
+            root.shown = "";
+            root.rebuild = true;
+        }
+    }
+    init => { root.shown = Ov.modal; }
+    Timer {
+        interval: 16ms;
+        running: root.rebuild;
+        triggered => {
+            root.rebuild = false;
+            root.shown = Ov.modal;
+        }
+    }
+    // The fade-out has ended: the closed dialog goes.
+    Timer {
+        interval: Theme.reduced-motion ? 1ms : Theme.d-overlay;
+        running: Ov.modal == "" && root.shown != "";
+        triggered => { root.shown = ""; }
+    }
     open: Ov.modal != "";
     // A 500 px body plus the dialog's 24 px side padding and the card's border, as the boards draw a dialog; the text
     // confirm is narrower.
-    card-w: Ov.modal == "confirm" ? 402px : 500px + 2 * 24px + 2px;
+    card-w: root.shown == "confirm" ? 402px : 500px + 2 * 24px + 2px;
     card-border: Ov.modal-danger ? Theme.danger-tint-border : Theme.fly-border;
     dismiss => { Ov.modal = ""; }
 }

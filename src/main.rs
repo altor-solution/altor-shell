@@ -1,6 +1,7 @@
 //! altor-shell desktop app: one window with a title bar, a sidebar and any number of local terminals in tabs.
 
 mod app_ctx;
+mod files;
 mod forwards;
 mod hosts;
 mod keychain;
@@ -23,8 +24,6 @@ use std::time::Duration;
 
 use altor_shell_core::settings::{self as core_settings, AppTheme};
 use altor_shell_core::theme::{ThemeMode, font, terminal_theme};
-use slint::winit_030::WinitWindowAccessor;
-use slint::winit_030::winit::window::Theme as OsTheme;
 use slint::{Timer, TimerMode};
 
 use altor_shell_core::ssh::Auth;
@@ -47,16 +46,9 @@ fn apply_theme(ui: &App, mode: ThemeMode) {
     }
 }
 
-/// The colour scheme `choice` asks for; System reads the OS's (dark when it cannot tell).
-fn app_mode(ui: &App, choice: AppTheme) -> ThemeMode {
-    match choice {
-        AppTheme::Dark => ThemeMode::Dark,
-        AppTheme::Light => ThemeMode::Light,
-        AppTheme::System => match ui.window().with_winit_window(|w| w.theme()).flatten() {
-            Some(OsTheme::Light) => ThemeMode::Light,
-            _ => ThemeMode::Dark,
-        },
-    }
+/// The colour scheme the app shows: always dark. The saved `app_theme` is still read and kept, but no longer applied.
+fn app_mode(_ui: &App, _choice: AppTheme) -> ThemeMode {
+    ThemeMode::Dark
 }
 
 /// The generated licence list the installers ship: next to the executable on Windows, in the bundle's Resources
@@ -71,6 +63,11 @@ fn open_notices() -> Result<(), String> {
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| format!("{NOTICES_FILE} is not installed with this build"))?;
+    open_with_default_app(&path)
+}
+
+/// Opens `path` with the program the system associates with it.
+fn open_with_default_app(path: &std::path::Path) -> Result<(), String> {
     let opener = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -78,7 +75,7 @@ fn open_notices() -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener).arg(&path).spawn().map(drop).map_err(|e| e.to_string())
+    std::process::Command::new(opener).arg(path).spawn().map(drop).map_err(|e| e.to_string())
 }
 
 /// What the callbacks share: the tabs, the SSH session, whether the terminal has keyboard focus, the last
@@ -205,6 +202,27 @@ fn main() -> Result<(), slint::PlatformError> {
     hosts::install(&ctx);
     keychain::install(&ctx);
     forwards::install(&ctx);
+    files::install(&ctx);
+    // Closing the window while a transfer or an unsynced edit is going asks first; the title-bar button and the system's
+    // own close request (Alt+F4) take the same way.
+    ui.on_win_close({
+        let (weak, ctx) = (ui.as_weak(), ctx.clone());
+        move || {
+            if let (Some(ui), true) = (weak.upgrade(), files::close_allowed(&ctx)) {
+                window::close(&ui);
+            }
+        }
+    });
+    ui.window().on_close_requested({
+        let ctx = ctx.clone();
+        move || {
+            if files::close_allowed(&ctx) {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                slint::CloseRequestResponse::KeepWindowShown
+            }
+        }
+    });
     known_hosts::install(&ctx);
 
     // A sync pull changed items: every page re-reads them.
@@ -255,6 +273,8 @@ fn main() -> Result<(), slint::PlatformError> {
 fn show_active(ui: &App, shared: &Shared) {
     let Ok(mut tabs) = shared.tabs.try_borrow_mut() else { return };
     ui.set_vault_shown(tabs.active() == Active::Vault);
+    // What the tab shows decides where the keys go next, so it is known before the frame tick sets it.
+    ssh_session::show_link(ui, &tabs);
     let Some(v) = tabs.active_view_mut() else { return };
     ui.set_term_frame(v.image());
     if shared.focused.get() && !ui.get_ime_textinput() {
@@ -580,6 +600,8 @@ fn wire_tabs(ui: &App, shared: &Shared, ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move |text| match ctx.page() {
             Page::KnownHosts => known_hosts::on_search(&ctx, &text),
+            Page::Keychain => keychain::on_search(&ctx, &text),
+            Page::Forwards => forwards::on_search(&ctx, &text),
             _ => hosts::on_search(&ctx, &text),
         }
     });
@@ -881,7 +903,6 @@ fn wire_window(ui: &App) {
     ui.on_win_drag(on(window::drag));
     ui.on_win_minimize(on(window::minimize));
     ui.on_win_maximize(on(window::toggle_maximize));
-    ui.on_win_close(on(window::close));
     ui.on_win_resize(move |dir| {
         if let Some(ui) = weak.upgrade() {
             window::resize(&ui, dir);

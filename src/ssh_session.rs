@@ -2,14 +2,19 @@
 //! answers host-key checks from the known-host store, and shows the quick-connect, authentication and host-key
 //! dialogs. Nothing here blocks on the runtime: every answer goes back through the event's own reply channel.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use altor_shell_core::known_hosts::{HostKeyMatch, HostKeyStore, KnownHostEntry, match_known_host, trust_first_use};
+use altor_shell_core::sftp::SftpEvent;
+use altor_shell_core::sftp_edit::EditCmd;
+use altor_shell_core::sftp_transfer::{DEFAULT_PARALLEL, JobSpec, TransferCmd};
 use altor_shell_core::vault::{Item, ItemData, UnlockedVault};
 use altor_shell_core::ssh::{
     self, Auth, AuthPromptField, Cmd, ConnError, ConnKey, Event, HolderId, HostId, HostKeyVerdict, Lease, LostKind, OsId,
@@ -21,8 +26,8 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
-use crate::{hosts, known_hosts};
-use crate::tabs::{Reconnect, Signin, TabId, Tabs};
+use crate::{files, hosts, known_hosts};
+use crate::tabs::{Reconnect, Signin, TabId, TabView, Tabs};
 use crate::vault_ui::VaultCell;
 use crate::{App, AuthField, Ov, Shared, SshUi, TermLink, overlay, show_active};
 
@@ -53,6 +58,8 @@ enum Prompt {
         answers: Vec<Zeroizing<String>>,
         reply: AuthReply,
         deadline: Instant,
+        /// The saved host a password prompt can store its answer on ("Save & connect"); None for other prompts.
+        save_to: Option<HostId>,
     },
 }
 
@@ -98,6 +105,8 @@ struct Runtime {
     cmds: UnboundedSender<Cmd>,
     events: Receiver<Event>,
     handle: tokio::runtime::Handle,
+    /// Files edited from a server that it does not have yet.
+    unsynced_edits: Arc<AtomicUsize>,
 }
 
 pub struct SshSession {
@@ -116,6 +125,14 @@ pub struct SshSession {
     os_detected: Vec<(HostId, OsId)>,
     /// The open vault, read for the names of saved hosts.
     vault: VaultCell,
+    /// SFTP events of this frame, for the Files view.
+    sftp_events: Vec<SftpEvent>,
+    /// Settings → files copied at once per connection.
+    parallel_transfers: usize,
+    /// Passwords typed with "Save & connect", per saved host, until the server accepts or refuses them.
+    pending_saves: HashMap<HostId, Zeroizing<String>>,
+    /// Passwords the server accepted, waiting for `dispatch_os_detected` to store them on their hosts.
+    accepted_saves: Vec<(HostId, Zeroizing<String>)>,
 }
 
 /// How a saved host signs in.
@@ -154,11 +171,57 @@ impl SshSession {
             autoreconnect: false,
             os_detected: Vec::new(),
             vault,
+            sftp_events: Vec::new(),
+            parallel_transfers: DEFAULT_PARALLEL,
+            pending_saves: HashMap::new(),
+            accepted_saves: Vec::new(),
         }
     }
 
     pub fn set_autoreconnect(&mut self, on: bool) {
         self.autoreconnect = on;
+    }
+
+    /// The most files copied at once per connection; applies from the next file that starts.
+    pub fn set_parallel_transfers(&mut self, n: usize) {
+        self.parallel_transfers = n;
+        if self.runtime.is_some() {
+            let _ = self.send(Cmd::Transfer(TransferCmd::SetParallel { n }));
+        }
+    }
+
+    /// Files edited from a server that it does not have yet, for the quit guard.
+    pub fn unsynced_edits(&self) -> usize {
+        self.runtime.as_ref().map_or(0, |r| r.unsynced_edits.load(Ordering::SeqCst))
+    }
+
+    /// What a transfer or an edit session of SSH tab `tab` connects with, should it have to connect again.
+    fn connect_args(&self, tabs: &Tabs, tab: TabId) -> Result<(ConnKey, Target, Auth), String> {
+        let (key, target, _, _, signin) = tabs.ssh_spec(tab).ok_or("This tab is not an SSH connection.")?;
+        let auth = self.auth_for(signin)?;
+        Ok((key, target, auth))
+    }
+
+    /// The algorithms of the keys stored for `host:port`. They are negotiated first, so a known host presents a key that
+    /// can be compared.
+    fn known_key_algs<A: std::str::FromStr>(&self, host: &str, port: u16) -> Vec<A> {
+        let stored = self.store.as_ref().map(|s| s.entries_for(host, port)).unwrap_or_default();
+        stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect()
+    }
+
+    /// Queues `batch` as one drop on the connection of SSH tab `tab`.
+    pub fn enqueue(&mut self, tabs: &Tabs, tab: TabId, batch: Vec<JobSpec>) -> Result<(), String> {
+        let (key, target, auth) = self.connect_args(tabs, tab)?;
+        let known_key_algs = self.known_key_algs(&target.host, target.port);
+        let max_parallel = self.parallel_transfers;
+        self.send(Cmd::Transfer(TransferCmd::Enqueue { key, target, auth, known_key_algs, batch, max_parallel }))
+    }
+
+    /// Downloads `remote_path` of SSH tab `tab`'s server and watches the local copy for saves.
+    pub fn edit_open(&mut self, tabs: &Tabs, tab: TabId, remote_path: String) -> Result<(), String> {
+        let (key, target, auth) = self.connect_args(tabs, tab)?;
+        let known_key_algs = self.known_key_algs(&target.host, target.port);
+        self.send(Cmd::Edit(EditCmd::Open { key, target, auth, known_key_algs, remote_path }))
     }
 
     /// Starts the SSH runtime unless it already runs; a sender for its commands. Port forwards started without any
@@ -175,7 +238,12 @@ impl SshSession {
     fn started(&mut self) -> Result<&Runtime, String> {
         if self.runtime.is_none() {
             let parts = ssh::spawn_runtime(self.options).map_err(|e| format!("SSH could not start: {e}"))?;
-            self.runtime = Some(Runtime { cmds: parts.cmds, events: parts.events, handle: parts.handle });
+            self.runtime = Some(Runtime {
+                cmds: parts.cmds,
+                events: parts.events,
+                handle: parts.handle,
+                unsynced_edits: parts.unsynced_edits,
+            });
         }
         self.runtime.as_ref().ok_or_else(|| "SSH stopped".to_string())
     }
@@ -202,9 +270,7 @@ impl SshSession {
     /// Asks the pool for the connection tab `id` waits on.
     fn start(&mut self, tabs: &mut Tabs, id: TabId, key: ConnKey, target: Target, auth: Auth) {
         let (host, port) = (target.host.clone(), target.port);
-        // The stored keys' algorithms are negotiated first, so a known host presents a key that can be compared.
-        let stored = self.store.as_ref().map(|s| s.entries_for(&host, port)).unwrap_or_default();
-        let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
+        let known_key_algs = self.known_key_algs(&host, port);
         let cmd = Cmd::Connect { key, holder: holder(id), target, auth, known_key_algs };
         if let Err(e) = self.send(cmd) {
             tabs.ssh_failed(id);
@@ -216,6 +282,9 @@ impl SshSession {
     pub fn drain(&mut self, ui: &App, tabs: &mut Tabs) {
         for (key, id, generation) in tabs.take_released() {
             if self.runtime.is_some() {
+                for cmd in files::tab_closed(id) {
+                    let _ = self.send(cmd);
+                }
                 let _ = self.send(Cmd::Release { key, holder: holder(id), generation });
             }
         }
@@ -225,6 +294,10 @@ impl SshSession {
         };
         for event in events {
             self.handle(tabs, event);
+        }
+        let sftp_events = std::mem::take(&mut self.sftp_events);
+        for cmd in files::frame(ui, tabs, sftp_events) {
+            let _ = self.send(cmd);
         }
         for job in tabs.take_due(Instant::now()) {
             self.start_reconnect(tabs, job);
@@ -242,8 +315,7 @@ impl SshSession {
             // A key that cannot be read will not become readable by waiting.
             Err(e) => return self.reconnect_failed(tabs, id, LostKind::Auth, &e),
         };
-        let stored = self.store.as_ref().map(|s| s.entries_for(&target.host, target.port)).unwrap_or_default();
-        let known_key_algs = stored.iter().filter_map(|e| e.algorithm.parse().ok()).collect();
+        let known_key_algs = self.known_key_algs(&target.host, target.port);
         if let Err(e) = self.send(Cmd::Connect { key, holder: holder(id), target, auth, known_key_algs }) {
             self.reconnect_failed(tabs, id, LostKind::Network, &e);
         }
@@ -306,6 +378,10 @@ impl SshSession {
                 }
             }
             Event::AuthPrompt { key, kind, name, instructions, prompts, failed_attempts, reply } => {
+                // The host asks again: a password held from the last answer did not sign in and is not stored.
+                if let ConnKey::Host(id) = &key {
+                    self.pending_saves.remove(id);
+                }
                 let who = match &key {
                     ConnKey::Adhoc { user, host, .. } => format!("{user}@{host}"),
                     ConnKey::Host(id) => self.host_label(id),
@@ -328,9 +404,19 @@ impl SshSession {
                 let answers = fields.iter().map(|_| Zeroizing::new(String::new())).collect();
                 let deadline = Instant::now() + self.options.prompt_timeout;
                 let body = server_text(&instructions);
-                self.queue.push_back(Prompt::Auth { title, body, warning: warning.into(), fields, answers, reply, deadline });
+                let save_to = match (&key, kind, fields.len()) {
+                    (ConnKey::Host(id), PromptKind::Password, 1) => Some(id.clone()),
+                    _ => None,
+                };
+                self.queue.push_back(Prompt::Auth { title, body, warning: warning.into(), fields, answers, reply, deadline, save_to });
             }
             Event::Connected { key, holder: h, generation } => {
+                // Signed in: a password held for this host is the one the server accepted.
+                if let ConnKey::Host(host) = &key
+                    && let Some(password) = self.pending_saves.remove(host)
+                {
+                    self.accepted_saves.push((host.clone(), password));
+                }
                 let Some(id) = tab_of(&h) else { return };
                 let cmd = match tabs.ssh_connected(id, generation) {
                     Some((cols, rows)) => {
@@ -343,7 +429,10 @@ impl SshSession {
                     failed(tabs, id, &e);
                 }
             }
-            Event::Failed { holder: h, error, .. } | Event::ShellFailed { holder: h, error, .. } => {
+            Event::Failed { key, holder: h, error } | Event::ShellFailed { key, holder: h, error } => {
+                if let ConnKey::Host(host) = &key {
+                    self.pending_saves.remove(host);
+                }
                 if let Some(id) = tab_of(&h) {
                     if tabs.is_reconnecting(id) {
                         self.reconnect_failed(tabs, id, error.lost_kind(), &error.to_string());
@@ -366,7 +455,7 @@ impl SshSession {
             Event::Lost { key, generation, reason, kind } => {
                 tabs.ssh_lost(&key, generation, &reason, kind, self.autoreconnect, Instant::now());
             }
-            Event::Sftp(_) => {}
+            Event::Sftp(event) => self.sftp_events.push(event),
         }
     }
 
@@ -375,8 +464,18 @@ impl SshSession {
     fn tick_prompts(&mut self, ui: &App) {
         let now = Instant::now();
         if let Some(prompt) = &self.shown {
-            let dismissed = ui.global::<Ov>().get_modal().as_str() != prompt.modal();
-            if dismissed || prompt.expired(now) {
+            let modal = ui.global::<Ov>().get_modal();
+            let dismissed = modal.as_str() != prompt.modal();
+            if dismissed && !modal.is_empty() {
+                // Another dialog took the slot without answering: the question waits for it to close and is asked
+                // again, with nothing typed carried over.
+                if let Some(mut prompt) = self.shown.take() {
+                    if let Prompt::Auth { answers, .. } = &mut prompt {
+                        answers.iter_mut().for_each(|a| *a = Zeroizing::new(String::new()));
+                    }
+                    self.queue.push_front(prompt);
+                }
+            } else if dismissed || prompt.expired(now) {
                 if !dismissed {
                     overlay::close_modal(ui);
                 }
@@ -419,7 +518,8 @@ impl SshSession {
                 overlay::show_modal(ui, HOST_KEY);
                 ui.global::<Ov>().set_modal_danger(true);
             }
-            Prompt::Auth { title, body, warning, fields, .. } => {
+            Prompt::Auth { title, body, warning, fields, save_to, .. } => {
+                s.set_auth_can_save(save_to.is_some());
                 s.set_auth_title(title.into());
                 s.set_auth_body(body.into());
                 s.set_auth_warning(warning.into());
@@ -513,6 +613,33 @@ impl SshSession {
         }
     }
 
+    /// "Save & connect": answers the prompt as Connect does. The password typed waits for the server's verdict: it is
+    /// stored on the saved host once the connection signs in, and dropped if the server refuses it.
+    pub fn auth_submit_saving(&mut self, ui: &App) {
+        if let Some(prompt) = self.take_shown(ui) {
+            self.submit_saving(prompt, Instant::now());
+        }
+    }
+
+    /// Answers `prompt` and holds its password for its saved host. A prompt the runtime already gave up on is not
+    /// answered and holds nothing.
+    fn submit_saving(&mut self, prompt: Prompt, now: Instant) {
+        match prompt {
+            Prompt::Auth { answers, reply, deadline, save_to, .. } => {
+                if now >= deadline || reply.is_closed() {
+                    return;
+                }
+                let saved = save_to.zip(answers.first().cloned());
+                if reply.send(Some(answers)).is_ok()
+                    && let Some((id, password)) = saved
+                {
+                    self.pending_saves.insert(id, password);
+                }
+            }
+            other => other.cancel(),
+        }
+    }
+
     /// The changed-key notice's "Replace stored key…": returns the presented key for the confirmation step.
     fn take_changed(&mut self, ui: &App) -> Option<KnownHostEntry> {
         match self.take_shown(ui)? {
@@ -579,8 +706,8 @@ pub fn saved_key(
     }
 }
 
-/// Shows the shown tab's connection state on the terminal surface and the status strip.
-fn show_link(ui: &App, tabs: &Tabs) {
+/// Shows the shown tab's connection state on the terminal surface and the status strip, and whether it shows its files.
+pub fn show_link(ui: &App, tabs: &Tabs) {
     let link = tabs.active_link();
     let l = ui.global::<TermLink>();
     l.set_tab_id(link.id.into());
@@ -589,6 +716,9 @@ fn show_link(ui: &App, tabs: &Tabs) {
     l.set_tone(link.tone);
     l.set_notice(link.notice.into());
     l.set_can_reconnect(link.can_reconnect);
+    let files = tabs.active_files();
+    l.set_files_capable(files.is_some());
+    l.set_files_shown(files.is_some_and(|(_, view)| view == TabView::Files));
 }
 
 fn holder(id: TabId) -> HolderId {
@@ -701,15 +831,20 @@ pub fn duplicate_tab(ctx: &Rc<AppCtx>, id: TabId) -> Result<(), String> {
     Ok(())
 }
 
-/// Hands the systems detected since the last call to the Hosts page. Called from the frame timer while no
-/// borrow of the session or the tabs is held.
+/// Hands the systems detected since the last call to the Hosts page, and stores the "Save & connect" passwords the
+/// server accepted since then. Called from the frame timer while no borrow of the session or the tabs is held.
 pub fn dispatch_os_detected(ctx: &Rc<AppCtx>) {
-    let detected = match ctx.ssh.try_borrow_mut() {
-        Ok(mut session) if !session.os_detected.is_empty() => std::mem::take(&mut session.os_detected),
+    let (detected, accepted) = match ctx.ssh.try_borrow_mut() {
+        Ok(mut session) if !session.os_detected.is_empty() || !session.accepted_saves.is_empty() => {
+            (std::mem::take(&mut session.os_detected), std::mem::take(&mut session.accepted_saves))
+        }
         _ => return,
     };
     for (host, os) in detected {
         hosts::on_os_detected(ctx, host, os);
+    }
+    for (host, password) in accepted {
+        hosts::save_prompted_password(ctx, &host, password);
     }
 }
 
@@ -884,5 +1019,110 @@ mod tests {
         assert!(saved_key(&v, "no-such-id").is_err());
         drop(v);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    type Answers = oneshot::Receiver<Option<Vec<Zeroizing<String>>>>;
+
+    fn session() -> (SshSession, Tabs) {
+        (SshSession::new(Rc::new(std::cell::RefCell::new(None))), Tabs::new(crate::text_raster::Fonts::load(None), false))
+    }
+
+    /// The runtime asks for `kind` with one field per entry of `fields` on connection `key`.
+    fn ask(s: &mut SshSession, tabs: &mut Tabs, key: ConnKey, kind: PromptKind, fields: usize, failed: u8) -> Answers {
+        let (reply, answers) = oneshot::channel();
+        let prompts = (0..fields).map(|_| AuthPromptField { text: "Password:".into(), echo: false }).collect();
+        let name = String::new();
+        let instructions = String::new();
+        s.handle(tabs, Event::AuthPrompt { key, kind, name, instructions, prompts, failed_attempts: failed, reply });
+        answers
+    }
+
+    /// The user types `password` in the prompt waiting first and presses "Save & connect", at `now`.
+    fn save_and_connect(s: &mut SshSession, password: &str, now: Instant) {
+        s.shown = s.queue.pop_front();
+        s.auth_edited(0, password);
+        let prompt = s.shown.take().expect("a prompt is waiting");
+        s.submit_saving(prompt, now);
+    }
+
+    fn host() -> ConnKey {
+        ConnKey::Host("h1".into())
+    }
+
+    fn connected(s: &mut SshSession, tabs: &mut Tabs) {
+        s.handle(tabs, Event::Connected { key: host(), holder: HolderId::Transfers, generation: 1 });
+    }
+
+    fn stored(s: &mut SshSession) -> Vec<(HostId, String)> {
+        std::mem::take(&mut s.accepted_saves).into_iter().map(|(id, p)| (id, p.as_str().to_owned())).collect()
+    }
+
+    #[test]
+    fn save_and_connect_stores_the_password_only_once_the_server_accepts_it() {
+        let (mut s, mut tabs) = session();
+        let mut answers = ask(&mut s, &mut tabs, host(), PromptKind::Password, 1, 0);
+        save_and_connect(&mut s, "hunter2", Instant::now());
+        let sent = answers.try_recv().unwrap().unwrap();
+        assert_eq!(sent.iter().map(|a| a.as_str()).collect::<Vec<_>>(), ["hunter2"], "the connection goes on");
+        assert!(stored(&mut s).is_empty(), "nothing is stored before the server answers");
+
+        connected(&mut s, &mut tabs);
+        assert_eq!(stored(&mut s), [("h1".to_owned(), "hunter2".to_owned())]);
+    }
+
+    #[test]
+    fn a_password_the_server_refuses_is_never_stored() {
+        // Refused, then the right one typed with plain Connect: the wrong one is not stored.
+        let (mut s, mut tabs) = session();
+        let _first = ask(&mut s, &mut tabs, host(), PromptKind::Password, 1, 0);
+        save_and_connect(&mut s, "typo", Instant::now());
+        let _again = ask(&mut s, &mut tabs, host(), PromptKind::Password, 1, 1);
+        connected(&mut s, &mut tabs);
+        assert!(stored(&mut s).is_empty());
+
+        // Refused until the connection gave up.
+        let (mut s, mut tabs) = session();
+        let _first = ask(&mut s, &mut tabs, host(), PromptKind::Password, 1, 0);
+        save_and_connect(&mut s, "typo", Instant::now());
+        s.handle(&mut tabs, Event::Failed { key: host(), holder: HolderId::Transfers, error: ConnError::AuthFailed });
+        connected(&mut s, &mut tabs);
+        assert!(stored(&mut s).is_empty());
+    }
+
+    #[test]
+    fn a_prompt_the_runtime_gave_up_on_stores_nothing() {
+        // The connection is gone (its tab closed): the reply channel is closed.
+        let (mut s, mut tabs) = session();
+        drop(ask(&mut s, &mut tabs, host(), PromptKind::Password, 1, 0));
+        save_and_connect(&mut s, "hunter2", Instant::now());
+        connected(&mut s, &mut tabs);
+        assert!(stored(&mut s).is_empty());
+
+        // Past the deadline: the runtime stopped waiting, so the password is neither sent nor stored.
+        let (mut s, mut tabs) = session();
+        let mut answers = ask(&mut s, &mut tabs, host(), PromptKind::Password, 1, 0);
+        let late = Instant::now() + s.options.prompt_timeout + std::time::Duration::from_secs(1);
+        save_and_connect(&mut s, "hunter2", late);
+        assert!(answers.try_recv().is_err(), "no answer goes out");
+        connected(&mut s, &mut tabs);
+        assert!(stored(&mut s).is_empty());
+    }
+
+    #[test]
+    fn save_and_connect_is_offered_only_for_a_saved_hosts_password_prompt() {
+        let (mut s, mut tabs) = session();
+        let adhoc = ConnKey::Adhoc { user: "u".into(), host: "h".into(), port: 22 };
+        let cases = [
+            (host(), PromptKind::Password, 1, true),
+            (adhoc, PromptKind::Password, 1, false),
+            (host(), PromptKind::Passphrase, 1, false),
+            (host(), PromptKind::KeyboardInteractive, 1, false),
+            (host(), PromptKind::KeyboardInteractive, 2, false),
+        ];
+        for (key, kind, fields, offered) in cases {
+            let _answers = ask(&mut s, &mut tabs, key.clone(), kind, fields, 0);
+            let Some(Prompt::Auth { save_to, .. }) = s.queue.pop_back() else { panic!("a prompt is queued") };
+            assert_eq!(save_to.is_some(), offered, "{key:?} {kind:?} with {fields} field(s)");
+        }
     }
 }

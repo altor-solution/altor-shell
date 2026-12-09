@@ -13,6 +13,9 @@ pub const FONT_SIZE_MIN: f32 = 8.0;
 pub const FONT_SIZE_MAX: f32 = 32.0;
 pub const FONT_SIZE_DEFAULT: f32 = 13.0;
 pub const DEFAULT_TERMINAL_THEME: &str = "Altor Dark";
+pub const SFTP_PARALLEL_MIN: usize = 1;
+pub const SFTP_PARALLEL_MAX: usize = 8;
+pub const SFTP_PARALLEL_DEFAULT: usize = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,6 +61,8 @@ pub struct Settings {
     pub autoreconnect: bool,
     /// The sidebar is shown; false once it was folded away (title-bar button or shortcut).
     pub sidebar_visible: bool,
+    /// Files copied at once per connection in the Files view.
+    pub sftp_parallel_transfers: usize,
     /// Sync server; `None` keeps the vault local-only.
     #[serde(default)]
     pub sync: Option<SyncConfig>,
@@ -76,6 +81,7 @@ impl Default for Settings {
             option_as_alt: true,
             autoreconnect: false,
             sidebar_visible: true,
+            sftp_parallel_transfers: SFTP_PARALLEL_DEFAULT,
             sync: None,
         }
     }
@@ -85,6 +91,11 @@ impl Settings {
     /// Font size held to the supported range.
     pub fn clamped_font_size(&self) -> f32 {
         if self.font_size.is_finite() { self.font_size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX) } else { FONT_SIZE_DEFAULT }
+    }
+
+    /// Parallel transfers held to the supported range.
+    pub fn clamped_parallel_transfers(&self) -> usize {
+        self.sftp_parallel_transfers.clamp(SFTP_PARALLEL_MIN, SFTP_PARALLEL_MAX)
     }
 }
 
@@ -114,6 +125,7 @@ pub fn load(path: &Path) -> Settings {
     match serde_json::from_slice::<Settings>(&bytes) {
         Ok(mut settings) => {
             settings.font_size = settings.clamped_font_size();
+            settings.sftp_parallel_transfers = settings.clamped_parallel_transfers();
             settings
         }
         Err(_) => {
@@ -146,6 +158,7 @@ pub fn load_from_vault(vault: &UnlockedVault) -> Option<Settings> {
         Ok(Some(Item { data: ItemData::Settings(s), .. })) => {
             let mut settings = s.clone();
             settings.font_size = settings.clamped_font_size();
+            settings.sftp_parallel_transfers = settings.clamped_parallel_transfers();
             Some(settings)
         }
         _ => None,
@@ -223,6 +236,7 @@ mod tests {
             option_as_alt: false,
             autoreconnect: true,
             sidebar_visible: false,
+            sftp_parallel_transfers: 5,
             sync: None,
         };
         save(&path, &s).unwrap();
@@ -255,6 +269,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(load(&file(&dir, r#"{"font_size": 14}"#)).sidebar_visible, "a file from before the setting existed");
         assert!(!load(&file(&dir, r#"{"sidebar_visible": false}"#)).sidebar_visible);
+    }
+
+    #[test]
+    fn an_old_settings_file_gets_three_parallel_transfers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(&file(&dir, r#"{"font_size": 14}"#)).sftp_parallel_transfers, 3);
+    }
+
+    #[test]
+    fn the_parallel_transfer_setting_stays_within_one_to_eight() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(&file(&dir, r#"{"sftp_parallel_transfers": 0}"#)).sftp_parallel_transfers, 1);
+        assert_eq!(load(&file(&dir, r#"{"sftp_parallel_transfers": 20}"#)).sftp_parallel_transfers, 8);
+        assert_eq!(load(&file(&dir, r#"{"sftp_parallel_transfers": 6}"#)).sftp_parallel_transfers, 6);
     }
 
     #[test]

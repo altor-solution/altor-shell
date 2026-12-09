@@ -39,6 +39,10 @@ pub fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move || import_from_ssh_dir(&ctx)
     });
+    bridge.on_filter_edited({
+        let ctx = ctx.clone();
+        move |text| on_search(&ctx, text.as_str())
+    });
     bridge.on_delete_clicked({
         let ctx = ctx.clone();
         move |id| confirm_delete(&ctx, id.as_str())
@@ -129,9 +133,16 @@ pub fn on_unlocked(ctx: &Rc<AppCtx>) {
     reload(ctx);
 }
 
-/// The title-bar search text changed while the Known Hosts page is the shown page.
+/// The title-bar search text, or the list's filter field, changed.
 pub fn on_search(ctx: &Rc<AppCtx>, text: &str) {
     QUERY.with(|q| *q.borrow_mut() = text.to_owned());
+    // The list's own filter field shows the same text.
+    if let Some(ui) = ctx.app.upgrade() {
+        let b = ui.global::<KnownHostsBridge>();
+        if b.get_query() != text {
+            b.set_query(text.into());
+        }
+    }
     reload(ctx);
 }
 

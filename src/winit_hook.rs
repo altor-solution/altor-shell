@@ -15,24 +15,33 @@ use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 
 use crate::app_ctx::AppCtx;
-use crate::{App, Ov, Page, keychain};
+use crate::{App, Ov, Page, files, keychain};
 use crate::tabs::Tabs;
 use crate::term_view::TermView;
 
 /// Registers the window's event filter. `focused` is true while the terminal has keyboard focus.
 pub fn install(ui: &App, ctx: Rc<AppCtx>, focused: Rc<Cell<bool>>) {
     let mods = Cell::new(ModifiersState::empty());
-    ui.window().on_winit_window_event(move |_window, event| {
+    let cursor = Cell::new(None::<(f32, f32)>);
+    ui.window().on_winit_window_event(move |window, event| {
         // AppKit puts the traffic lights back at their own position whenever the window's size changes.
         #[cfg(target_os = "macos")]
         if matches!(event, WindowEvent::Resized(_)) {
-            crate::window::place_traffic_lights(_window);
+            crate::window::place_traffic_lights(window);
         }
         if let WindowEvent::ModifiersChanged(m) = event {
             mods.set(m.state());
         }
         // The vault pages take their input before any terminal logic. No borrow of the tabs is held here.
         if page_input(event, mods.get(), &ctx) {
+            return EventResult::PreventDefault;
+        }
+        // The one pointer position winit gives outside a drag: files dropped from the system carry none of their own.
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            let scale = window.scale_factor();
+            cursor.set(Some((position.x as f32 / scale, position.y as f32 / scale)));
+        }
+        if files_input(event, window, cursor.get(), &ctx) {
             return EventResult::PreventDefault;
         }
         // Winit events are dispatched from the event loop, never while a surface callback or the frame timer holds
@@ -69,6 +78,42 @@ fn page_input(event: &WindowEvent, mods: ModifiersState, ctx: &Rc<AppCtx>) -> bo
             let Some(text) = arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok()) else { return false };
             keychain::on_paste(ctx, &text)
         }
+    }
+}
+
+/// Files dragged in from the system for the Files view: hovering rings the server pane, a drop uploads. Never true for
+/// a hover; true for a drop the view took.
+fn files_input(event: &WindowEvent, window: &slint::Window, last_cursor: Option<(f32, f32)>, ctx: &Rc<AppCtx>) -> bool {
+    match event {
+        WindowEvent::HoveredFile(_) => files::os_hover(ctx, true),
+        WindowEvent::HoveredFileCancelled => files::os_hover(ctx, false),
+        WindowEvent::DroppedFile(path) => return files::os_dropped(ctx, path, drop_cursor(window, last_cursor)),
+        _ => {}
+    }
+    false
+}
+
+/// The pointer in window pixels at the moment of a drop. Winit reports no position while a drag from the system is
+/// over the window, so Windows is asked for it; elsewhere the last position winit gave is the best there is.
+fn drop_cursor(window: &slint::Window, last: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let _ = last;
+        let mut screen = POINT { x: 0, y: 0 };
+        // SAFETY: `screen` is a valid POINT for the call to write to.
+        if unsafe { GetCursorPos(&mut screen) } == 0 {
+            return None;
+        }
+        let origin = window.with_winit_window(|w| w.inner_position().ok()).flatten()?;
+        let scale = window.scale_factor();
+        Some(((screen.x - origin.x) as f32 / scale, (screen.y - origin.y) as f32 / scale))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        last
     }
 }
 

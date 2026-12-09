@@ -347,6 +347,16 @@ impl GroupPick {
     }
 }
 
+/// Where dropping a host on a group-column row puts it: `Some(Some(group))` in that group, `Some(None)` out of every
+/// group (the "Ungrouped" row), `None` nowhere: "All hosts" is not a group.
+fn drop_group(row_id: &str) -> Option<Option<String>> {
+    match GroupPick::from_row(row_id) {
+        GroupPick::All => None,
+        GroupPick::Ungrouped => Some(None),
+        GroupPick::Group(id) => Some(Some(id)),
+    }
+}
+
 /// Hosts of the picked group that pass the search, by label.
 fn hosts_picked<'a>(hosts: &'a [HostRec], known: &HashSet<&str>, pick: &GroupPick, query: &str) -> Vec<&'a HostRec> {
     match pick {
@@ -443,6 +453,8 @@ struct State {
     search: String,
     /// The host open in the editor; `None` for a new host.
     selected: Option<String>,
+    /// The host row highlighted in the list: the last one clicked or edited. It stays when the editor closes.
+    picked: Option<String>,
     /// Group chosen in the editor.
     editor_group: Option<String>,
     /// Key chosen in the editor.
@@ -543,8 +555,9 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     };
 
     let known: HashSet<&str> = groups.iter().map(|g| g.id.as_str()).collect();
-    let (query, selected, editor_group, pick, chosen_sort, used) =
-        with_state(|s| (s.search.trim().to_string(), s.selected.clone(), s.editor_group.clone(), s.pick.clone(), s.sort, s.used_at.clone()));
+    let (query, selected, picked, editor_group, pick, chosen_sort, used) = with_state(|s| {
+        (s.search.trim().to_string(), s.selected.clone(), s.picked.clone(), s.editor_group.clone(), s.pick.clone(), s.sort, s.used_at.clone())
+    });
     // A group deleted while it was picked leaves the page on every host.
     let pick = match pick {
         GroupPick::Group(id) if !known.contains(id.as_str()) => GroupPick::All,
@@ -637,7 +650,7 @@ fn rebuild(ctx: &Rc<AppCtx>) {
                 last_used: used.get(&h.id).map(|t| ago(now.saturating_duration_since(*t))).unwrap_or_default().into(),
                 monogram: monogram.into(),
                 tint,
-                selected: editor_open && selected.as_deref() == Some(h.id.as_str()),
+                selected: picked.as_deref() == Some(h.id.as_str()),
                 has_tab: tabs > 0,
             }
         })
@@ -721,6 +734,7 @@ fn open_editor_new(ctx: &Rc<AppCtx>, group: Option<String>) {
     let Some(ui) = ctx.app.upgrade() else { return };
     with_state(|s| {
         s.selected = None;
+        s.picked = None;
         s.editor_group = group.clone();
         s.editor_key = None;
     });
@@ -762,6 +776,7 @@ fn open_editor(ctx: &Rc<AppCtx>, id: &str) {
     let (h, key_name) = loaded;
     with_state(|s| {
         s.selected = Some(id.to_string());
+        s.picked = Some(id.to_string());
         s.editor_group = h.group_id.clone();
         s.editor_key = h.key_id.clone();
     });
@@ -863,11 +878,38 @@ fn save_editor(ctx: &Rc<AppCtx>) -> Result<String, String> {
         }
         id
     };
-    with_state(|s| s.selected = Some(id.clone()));
+    with_state(|s| {
+        s.selected = Some(id.clone());
+        s.picked = Some(id.clone());
+    });
     b.set_ed_new(false);
     b.set_ed_error("".into());
     ctx.notify_items_changed(std::slice::from_ref(&id));
     Ok(id)
+}
+
+/// Stores `password` on saved host `id` and makes password its sign-in method.
+pub fn save_prompted_password(ctx: &Rc<AppCtx>, id: &HostId, password: Zeroizing<String>) {
+    let result = (|| -> Result<String, String> {
+        let mut guard = ctx.vault.try_borrow_mut().map_err(|_| "busy, try again".to_string())?;
+        let vault = guard.as_mut().ok_or("the vault is locked")?;
+        let Some(Item { data: ItemData::Host(host), .. }) = vault.get(id).map_err(|e| e.to_string())? else {
+            return Err("the host is no longer saved".into());
+        };
+        let mut host = host.clone();
+        host.auth = AuthMethod::Password;
+        host.password = password;
+        let label = host.label.clone();
+        vault.put(Item { id: id.clone(), data: ItemData::Host(host) }).map_err(|e| e.to_string())?;
+        Ok(label)
+    })();
+    match result {
+        Ok(label) => {
+            ctx.notify_items_changed(std::slice::from_ref(id));
+            overlay::toast(&format!("Password saved for {label}."), None);
+        }
+        Err(e) => overlay::toast_error(&format!("The password was not saved ({e}).")),
+    }
 }
 
 fn report_editor_error(ctx: &Rc<AppCtx>, message: &str) {
@@ -1128,6 +1170,22 @@ fn move_host(ctx: &Rc<AppCtx>, id: &str, group: Option<String>) {
         }
     }
     ctx.notify_items_changed(&[id.to_string()]);
+}
+
+/// A click on a host row: the row is highlighted; the editor stays as it is.
+fn pick_host(ctx: &Rc<AppCtx>, id: &str) {
+    with_state(|s| s.picked = Some(id.to_string()));
+    rebuild(ctx);
+}
+
+/// A host row dropped on a row of the group column.
+fn drop_host(ctx: &Rc<AppCtx>, id: &str, row_id: &str) {
+    let Some(group) = drop_group(row_id) else { return };
+    let Ok(Some((_, hosts))) = read_vault(ctx) else { return };
+    if hosts.iter().find(|h| h.id == id).is_some_and(|h| h.group == group) {
+        return;
+    }
+    move_host(ctx, id, group);
 }
 
 fn copy_ssh_command(ctx: &Rc<AppCtx>, id: &str) {
@@ -1459,9 +1517,30 @@ pub fn install(ctx: &Rc<AppCtx>) {
     let b = ui.global::<HostsBridge>();
     b.set_ready(true);
 
+    // The password prompt's "Save & connect": the connection goes on with the typed password, which is stored on the
+    // saved host once the server accepts it (`ssh_session::dispatch_os_detected`), so the next connection uses it
+    // without asking.
+    ui.global::<crate::SshUi>().on_auth_save_submit({
+        let ctx = ctx.clone();
+        move || {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            if let Ok(mut session) = ctx.ssh.try_borrow_mut() {
+                session.auth_submit_saving(&ui);
+            }
+        }
+    });
+
     b.on_select_host({
         let ctx = ctx.clone();
         move |id| open_editor(&ctx, &id)
+    });
+    b.on_pick_host({
+        let ctx = ctx.clone();
+        move |id| pick_host(&ctx, &id)
+    });
+    b.on_drop_host({
+        let ctx = ctx.clone();
+        move |id, row| drop_host(&ctx, &id, &row)
     });
     b.on_connect_host({
         let ctx = ctx.clone();
@@ -1868,6 +1947,13 @@ mod tests {
         // The filter narrows whichever group is picked.
         assert_eq!(names(GroupPick::Group("prod".into()), "we"), ["web"]);
         assert_eq!(names(GroupPick::All, "nas"), ["nas"]);
+    }
+
+    #[test]
+    fn dropping_a_host_on_a_group_moves_it_there_on_ungrouped_clears_it_and_all_hosts_is_no_target() {
+        assert_eq!(drop_group("prod"), Some(Some("prod".to_string())));
+        assert_eq!(drop_group(PICK_UNGROUPED), Some(None));
+        assert_eq!(drop_group(PICK_ALL), None);
     }
 
     #[test]

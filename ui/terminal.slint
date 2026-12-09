@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Btn, PulseDot, Tone, ToneColor } from "controls.slint";
+import { Btn, PulseDot, Seg, Tone, ToneColor } from "controls.slint";
 import { IconButton, Icons } from "primitives.slint";
 
 
@@ -16,6 +16,11 @@ export global TermLink {
     in property <string> notice;
     in property <bool> can-reconnect;
     callback reconnect();
+    // The shown tab is an SSH tab, which can show its files instead of its terminal, and does now.
+    in property <bool> files-capable;
+    in property <bool> files-shown;
+    // Switch the shown tab to its files (true) or back to its terminal (false).
+    callback set-files(bool);
 }
 // Where the input method composes, in physical pixels relative to the surface.
 export struct ImeArea {
@@ -220,6 +225,10 @@ export component TermStatusBar inherits Rectangle {
 export component TermHeader inherits Rectangle {
     // The more button was pressed at this window point.
     callback more(length, length);
+    // The Terminal | Files switch: its pick, kept in step with the tab shown (a click replaces the binding).
+    property <int> view-index: TermLink.files-shown ? 1 : 0;
+    property <bool> files-on: TermLink.files-shown;
+    changed files-on => { root.view-index = root.files-on ? 1 : 0; }
     height: Theme.terminal-header-height;
     // Chrome, not terminal ground: in the light theme a dark terminal scheme stays below it, not behind it.
     background: transparent;
@@ -249,6 +258,24 @@ export component TermHeader inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
+        }
+        if TermLink.files-capable: Text {
+            text: "Ctrl+Shift+F switches view";
+            color: Theme.dim;
+            font-size: Theme.font-sm;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+        if TermLink.files-capable: Rectangle {
+            width: view-seg.preferred-width;
+            view-seg := Seg {
+                y: (parent.height - self.height) / 2;
+                compact: true;
+                items: ["Terminal", "Files"];
+                icons: [Icons.terminal, Icons.folder];
+                current <=> root.view-index;
+                selected(i) => { TermLink.set-files(i == 1); }
+            }
         }
         if TermLink.can-reconnect: Rectangle {
             width: 28px;

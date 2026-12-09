@@ -16,8 +16,9 @@ import { KeysBridge, KeychainDialogs } from "keychain.slint";
 import { ForwardsBridge, ForwardsDialogs } from "forwards.slint";
 import { KnownHostsBridge, KnownHostsDialogs } from "known-hosts.slint";
 import { Terms, TermRow } from "terminals.slint";
+import { FilesView, FilesDialogs, FilesBridge, FileRow } from "files.slint";
 export { Theme, Icons, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
-export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge, Terms, TermRow }
+export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge, Terms, TermRow, FilesBridge, FileRow }
 
 // Invisible strip along a window edge that starts a system resize.
 component ResizeEdge inherits TouchArea {
@@ -88,6 +89,19 @@ export component App inherits Window {
     }
     // The Settings page fills the content area (the footer gear opens it, any tab or the Vault pill leaves it).
     in-out property <bool> settings-shown;
+    // The view the content area shows: Settings, a vault page, or the terminals. A switch fades the new view in from
+    // 7px below, as Altor's list after a mode flip: the entry drops to 0 at once and eases back to 1 a frame later.
+    property <int> view: root.settings-shown ? -2 : root.vault-shown ? (Nav.page == Page.hosts ? 0 : Nav.page == Page.keychain ? 1 : Nav.page == Page.forwards ? 2 : 3) : -1;
+    property <bool> view-entering;
+    changed view => { root.view-entering = true; }
+    Timer {
+        interval: 16ms;
+        running: root.view-entering;
+        triggered => { root.view-entering = false; }
+    }
+    property <float> view-enter: root.view-entering ? 0.0 : 1.0;
+    animate view-enter { duration: root.view-entering ? 0ms : Theme.d-enter; easing: Ease.slide; }
+    property <float> view-p: Theme.reduced-motion ? 1.0 : root.view-enter;
     callback tab-press(int, length);
     callback tab-move(length);
     callback tab-release();
@@ -117,7 +131,9 @@ export component App inherits Window {
     callback lock-vault();
 
     public function focus-terminal() {
-        if !root.locked && !root.vault-shown && !root.settings-shown { term.focus(); }
+        if !root.locked && !root.vault-shown && !root.settings-shown {
+            if TermLink.files-shown { files.focus-pane(); } else { term.focus(); }
+        }
     }
 
     // Std widgets (scrollbars, list) follow the app's own light/dark switch.
@@ -137,6 +153,12 @@ export component App inherits Window {
             }
             if !root.locked && !e.modifiers.alt && root.is-sidebar-shortcut(e.text, (e.modifiers.shift ? 1 : 0) + (e.modifiers.control ? (root.apple ? 8 : 2) : 0)) {
                 if root.sidebar-ruled-in { root.toggle-sidebar(); }
+                return accept;
+            }
+            // Ctrl+Shift+F may arrive as the control character it would type.
+            if !root.locked && !root.vault-shown && !root.settings-shown && TermLink.files-capable && e.modifiers.control && e.modifiers.shift && !e.modifiers.alt
+                && (e.text == "f" || e.text == "F" || e.text == "\u{6}") {
+                TermLink.set-files(!TermLink.files-shown);
                 return accept;
             }
             if !root.locked && e.modifiers.control && !e.modifiers.alt && !e.modifiers.shift {
@@ -167,7 +189,7 @@ export component App inherits Window {
                 sidebar-open: root.sidebar-visible;
                 nav-width: root.settings-shown ? Theme.sidebar-width : root.sidebar-w;
                 any-popup: Ov.pop-open || Ov.sel-open || Ov.modal != "";
-                show-theme-toggle: true;
+                show-theme-toggle: false;
                 apple: root.apple;
                 caption-buttons: root.frameless;
                 toggle-sidebar => { root.toggle-sidebar(); }
@@ -245,23 +267,36 @@ export component App inherits Window {
                             // with terminal ground beside it.
                             clip: true;
                             background: term.visible ? Theme.code-bg : transparent;
-                            term := TerminalSurface {
-                                width: parent.width + root.sidebar-w - root.sidebar-w-final;
-                                height: parent.height;
-                                visible: !root.locked && !root.vault-shown && !root.settings-shown;
-                                frame: root.term-frame;
-                                apple: root.apple;
-                                ime-textinput: root.ime-textinput;
-                                ime-area: root.term-ime-area;
-                            }
-                            if root.vault-shown && !root.settings-shown: VaultArea { width: parent.width; height: parent.height; }
-                            if root.settings-shown: SettingsPage {
+                            // The view: fades in from a little below when it is switched.
+                            Rectangle {
+                                y: (1 - root.view-p) * 7px;
                                 width: parent.width;
                                 height: parent.height;
-                                back => { root.settings-shown = false; root.show-vault(); shortcuts.focus(); }
+                                opacity: root.view-p;
+                                term := TerminalSurface {
+                                    width: parent.width + root.sidebar-w - root.sidebar-w-final;
+                                    height: parent.height;
+                                    // Hidden, not removed, while the tab shows its files: the shell keeps its size.
+                                    visible: !root.locked && !root.vault-shown && !root.settings-shown && !TermLink.files-shown;
+                                    frame: root.term-frame;
+                                    apple: root.apple;
+                                    ime-textinput: root.ime-textinput;
+                                    ime-area: root.term-ime-area;
+                                }
+                                files := FilesView {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    visible: !root.locked && !root.vault-shown && !root.settings-shown && TermLink.files-shown;
+                                }
+                                if root.vault-shown && !root.settings-shown: VaultArea { width: parent.width; height: parent.height; }
+                                if root.settings-shown: SettingsPage {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    back => { root.settings-shown = false; root.show-vault(); shortcuts.focus(); }
+                                }
                             }
                         }
-                        if !root.vault-shown && !root.settings-shown: TermStatusBar {
+                        if !root.vault-shown && !root.settings-shown && !TermLink.files-shown: TermStatusBar {
                             endpoint: root.term-endpoint;
                             size: root.term-size;
                             forward: Nav.forward-status;
@@ -316,19 +351,20 @@ export component App inherits Window {
 
     // Overlays sit above everything else, in this order. Menus and selects come after the modal so a dialog can
     // open one of its own (a dropdown inside a dialog) and see it drawn on top.
-    ModalHost {
+    modal := ModalHost {
         width: parent.width;
         height: parent.height;
-        if Ov.modal == "confirm": ConfirmModal { }
-        if Ov.modal == "ssh-quick": QuickConnectDialog { }
-        if Ov.modal == "ssh-auth": AuthPromptDialog { }
-        if Ov.modal == "ssh-hostkey": HostKeyDialog { }
-        if Ov.modal == "vault-password": ChangePasswordDialog { }
+        if modal.shown == "confirm": ConfirmModal { }
+        if modal.shown == "ssh-quick": QuickConnectDialog { }
+        if modal.shown == "ssh-auth": AuthPromptDialog { }
+        if modal.shown == "ssh-hostkey": HostKeyDialog { }
+        if modal.shown == "vault-password": ChangePasswordDialog { }
         // One modal id per page ("hosts", "keys", "forwards", "known-hosts"); the page picks its dialog through its own bridge.
-        if Ov.modal == "hosts": HostsDialogs { }
-        if Ov.modal == "keys": KeychainDialogs { }
-        if Ov.modal == "forwards": ForwardsDialogs { }
-        if Ov.modal == "known-hosts": KnownHostsDialogs { }
+        if modal.shown == "hosts": HostsDialogs { }
+        if modal.shown == "keys": KeychainDialogs { }
+        if modal.shown == "forwards": ForwardsDialogs { }
+        if modal.shown == "known-hosts": KnownHostsDialogs { }
+        if modal.shown == "files": FilesDialogs { }
     }
     PopHost { width: parent.width; height: parent.height; }
     SelectHost {

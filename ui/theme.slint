@@ -8,6 +8,10 @@ export global Theme {
 
     out property <color> app-bg: dark ? #1f242b : #eef1f9;
     out property <color> line: dark ? rgba(255, 255, 255, 0.08) : rgba(0, 0, 0, 0.08);
+    // Files view: the softer hairline round the column heads, the tint of the server pane, a row name at rest.
+    out property <color> line-soft: dark ? rgba(255, 255, 255, 0.06) : rgba(0, 0, 0, 0.06);
+    out property <color> pane-tint: dark ? rgba(255, 255, 255, 0.012) : rgba(0, 0, 0, 0.012);
+    out property <color> text-body: dark ? #e4e6ea : #1f1f1f;
     // Light chrome: the title bar and the sidebar are tinted bands and the content is a bordered card on them. Dark
     // keeps the flat page ground, so these are transparent there.
     out property <brush> chrome-top: dark ? transparent : @linear-gradient(90deg, #d3dfef 0%, #d1deee 6.3%, #d1deee 12.5%, #d2dded 25%, #d3dcec 37.5%, #d7deec 50%, #d8deee 62.5%, #d9ddee 75%, #dadcee 87.5%, #dcddf0 100%);
@@ -37,6 +41,8 @@ export global Theme {
     out property <color> dim: dark ? #8b929c : #616161;
     out property <color> faint: dark ? #6f767f : #767676;
     out property <color> bucket: dark ? #e4e6ea : #1f1f1f;
+    // A terminal row's title at rest (Altor's text-nav).
+    out property <color> text-nav: dark ? #b6bcc6 : #3b3b3b;
     out property <color> ok: dark ? #34d399 : #0f7b0f;
     out property <color> warn: dark ? #fbbf24 : #9d5d00;
     out property <color> danger: dark ? #ff99a4 : #c42b1c;
@@ -178,6 +184,8 @@ export global Theme {
     out property <duration> d-bar: reduced-motion ? 0ms : 300ms;
     out property <duration> d-pop: reduced-motion ? 0ms : 150ms;
     out property <duration> d-overlay: reduced-motion ? 0ms : 200ms;
+    // A switched view fading in from a little below (Altor's list entry after a mode flip).
+    out property <duration> d-enter: reduced-motion ? 0ms : 280ms;
     // Time that looping animations (shimmer, pulse, spinner) read.
     out property <duration> clock: animation-tick();
 

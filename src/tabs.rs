@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use altor_shell_core::ssh::{ConnKey, HostId, LostKind, SshTransport, Target, backoff, should_retry};
+use altor_shell_core::ssh::{ConnKey, HostId, Lease, LostKind, SshTransport, Target, backoff, should_retry};
 use altor_shell_core::term::{PtyEvent, Terminal};
 use slint::{Model, ModelRc, VecModel};
 
@@ -145,6 +145,24 @@ pub enum Status {
 #[allow(dead_code)]
 pub type TabStatus = Status;
 
+/// What a tab's content area shows. Every tab opens on its terminal; an SSH tab can switch to its Files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabView {
+    #[default]
+    Terminal,
+    Files,
+}
+
+/// What an SSH tab's Files view needs to know about the tab (`Tabs::files_link`).
+pub struct FilesLink {
+    pub key: ConnKey,
+    /// The lease on a live connection; `None` while the tab is connecting, lost or reconnecting.
+    pub lease: Option<Lease>,
+    pub status: Status,
+    /// The name the tab goes by.
+    pub label: String,
+}
+
 pub struct Tab {
     pub id: TabId,
     /// What the program titled itself (OSC 0 / 2), or the shell's name until it does.
@@ -153,6 +171,7 @@ pub struct Tab {
     pub custom_title: Option<String>,
     pub kind: Kind,
     pub status: Status,
+    pub view: TabView,
 }
 
 impl Tab {
@@ -407,7 +426,15 @@ impl Tabs {
 
     /// Height of the Terminals section's rows together.
     pub fn list_height(&self) -> f32 {
-        self.rows.iter().last().map_or(0.0, |r| r.y + r.h)
+        self.rows.iter().map(|r| (r.y + r.h).min(r.edge)).fold(0.0, f32::max)
+    }
+
+    /// The rows a folded group's body does not hide, top to bottom. The model itself keeps a fixed order (each row
+    /// stays in its slot while only its `y` changes), so this is the order on screen.
+    fn shown_rows(&self) -> Vec<TermRow> {
+        let mut rows: Vec<TermRow> = self.rows.iter().filter(|r| r.edge > r.y).collect();
+        rows.sort_by(|a, b| a.y.total_cmp(&b.y));
+        rows
     }
 
     /// The terminal being dragged in the Terminals section and the top of its row under the pointer.
@@ -417,7 +444,7 @@ impl Tabs {
 
     /// Left press at `y` in the Terminals section; only a terminal row takes it.
     pub fn press_row(&mut self, y: f32) {
-        let hit = self.rows.iter().find(|r| r.kind == ROW_TERM && y >= r.y && y < r.y + r.h);
+        let hit = self.shown_rows().into_iter().find(|r| r.kind == ROW_TERM && y >= r.y && y < r.y + r.h);
         if let Some(row) = hit {
             self.drag = Some(Drag { id: row.id, start: y, grab: y - row.y, moving: false, y, over: None });
         }
@@ -450,7 +477,7 @@ impl Tabs {
     fn retarget(&mut self, y: f32) -> bool {
         let Some(drag) = &self.drag else { return false };
         let (id, grab) = (drag.id, drag.grab);
-        let rows: Vec<TermRow> = self.rows.iter().collect();
+        let rows = self.shown_rows();
         let buckets = self.buckets(true);
         let target = buckets.iter().find(|b| {
             let mut span = rows.iter().filter(|r| r.bucket == b.key.as_str());
@@ -571,12 +598,14 @@ impl Tabs {
         let order: HashMap<TabId, usize> = self.display_order().into_iter().enumerate().map(|(i, id)| (id, i)).collect();
         let mut rows = Vec::new();
         let mut y = 0.0;
-        let mut push = |rows: &mut Vec<TermRow>, mut row: TermRow, h: f32| {
-            row.y = y;
+        // Lays `row` out at `y`, fully shown until a folded body says otherwise.
+        fn push(rows: &mut Vec<TermRow>, y: &mut f32, mut row: TermRow, h: f32) {
+            row.y = *y;
             row.h = h;
-            y += h;
+            row.edge = *y + h;
+            *y += h;
             rows.push(row);
-        };
+        }
         for b in self.buckets(dragging) {
             let folded = self.is_folded(&b.key);
             let head = TermRow {
@@ -590,16 +619,17 @@ impl Tabs {
                 icon_kind: b.icon,
                 ..Default::default()
             };
-            push(&mut rows, head, HEAD_H);
+            push(&mut rows, &mut y, head, HEAD_H);
+            // The body is laid out whole even when folded: folding moves its bottom edge up over the rows (they are
+            // clipped, not removed), so they stay in their model slots and the fold animates as one edge.
+            let body = rows.len();
+            let mut edge = y;
             let mut was_pinned = false;
             for id in &b.ids {
                 let pinned = self.pinned.contains(id);
-                if folded && !pinned {
-                    break;
-                }
                 let Some(tab) = self.list.iter().find(|t| t.id == *id) else { continue };
                 if was_pinned && !pinned {
-                    push(&mut rows, TermRow { kind: ROW_DIVIDER, bucket: b.key.as_str().into(), ..Default::default() }, DIVIDER_H);
+                    push(&mut rows, &mut y, TermRow { kind: ROW_DIVIDER, bucket: b.key.as_str().into(), ..Default::default() }, DIVIDER_H);
                 }
                 was_pinned = pinned;
                 let it = self.item(order.get(id).copied().unwrap_or(usize::MAX), tab);
@@ -618,17 +648,28 @@ impl Tabs {
                     shortcut: it.shortcut,
                     ..Default::default()
                 };
-                push(&mut rows, row, TERM_H);
+                push(&mut rows, &mut y, row, TERM_H);
+                if !folded || pinned {
+                    edge = y;
+                }
             }
-            if b.ids.is_empty() && !folded {
+            if b.ids.is_empty() {
                 let target = dragging && over.as_deref() == Some(b.key.as_str());
                 let title = match (&dragged, target) {
                     (Some(name), true) => format!("Drop to move {name} here"),
                     _ => "Drag terminals here".to_owned(),
                 };
                 let drop = TermRow { kind: ROW_DROP, id: b.group.unwrap_or(-1), bucket: b.key.as_str().into(), title: title.into(), drop_target: target, ..Default::default() };
-                push(&mut rows, drop, DROP_H);
+                push(&mut rows, &mut y, drop, DROP_H);
             }
+            if !folded {
+                edge = y;
+            }
+            for row in &mut rows[body..] {
+                row.edge = edge;
+            }
+            // The next group starts where this one's visible part ends.
+            y = edge;
         }
         rows
     }
@@ -796,7 +837,7 @@ impl Tabs {
         if let Some((w, h, scale)) = self.size {
             view.resize(w, h, scale);
         }
-        self.list.push(Tab { id, title, custom_title: None, kind, status });
+        self.list.push(Tab { id, title, custom_title: None, kind, status, view: TabView::Terminal });
         if let Some(group) = self.pending_group.take()
             && self.custom_groups.iter().any(|g| g.id == group)
         {
@@ -1100,6 +1141,36 @@ impl Tabs {
         }
     }
 
+    /// Switches SSH tab `id` between its terminal and its files; false when nothing changed (a local tab has no files).
+    /// The terminal stays alive underneath: only what is drawn changes.
+    pub fn set_view(&mut self, id: TabId, view: TabView) -> bool {
+        let Some(tab) = self.list.iter_mut().find(|t| t.id == id) else { return false };
+        if !matches!(tab.kind, Kind::Ssh(_)) || tab.view == view {
+            return false;
+        }
+        tab.view = view;
+        true
+    }
+
+    /// The shown SSH tab and what it shows; `None` for a local tab or while the vault is shown.
+    pub fn active_files(&self) -> Option<(TabId, TabView)> {
+        let Active::Tab(id) = self.active else { return None };
+        self.list.iter().find(|t| t.id == id && matches!(t.kind, Kind::Ssh(_))).map(|t| (id, t.view))
+    }
+
+    /// What the Files view of SSH tab `id` needs: its connection, the lease it holds on a live one (`None` while it is
+    /// connecting, lost or reconnecting), its state and the name it goes by.
+    pub fn files_link(&self, id: TabId) -> Option<FilesLink> {
+        let tab = self.list.iter().find(|t| t.id == id)?;
+        let Kind::Ssh(ssh) = &tab.kind else { return None };
+        // An ended shell leaves the connection, and the lease on it, in place.
+        let lease = match (tab.status, ssh.lease_gen) {
+            (Status::Running | Status::Exited, Some(generation)) => Some(Lease { key: ssh.conn_key.clone(), generation }),
+            _ => None,
+        };
+        Some(FilesLink { key: ssh.conn_key.clone(), lease, status: tab.status, label: tab.label(&self.shell).to_string() })
+    }
+
     /// Marks SSH tab `id` failed; returns its label, `None` when the tab is gone.
     pub fn ssh_failed(&mut self, id: TabId) -> Option<String> {
         let tab = self.list.iter_mut().find(|t| t.id == id)?;
@@ -1276,7 +1347,7 @@ impl Tabs {
     /// grab while the order changes under it.
     fn sync(&self) {
         let order: HashMap<TabId, usize> = self.display_order().into_iter().enumerate().map(|(i, id)| (id, i)).collect();
-        update_in_place(&self.rows, self.layout());
+        update_keyed(&self.rows, self.layout());
         for (i, tab) in self.list.iter().enumerate() {
             let item = self.item(order.get(&tab.id).copied().unwrap_or(usize::MAX), tab);
             if i >= self.model.row_count() {
@@ -1349,18 +1420,36 @@ fn clean_name(name: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// Makes `model` hold `rows`, setting only the rows that differ.
-fn update_in_place<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
-    let n = rows.len();
-    for (i, row) in rows.into_iter().enumerate() {
-        if i >= model.row_count() {
-            model.push(row);
-        } else if model.row_data(i).as_ref() != Some(&row) {
+/// What a Terminals row stands for, whatever its place: its group's head, divider or drop zone, or its terminal.
+fn row_key(r: &TermRow) -> (i32, String, i32) {
+    match r.kind {
+        ROW_TERM => (ROW_TERM, String::new(), r.id),
+        kind => (kind, r.bucket.to_string(), -1),
+    }
+}
+
+/// Makes `model` hold `rows` keeping each row in the slot it already has, so a row that moves only changes its
+/// `y` (and slides) rather than having another row's data written into its place. Gone rows are removed, new ones
+/// appended; the slot order is paint order only.
+fn update_keyed(model: &VecModel<TermRow>, rows: Vec<TermRow>) {
+    let mut want: HashMap<(i32, String, i32), TermRow> = rows.iter().map(|r| (row_key(r), r.clone())).collect();
+    for i in (0..model.row_count()).rev() {
+        if model.row_data(i).is_none_or(|r| !want.contains_key(&row_key(&r))) {
+            model.remove(i);
+        }
+    }
+    for i in 0..model.row_count() {
+        let Some(old) = model.row_data(i) else { continue };
+        if let Some(row) = want.remove(&row_key(&old))
+            && row != old
+        {
             model.set_row_data(i, row);
         }
     }
-    while model.row_count() > n {
-        model.remove(model.row_count() - 1);
+    for row in rows {
+        if want.remove(&row_key(&row)).is_some() {
+            model.push(row);
+        }
     }
 }
 
@@ -1718,6 +1807,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_opens_on_its_terminal_and_only_an_ssh_tab_has_files() {
+        let (mut tabs, [local, ..]) = three();
+        let ssh = ssh_tab(&mut tabs, 1);
+        assert_eq!(tabs.active_files(), Some((ssh, TabView::Terminal)));
+        assert!(!tabs.set_view(local, TabView::Files), "a local shell has no files");
+        assert_eq!(tabs.list.iter().find(|t| t.id == local).map(|t| t.view), Some(TabView::Terminal));
+        assert!(tabs.files_link(local).is_none());
+
+        assert!(tabs.set_view(ssh, TabView::Files));
+        assert!(!tabs.set_view(ssh, TabView::Files), "already showing them");
+        assert_eq!(tabs.active_files(), Some((ssh, TabView::Files)));
+        // The link carries the lease of the live connection, so the channel opens on the right generation.
+        assert_eq!(tabs.files_link(ssh).and_then(|l| l.lease).map(|l| l.generation), Some(1));
+        tabs.ssh_lost(&key(), 1, "reset", LostKind::Network, false, Instant::now());
+        assert!(tabs.files_link(ssh).is_some_and(|l| l.lease.is_none()), "no lease while the connection is down");
+    }
+
+    #[test]
     fn the_hosts_page_hears_of_a_saved_hosts_tab_state_changes_and_nothing_else() {
         let mut tabs = Tabs::new(Fonts::load(None), false);
         let target = Target { host: "h".into(), port: 22, user: "u".into() };
@@ -1956,8 +2063,8 @@ mod tests {
     /// The Terminals section as text: `# name` per group head (`# name +` when folded), a terminal's title (`*` when
     /// pinned), `---` for the divider after the pinned rows, `[drop]` for an empty group (`[drop*]` while targeted).
     fn shape(tabs: &Tabs) -> Vec<String> {
-        tabs.terms_model()
-            .iter()
+        tabs.shown_rows()
+            .into_iter()
             .map(|r| match r.kind {
                 ROW_HEAD if r.folded => format!("# {} +", r.title),
                 ROW_HEAD => format!("# {}", r.title),
@@ -2028,7 +2135,7 @@ mod tests {
         on_host(&mut tabs, "web");
         let db = on_host(&mut tabs, "db");
         tabs.toggle_pin(db);
-        let bucket = tabs.terms_model().row_data(0).unwrap().bucket.to_string();
+        let bucket = tabs.shown_rows()[0].bucket.to_string();
         tabs.toggle_fold(&bucket);
         assert_eq!(shape(&tabs), ["# Production +", "db*"]);
         tabs.toggle_fold(&bucket);
@@ -2127,7 +2234,7 @@ mod tests {
         let db = on_host(&mut tabs, "db");
         tabs.toggle_pin(db);
         let hints: Vec<(String, String)> =
-            tabs.terms_model().iter().filter(|r| r.kind == ROW_TERM).map(|r| (r.title.to_string(), r.shortcut.to_string())).collect();
+            tabs.shown_rows().into_iter().filter(|r| r.kind == ROW_TERM).map(|r| (r.title.to_string(), r.shortcut.to_string())).collect();
         assert_eq!(hints, [("pwsh".into(), "Ctrl+1".into()), ("db".into(), "Ctrl+2".into()), ("web".into(), "Ctrl+3".into())]);
         assert!(tabs.activate_nth(2));
         assert!(tabs.activate_nth(1));

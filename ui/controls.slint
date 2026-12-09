@@ -1,4 +1,4 @@
-import { Theme } from "theme.slint";
+import { Theme, Ease } from "theme.slint";
 import { Icon, IconSlot, IconButton, Icons, CollapseChevron } from "primitives.slint";
 import { Ov } from "state.slint";
 
@@ -39,6 +39,7 @@ export component Btn inherits Rectangle {
     callback clicked;
     // Keyboard focus, shown as the focus ring; Enter or Space then presses the button.
     public function grab-focus() { fs.focus(); }
+    property <bool> ring;
     property <bool> down: ta.pressed && enabled;
     property <bool> over: ta.has-hover && enabled;
     property <length> r: Theme.radius-btn;
@@ -53,16 +54,17 @@ export component Btn inherits Rectangle {
     border-bottom-left-radius: square-left ? 0px : r;
     border-top-right-radius: square-right ? 0px : r;
     border-bottom-right-radius: square-right ? 0px : r;
-    border-width: 1px;
-    border-color: kind == 0 && enabled ? Theme.btn-border : transparent;
     background: !enabled ? (kind == 1 ? Theme.btn-primary-disabled : Theme.btn-disabled)
         : kind == 1 ? (down ? Theme.btn-primary-pressed : over ? Theme.btn-primary-hover : Theme.btn-primary)
         : kind == 5 ? (down || over ? Theme.btn-danger-solid-hover : Theme.btn-danger-solid)
         : kind == 0 ? (down ? Theme.btn-secondary-pressed : over ? Theme.btn-secondary-hover : Theme.btn-secondary)
         : kind == 4 ? (down ? Theme.btn-ghost-pressed : over ? Theme.btn-ghost-hover : transparent)
         : over || down ? Theme.btn-danger-hover : transparent;
+    // Flat: no border and no bevel; the fill alone sets the kind apart.
     animate background { duration: Theme.d-hover; }
-    if fs.has-focus: Rectangle {
+    // The ring shows only for focus reached with Tab (as CSS :focus-visible): a dialog that focuses its default button
+    // for Enter does not draw it.
+    if fs.has-focus && root.ring: Rectangle {
         x: -3px;
         y: -3px;
         width: parent.width + 6px;
@@ -73,13 +75,6 @@ export component Btn inherits Rectangle {
         border-bottom-right-radius: root.border-bottom-right-radius + 3px;
         border-width: 2px;
         border-color: Theme.focus-stroke;
-    }
-    if kind == 1 && enabled && !down: Rectangle {
-        x: 1px;
-        y: parent.height - 2px;
-        width: parent.width - 2px;
-        height: 1px;
-        background: Theme.btn-primary-edge;
     }
     row := HorizontalLayout {
         padding-left: label == "" ? 0px : small ? 10px : large ? 16px : 12px;
@@ -114,11 +109,14 @@ export component Btn inherits Rectangle {
     fs := FocusScope {
         enabled: root.enabled;
         focus-on-click: false;
+        focus-gained(reason) => { root.ring = reason == FocusReason.tab-navigation; }
+        focus-lost(reason) => { root.ring = false; }
         key-pressed(e) => {
             if e.text == Key.Return || e.text == " " {
                 root.clicked();
                 return accept;
             }
+            if e.text == Key.Tab || e.text == Key.Backtab { root.ring = true; }
             return reject;
         }
     }
@@ -474,22 +472,25 @@ export component SessionRow inherits Rectangle {
     property <bool> hot: root.show-actions && (root.hovered || pin-ta.has-hover || close-ta.has-hover);
     height: max(42px, body.preferred-height);
     opacity: root.ghost;
-    // The group's 1px guide; consecutive rows join it into one line.
-    Rectangle { x: 17px; width: 1px; background: Theme.line; }
-    if active: Rectangle {
-        x: 16px;
-        y: (parent.height - self.height) / 2;
+    // The row's guide, as Altor draws it: a 3px bar left of the row, the open row's shorter and in the accent. The
+    // inset animates rather than the height, so the old open row's accent contracts to the guide as the new one grows.
+    Rectangle {
+        property <length> inset: root.active ? 7px : 3px;
+        animate inset { duration: Theme.reduced-motion ? 0ms : 160ms; easing: ease; }
+        x: 11px;
+        y: self.inset;
         width: 3px;
-        height: 16px;
-        border-radius: 2px;
-        background: Theme.accent;
+        height: parent.height - 2 * self.inset;
+        border-radius: 3px;
+        background: root.active ? Theme.accent : Theme.line;
+        animate background { duration: Theme.reduced-motion ? 0ms : 140ms; easing: ease; }
     }
     Rectangle {
         x: 22px;
         width: parent.width - 22px;
         border-radius: Theme.radius-control;
-        background: active ? Theme.selected : root.hovered ? Theme.hover.with-alpha(0.05) : transparent;
-        animate background { duration: Theme.d-hover; }
+        background: active ? Theme.selected : root.hovered ? Theme.hover : transparent;
+        animate background { duration: Theme.reduced-motion ? 0ms : 140ms; easing: ease; }
         body := HorizontalLayout {
             padding-left: 10px;
             padding-right: 6px;
@@ -528,9 +529,17 @@ export component SessionRow inherits Rectangle {
                 alignment: center;
                 horizontal-stretch: 1;
                 HorizontalLayout {
-                    spacing: 5px;
-                    Text { text: root.name; color: root.active ? Theme.text : Theme.bucket; font-size: Theme.font-md; font-weight: root.active ? 600 : 400; overflow: elide; }
-                    if root.pinned: Icon { source: Icons.pin; width: 11px; height: 11px; tint: Theme.dim; y: (parent.height - self.height) / 2; }
+                    spacing: 6px;
+                    // A pinned row shows the pin before its title, in the warning tint (Altor's pinned chat).
+                    if root.pinned: Icon { source: Icons.pin; width: 10px; height: 10px; tint: Theme.warn; y: (parent.height - self.height) / 2; }
+                    Text {
+                        text: root.name;
+                        color: root.active ? Theme.text : root.hovered ? Theme.bucket : Theme.text-nav;
+                        animate color { duration: Theme.reduced-motion ? 0ms : 140ms; easing: ease; }
+                        font-size: 13px;
+                        font-weight: root.active ? 600 : 400;
+                        overflow: elide;
+                    }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if status-text != "" && root.status != Tone.warn: Text { text: root.status-text; color: root.status == Tone.neutral ? Theme.dim : ToneColor.ink(root.status); font-size: 11px; overflow: elide; }
@@ -831,38 +840,6 @@ export component DropZone inherits Rectangle {
     }
 }
 
-// Breadcrumb: every part but the last is a link; the last is where you are. A "·" sits between the parts.
-export component Crumb inherits HorizontalLayout {
-    in property <[string]> trail;
-    in property <int> here-weight: 600;
-    callback clicked(int);
-    spacing: 8px;
-    alignment: start;
-    for part[i] in root.trail: HorizontalLayout {
-        spacing: 8px;
-        if i < root.trail.length - 1: Rectangle {
-            height: 25px;
-            width: lt.preferred-width + 12px;
-            Rectangle {
-                border-radius: 5px;
-                background: ta.has-hover ? Theme.hover : transparent;
-                animate background { duration: Theme.d-hover; }
-                lt := Text { x: 6px; text: part; color: Theme.text-secondary; font-size: Theme.font-md; vertical-alignment: center; }
-                ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(i); } }
-            }
-        }
-        if i < root.trail.length - 1: Text { text: "·"; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
-        if i == root.trail.length - 1: Text {
-            text: part;
-            color: Theme.text;
-            font-size: Theme.font-md;
-            font-weight: root.here-weight;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-    }
-}
-
 // The 64 px band at the foot of a dialog card, a hairline over it, its buttons (the children) at the right.
 export component DialogFooter inherits Rectangle {
     height: 64px;
@@ -888,5 +865,166 @@ export component DialogFooter inherits Rectangle {
             alignment: end;
             @children
         }
+    }
+}
+
+// Label above a form control: 12px semibold, the control (the children) 6px under it.
+export component FormLabel inherits VerticalLayout {
+    in property <string> text;
+    spacing: 6px;
+    vertical-stretch: 0;
+    Text { text: root.text; color: Theme.text-secondary; font-size: 12px; font-weight: 600; }
+    @children
+}
+
+// A box that opens a menu: an optional icon, the current value (or the placeholder while it is empty) and a chevron.
+export component PickBox inherits Rectangle {
+    in property <string> value;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <image> icon;
+    in property <color> icon-tint: Theme.dim;
+    callback open(length, length, length);
+    property <length> lead: root.icon.width > 0 ? 24px : 0px;
+    height: Theme.control-height;
+    border-radius: Theme.radius-input;
+    background: Theme.input;
+    border-width: 1px;
+    border-color: Theme.input-border;
+    opacity: root.enabled ? 1.0 : 0.45;
+    clip: true;
+    Rectangle { y: parent.height - self.height; height: 1px; background: Theme.input-stroke; }
+    if root.icon.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2; source: root.icon; width: 14px; height: 14px; tint: root.icon-tint; }
+    Text { x: 10px + root.lead; width: parent.width - 36px - root.lead; text: root.value != "" ? root.value : root.placeholder; color: root.value != "" ? Theme.text : Theme.faint; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
+    Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 12px; height: 12px; tint: Theme.muted; }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.open(root.absolute-position.x, root.absolute-position.y + root.height, root.width); }
+    }
+}
+
+// Title of a form section, with a hairline to its right.
+export component SectionTitle inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 10px;
+    Text { text: root.text; color: Theme.text; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+    Rectangle {
+        horizontal-stretch: 1;
+        Rectangle { y: parent.height / 2; height: 1px; background: Theme.line; }
+    }
+}
+
+// The slot of a page's side drawer, a column beside the content: it pushes the content rather than covering it. The
+// slot widens from nothing to `drawer-width` while the drawer (the children, which the page mounts under
+// `if slot.shown`) is laid out at full width from the slot's left edge, so the drawer slides in, and out on close.
+// The slide starts a frame after `open` changes: that frame builds the drawer's content, and a slide timed from the
+// click would have lost its first and fastest part before anything was drawn. The slot moves by whole device pixels,
+// so the drawer's text keeps the sub-pixel offsets it rests at instead of being drawn at new ones on every frame. The
+// slot itself is not clipped: the drawer's shadow (-12px 0 32px, 35% black) falls on the content beside it, and goes
+// at once on close.
+export component DrawerSlot inherits Rectangle {
+    in property <bool> open;
+    in property <length> drawer-width: Theme.drawer-width;
+    // Slide progress, 0 closed to 1 open, for the content beside the drawer to ease along with it.
+    out property <float> p: (Theme.reduced-motion ? root.open : root.slide-open) ? 1.0 : 0.0;
+    animate p { duration: Theme.d-slide; easing: Ease.drawer; }
+    // The drawer is asked for or still sliding out: its content is built.
+    out property <bool> shown: root.open || root.p > 0.001;
+    property <bool> slide-open;
+    Timer {
+        interval: 16ms;
+        running: root.slide-open != root.open;
+        triggered => { root.slide-open = root.open; }
+    }
+    init => { root.slide-open = root.open; }
+    width: round(root.drawer-width * root.p / 1phx) * 1phx;
+    if root.shown: Rectangle {
+        background: Theme.drawer-bg;
+        drop-shadow-blur: 32px;
+        drop-shadow-offset-x: -12px;
+        drop-shadow-color: root.open ? #00000059 : transparent;
+    }
+    Rectangle {
+        clip: true;
+        Rectangle {
+            x: 0px;
+            width: root.drawer-width;
+            height: parent.height;
+            @children
+        }
+    }
+}
+
+// A drawer's 64 px footer band under a hairline: the children in a row, 20 px in from both sides.
+export component DrawerFooter inherits Rectangle {
+    background: Theme.drawer-footer;
+    height: 64px;
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 8px;
+        @children
+    }
+}
+
+// The list header's filter field: a search glyph, the text and a placeholder; a 2 px accent underline while focused.
+export component ListFilter inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <string> accessible-name;
+    callback edited(string);
+    width: 240px;
+    height: Theme.control-height;
+    border-radius: Theme.radius-input;
+    background: filter.has-focus ? Theme.input-focus : Theme.input;
+    border-width: 1px;
+    border-color: Theme.input-border;
+    clip: true;
+    Rectangle {
+        y: parent.height - self.height;
+        height: filter.has-focus ? 2px : 1px;
+        background: filter.has-focus ? Theme.accent : Theme.input-stroke;
+    }
+    Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
+    filter := TextInput {
+        x: 31px;
+        width: parent.width - 41px;
+        height: parent.height;
+        vertical-alignment: center;
+        single-line: true;
+        color: Theme.text;
+        font-size: 12.5px;
+        selection-background-color: Theme.selection;
+        accessible-label: root.accessible-name;
+        text <=> root.text;
+        edited => { root.edited(self.text); }
+    }
+    if filter.text == "": Text { x: 31px; text: root.placeholder; color: Theme.faint; font-size: 12.5px; vertical-alignment: center; }
+}
+
+// The list header's sort button: the chosen order and a chevron; `open` gets the window point under its right edge for
+// the menu.
+export component ListSort inherits Rectangle {
+    in property <string> label;
+    in property <string> accessible-name;
+    callback open(length, length);
+    width: sort-row.preferred-width + 20px;
+    height: Theme.control-height;
+    border-radius: Theme.radius-btn;
+    background: sort-ta.pressed ? Theme.btn-ghost-pressed : sort-ta.has-hover ? Theme.btn-ghost-hover : transparent;
+    sort-row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        Text { text: root.label; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+        VerticalLayout { alignment: center; Icon { source: Icons.chevron-down; width: 12px; height: 12px; tint: Theme.muted; } }
+    }
+    sort-ta := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: button;
+        accessible-label: root.accessible-name;
+        clicked => { root.open(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
     }
 }

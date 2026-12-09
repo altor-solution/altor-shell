@@ -25,8 +25,11 @@ export global SshUi {
     in property <string> auth-body;
     in property <string> auth-warning;
     in property <[AuthField]> auth-fields;
+    // A saved host's password prompt: the answer can be stored on the host once the server accepts it ("Save & connect").
+    in property <bool> auth-can-save;
     callback auth-edited(int, string);
     callback auth-submit();
+    callback auth-save-submit();
     callback auth-cancel();
 
     // Host key: first connection (trust prompt) or a changed key (mismatch, never trusted from here).
@@ -262,7 +265,9 @@ export component AuthPromptDialog inherits FocusScope {
         }
         DialogFooter {
             Btn { label: "Cancel"; clicked => { SshUi.auth-cancel(); } }
-            Btn { label: "Continue"; kind: 1; clicked => { SshUi.auth-submit(); } }
+            if SshUi.auth-can-save: Btn { label: "Connect"; clicked => { SshUi.auth-submit(); } }
+            if SshUi.auth-can-save: Btn { label: "Save & connect"; kind: 1; clicked => { SshUi.auth-save-submit(); } }
+            if !SshUi.auth-can-save: Btn { label: "Continue"; kind: 1; clicked => { SshUi.auth-submit(); } }
         }
     }
 }

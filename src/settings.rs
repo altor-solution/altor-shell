@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use altor_shell_core::settings::{self, AppTheme, FONT_SIZE_MAX, FONT_SIZE_MIN, Settings};
+use altor_shell_core::settings::{self, AppTheme, FONT_SIZE_MAX, FONT_SIZE_MIN, SFTP_PARALLEL_MAX, SFTP_PARALLEL_MIN, Settings};
 use altor_shell_core::sync::{self, SyncClient, SyncConfig, SyncError};
 use altor_shell_core::theme::{ThemeMode, TERMINAL_THEMES, font, terminal_theme};
 use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
@@ -83,6 +83,7 @@ fn show(ui: &App, s: &Settings) {
     p.set_app_theme(theme_index(s.app_theme));
     p.set_font_family(font_label(s.font_family.as_deref()).into());
     p.set_font_size(s.clamped_font_size().round() as i32);
+    p.set_sftp_parallel(s.clamped_parallel_transfers() as i32);
     p.set_terminal_theme(terminal_theme(&s.terminal_theme).name.into());
     p.set_select_to_copy(s.select_to_copy);
     p.set_right_click_paste(s.right_click_paste);
@@ -257,6 +258,7 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
     show(ui, &store.snapshot());
     if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
         ssh.set_autoreconnect(store.snapshot().autoreconnect);
+        ssh.set_parallel_transfers(store.snapshot().clamped_parallel_transfers());
     }
 
     // The sidebar folded or unfolded: shown again that way on the next start.
@@ -284,6 +286,16 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
             let size = (size as f32).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
             store.update(|s| s.font_size = size);
             apply_look(&shared, &store.snapshot());
+        }
+    });
+    p.on_sftp_parallel_picked({
+        let (store, shared) = (store.clone(), shared.clone());
+        move |n| {
+            let n = usize::try_from(n).unwrap_or(SFTP_PARALLEL_MIN).clamp(SFTP_PARALLEL_MIN, SFTP_PARALLEL_MAX);
+            store.update(|s| s.sftp_parallel_transfers = n);
+            if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
+                ssh.set_parallel_transfers(n);
+            }
         }
     });
     p.on_terminal_theme_picked({
@@ -477,6 +489,7 @@ pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
     apply_look(shared, &s);
     if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
         ssh.set_autoreconnect(s.autoreconnect);
+        ssh.set_parallel_transfers(s.clamped_parallel_transfers());
     }
     s
 }
