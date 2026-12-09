@@ -2,24 +2,31 @@
 
 use std::sync::Arc;
 
-use altor_proto::{ErrorBody, PushItem, VAULT_ID_HEADER, VaultDoc};
+use altor_proto::{ErrorBody, PushItem, ServerInfo, VAULT_ID_HEADER, VaultDoc};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{delete, get, post},
 };
 use base64::Engine as _;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+use crate::auth;
+use crate::control::{Control, Pepper};
 use crate::store::{PutOutcome, Store, StoreError, VaultRefusal, hash_token};
+use crate::tenants::TenantRegistry;
 
 const BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+/// Auth bodies are small (a vault doc at most); a tight cap keeps unauthenticated input cheap.
+const AUTH_BODY_LIMIT_BYTES: usize = 16 * 1024;
 const MAX_ITEM_ID_CHARS: usize = 64;
 const MAX_ITEM_KIND_CHARS: usize = 32;
+/// Where the running server's source is offered (AGPL-3.0 network use).
+const SOURCE_URL: &str = "https://github.com/altor-solution/altor-shell";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -33,27 +40,86 @@ pub fn build_app(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), require_bearer));
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/info", get(|| async { info("token") }))
         .merge(authed)
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
         .with_state(state)
 }
 
-fn error_response(status: StatusCode, error: &str) -> Response {
+#[derive(Clone)]
+pub struct AccountsState {
+    pub control: Arc<Control>,
+    pub tenants: Arc<TenantRegistry>,
+    pub pepper: Arc<Pepper>,
+    /// Behind a reverse proxy every peer is the proxy: take the client address from
+    /// `X-Forwarded-For` instead, for the per-IP and per-network limits.
+    pub behind_proxy: bool,
+}
+
+/// Accounts mode: per-account sessions route vault and items requests to the caller's tenant.
+pub fn build_accounts_app(state: AccountsState) -> Router {
+    build_accounts_app_with_maintenance(state).0
+}
+
+/// `build_accounts_app` plus the clean-up a long-running server runs beside it.
+pub fn build_accounts_app_with_maintenance(state: AccountsState) -> (Router, auth::Maintenance) {
+    let session = middleware::from_fn_with_state(state.clone(), auth::require_session);
+    let signed_in_auth = Router::new()
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/auth/change-credentials", post(auth::change_credentials))
+        .route("/v1/auth/totp/enroll", post(auth::totp_enroll))
+        .route("/v1/auth/totp/confirm", post(auth::totp_confirm))
+        .route("/v1/auth/totp/disable", post(auth::totp_disable))
+        .route_layer(session.clone());
+    let auth_routes = Router::new()
+        .route("/v1/auth/prelogin", post(auth::prelogin))
+        .route("/v1/auth/register", post(auth::register))
+        .route("/v1/auth/login", post(auth::login))
+        .merge(signed_in_auth);
+    let (auth_routes, forget_idle_clients) = auth::limit_per_ip(auth_routes, state.behind_proxy);
+    let auth_routes = auth_routes.layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES));
+    let maintenance = auth::Maintenance::new(state.control.clone(), forget_idle_clients);
+    let authed = Router::new()
+        .route("/v1/devices", get(auth::list_devices))
+        .route("/v1/devices/{id}", delete(auth::revoke_device))
+        .route("/v1/vault", get(auth::get_vault).put(refuse_vault_upload))
+        .route("/v1/items", get(get_items).post(post_items))
+        .route_layer(session);
+    let app = Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/info", get(|| async { info("accounts") }))
+        .merge(auth_routes)
+        .merge(authed)
+        .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
+        .with_state(state);
+    (app, maintenance)
+}
+
+fn info(mode: &str) -> Json<ServerInfo> {
+    Json(ServerInfo { mode: mode.to_owned(), source: SOURCE_URL.to_owned() })
+}
+
+/// In accounts mode the vault document only changes together with the credentials it is
+/// wrapped under, through `/v1/auth/change-credentials`.
+async fn refuse_vault_upload() -> Response {
+    error_response(StatusCode::CONFLICT, "use_change_credentials")
+}
+
+pub(crate) fn error_response(status: StatusCode, error: &str) -> Response {
     (status, Json(ErrorBody { error: error.to_owned() })).into_response()
 }
 
-fn internal(err: impl std::fmt::Display) -> Response {
+pub(crate) fn internal(err: impl std::fmt::Display) -> Response {
     tracing::error!("request failed: {err}");
     error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal")
 }
 
 /// Runs a blocking store call off the async executor.
-async fn blocking<T, F>(state: &AppState, f: F) -> Result<T, Response>
+async fn blocking<T, F>(store: Arc<Store>, f: F) -> Result<T, Response>
 where
     T: Send + 'static,
     F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
 {
-    let store = state.store.clone();
     match tokio::task::spawn_blocking(move || f(&store)).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(internal(e)),
@@ -61,7 +127,8 @@ where
     }
 }
 
-async fn require_bearer(State(state): State<AppState>, req: Request, next: Next) -> Response {
+/// Token mode: checks the single access token and hands the one store to the handlers.
+async fn require_bearer(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -70,7 +137,7 @@ async fn require_bearer(State(state): State<AppState>, req: Request, next: Next)
     let Some(token) = presented else {
         return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    let stored = match blocking(&state, |s| s.token_hash()).await {
+    let stored = match blocking(state.store.clone(), |s| s.token_hash()).await {
         Ok(h) => h,
         Err(resp) => return resp,
     };
@@ -78,6 +145,7 @@ async fn require_bearer(State(state): State<AppState>, req: Request, next: Next)
     if !ok {
         return error_response(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    req.extensions_mut().insert(state.store);
     next.run(req).await
 }
 
@@ -85,17 +153,17 @@ async fn health() -> StatusCode {
     StatusCode::OK
 }
 
-async fn get_vault(State(state): State<AppState>) -> Response {
-    match blocking(&state, |s| s.get_vault()).await {
+async fn get_vault(Extension(store): Extension<Arc<Store>>) -> Response {
+    match blocking(store, |s| s.get_vault()).await {
         Ok(Some(doc)) => Json(doc).into_response(),
         Ok(None) => error_response(StatusCode::NOT_FOUND, "no_vault"),
         Err(resp) => resp,
     }
 }
 
-async fn put_vault(State(state): State<AppState>, Json(doc): Json<VaultDoc>) -> Response {
+async fn put_vault(Extension(store): Extension<Arc<Store>>, Json(doc): Json<VaultDoc>) -> Response {
     let stored = doc.clone();
-    match blocking(&state, move |s| s.put_vault(&doc)).await {
+    match blocking(store, move |s| s.put_vault(&doc)).await {
         Ok(PutOutcome::Stored) => Json(stored).into_response(),
         Ok(PutOutcome::VaultMismatch) => error_response(StatusCode::CONFLICT, "vault_mismatch"),
         Ok(PutOutcome::Stale(current)) => (StatusCode::CONFLICT, Json(current)).into_response(),
@@ -136,7 +204,7 @@ fn valid_item(item: &PushItem) -> bool {
 }
 
 async fn get_items(
-    State(state): State<AppState>,
+    Extension(store): Extension<Arc<Store>>,
     headers: HeaderMap,
     query: Result<Query<SinceQuery>, QueryRejection>,
 ) -> Response {
@@ -148,14 +216,14 @@ async fn get_items(
         Ok(Query(q)) if q.since >= 0 => q.since,
         _ => return error_response(StatusCode::BAD_REQUEST, "invalid_since"),
     };
-    match blocking(&state, move |s| s.items_since(&vault_id, since)).await {
+    match blocking(store, move |s| s.items_since(&vault_id, since)).await {
         Ok(Ok(page)) => Json(page).into_response(),
         Ok(Err(refusal)) => refusal_response(refusal),
         Err(resp) => resp,
     }
 }
 
-async fn post_items(State(state): State<AppState>, headers: HeaderMap, Json(items): Json<Vec<PushItem>>) -> Response {
+async fn post_items(Extension(store): Extension<Arc<Store>>, headers: HeaderMap, Json(items): Json<Vec<PushItem>>) -> Response {
     let vault_id = match vault_id_header(&headers) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -163,7 +231,7 @@ async fn post_items(State(state): State<AppState>, headers: HeaderMap, Json(item
     if !items.iter().all(valid_item) {
         return error_response(StatusCode::BAD_REQUEST, "invalid_item");
     }
-    match blocking(&state, move |s| s.apply_batch(&vault_id, &items)).await {
+    match blocking(store, move |s| s.apply_batch(&vault_id, &items)).await {
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(refusal)) => refusal_response(refusal),
         Err(resp) => resp,
