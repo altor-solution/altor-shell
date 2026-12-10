@@ -153,7 +153,7 @@ pub struct ConnectSpec {
     pub title: String,
     /// Letters on the tab's badge.
     pub avatar: String,
-    /// The badge's tint, numbered as `HostsStyle` in `ui/hosts.slint` maps them.
+    /// The badge's tint, numbered as `Tint` in `ui/theme.slint` maps them.
     pub tint: i32,
     pub auth: HostAuth,
 }

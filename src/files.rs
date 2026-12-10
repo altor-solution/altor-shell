@@ -2565,6 +2565,12 @@ fn server_menu(ctx: &Rc<AppCtx>, row: &str, x: f32, y: f32) {
         return;
     }
     let dir = with_glue(|g| g.hub.server_dir(tab)).flatten().unwrap_or_default();
+    show_server_menu(ctx, &ui, tab, entries, dir, x, y);
+}
+
+/// The context menu of the server rows `entries`, listed in folder `dir` of `tab`, at the window point `x`, `y`. The
+/// screenshot harness calls it with made-up rows.
+pub(crate) fn show_server_menu(ctx: &Rc<AppCtx>, ui: &App, tab: TabId, entries: Vec<FsEntry>, dir: String, x: f32, y: f32) {
     let single = entries.len() == 1;
     // The folder "Open in terminal here" goes to: the selected folder, else the one shown.
     let target = match entries.as_slice() {
@@ -2610,6 +2616,51 @@ fn server_menu(ctx: &Rc<AppCtx>, row: &str, x: f32, y: f32) {
         "delete" => confirm_delete(&ctx, tab, entries.clone()),
         _ => {}
     });
+}
+
+/// What the screenshot harness shows in a Files tab: each pane's folder and entries, the space free on the server, the
+/// server pane's filter, and the transfers of the connection (each drop as it was handed to the queue, then the
+/// queue's reports on its files).
+#[cfg(debug_assertions)]
+pub(crate) struct HarnessFiles {
+    pub local_dir: PathBuf,
+    pub local: Vec<FsEntry>,
+    pub server_dir: String,
+    pub server: Vec<FsEntry>,
+    pub free: u64,
+    pub server_filter: String,
+    pub sent: Vec<(Direction, String, Vec<(String, u64, u64)>)>,
+    pub updates: Vec<TransferUpdate>,
+}
+
+/// Screenshot harness only: puts `files` into `tab`'s Files view through the hub, so its rows, feet and transfer bar
+/// are worded as the hub words them. Nothing is read from disk or the network: the hub is never told the view is shown,
+/// so it opens no channel and asks for no listing.
+#[cfg(debug_assertions)]
+pub(crate) fn show_for_harness(tab: TabId, key: ConnKey, files: HarnessFiles) {
+    with_glue(|g| {
+        let mut local = Pane::new();
+        local.set_entries(files.local);
+        let mut server = Pane::new();
+        server.set_entries(files.server);
+        server.filter = files.server_filter;
+        let view = FilesView::new(0, files.server_dir.clone());
+        let server = Server { key: key.clone(), channel: Channel::Closed, view: Some(view), home: files.server_dir, pane: server, free: Some(files.free), shown: false };
+        g.hub.tabs.insert(tab, FilesTab { server, local: Local { loc: LocalLoc::Dir(files.local_dir), seq: 0, pane: local } });
+        for (direction, dest, items) in files.sent {
+            g.hub.xfers.sent(key.clone(), direction, dest, items);
+        }
+        for update in files.updates {
+            g.hub.xfers.apply(update);
+        }
+        g.hub.dirty = true;
+    });
+}
+
+/// Screenshot harness only: a right click on row `row` of the shown Files tab's server pane, at the window point `x`, `y`.
+#[cfg(debug_assertions)]
+pub(crate) fn row_menu_for_harness(ctx: &Rc<AppCtx>, row: usize, x: f32, y: f32) {
+    server_menu(ctx, &row.to_string(), x, y);
 }
 
 /// True when the window may close now. With a transfer going or an edit the server has not got yet it asks first, and

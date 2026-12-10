@@ -1,9 +1,13 @@
 //! altor-shell desktop app: one window with a title bar, a sidebar and any number of local terminals in tabs.
 
 mod app_ctx;
+mod auth_ui;
+mod backup_ui;
 mod files;
+mod files_address;
 mod forwards;
 mod hosts;
+mod hosts_list;
 mod keychain;
 mod known_hosts;
 mod overlay;
@@ -64,6 +68,15 @@ fn open_notices() -> Result<(), String> {
         .find(|p| p.is_file())
         .ok_or_else(|| format!("{NOTICES_FILE} is not installed with this build"))?;
     open_with_default_app(&path)
+}
+
+/// Opens a web address in the default browser. Only `https://` and `http://` addresses are passed on, as one argument
+/// to the system opener (no shell), so nothing else (a local program, a file) can be started through it.
+pub(crate) fn open_url(url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("not a web address: {url}"));
+    }
+    open_with_default_app(std::path::Path::new(url))
 }
 
 /// Opens `path` with the program the system associates with it.
@@ -224,6 +237,8 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     known_hosts::install(&ctx);
+    auth_ui::install(&ctx);
+    backup_ui::install(&ctx);
 
     // A sync pull changed items: every page re-reads them.
     vault_ui::on_items_changed({
@@ -261,6 +276,9 @@ fn main() -> Result<(), slint::PlatformError> {
         #[cfg(debug_assertions)]
         screenshot_harness::show_start_page(ui, &ctx);
     });
+    // The lock screen reads the device when it is built, which can happen before its bridge is wired above, and the
+    // request then goes unheard: read it now, once the gate has decided between the Create and Unlock screens.
+    ui.global::<AuthBridge>().invoke_refresh_device();
 
     let result = ui.run();
     // What sync still has to send goes out before the process ends.
@@ -737,7 +755,7 @@ fn group_menu(ui: &App, shared: &Shared, group: GroupId, x: f32, y: f32) {
     }
     let icons = ui.global::<Icons>();
     let items = vec![
-        Item::new(GROUP_RENAME, "Rename group").icon(icons.get_rename()),
+        Item::new(GROUP_RENAME, "Rename group").icon(icons.get_edit()),
         Item::new(GROUP_DELETE, "Delete group").icon(icons.get_trash()).danger(),
     ];
     let (weak, shared) = (ui.as_weak(), shared.clone());
@@ -789,7 +807,7 @@ fn tab_menu(ui: &App, ctx: &Rc<AppCtx>, act: impl Fn(&dyn Fn(&mut Tabs) -> bool)
             Some(why) => reconnect.disabled(why),
             None => reconnect,
         },
-        Item::new(TAB_RENAME, "Rename tab").icon(icons.get_rename()),
+        Item::new(TAB_RENAME, "Rename tab").icon(icons.get_edit()),
         Item::new(TAB_PIN, if menu.pinned { "Unpin" } else { "Pin" }).icon(if menu.pinned { icons.get_pin_off() } else { icons.get_pin() }),
     ];
     if menu.custom {
@@ -805,7 +823,7 @@ fn tab_menu(ui: &App, ctx: &Rc<AppCtx>, act: impl Fn(&dyn Fn(&mut Tabs) -> bool)
         Item::new(TAB_COPY_TITLE, "Copy title").icon(icons.get_clipboard()),
         Item::separator(),
         if menu.others { close_others } else { close_others.disabled("only tab") },
-        Item::new(TAB_CLOSE, "Close tab").icon(icons.get_close()),
+        Item::new(TAB_CLOSE, "Close tab").icon(icons.get_close()).kbd("Ctrl+W"),
     ]);
     let (weak, ctx, act) = (ui.as_weak(), ctx.clone(), Rc::new(act));
     overlay::show_context_menu(ui, x, y, items, move |pick| {

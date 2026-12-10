@@ -334,6 +334,13 @@ pub fn on_dropped_file(ctx: &Rc<AppCtx>, path: &Path) -> bool {
     true
 }
 
+/// A file from the system is held over the Keychain page (`Some`), or the drag left the window or ended (`None`): the
+/// page's drop zone takes or loses its drop-target look.
+pub fn os_hover(ctx: &Rc<AppCtx>, path: Option<&Path>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    ui.global::<KeysBridge>().set_drop_over(path.is_some());
+}
+
 /// The keys for the host editor's picker: id and "label · TYPE", ordered by label.
 pub fn key_options(ctx: &Rc<AppCtx>) -> Vec<(KeyId, String)> {
     let Ok(vault) = ctx.vault.try_borrow() else { return Vec::new() };

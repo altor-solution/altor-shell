@@ -1,0 +1,84 @@
+import { Theme } from "theme.slint";
+import { Btn, DialogFooter } from "controls.slint";
+import { Ov } from "state.slint";
+
+// Which kinds of items an export writes.
+export struct BackupIncludes { hosts: bool, keys: bool, known-hosts: bool, forwards: bool, groups: bool, appearance: bool }
+// Live item counts of the open vault, per kind.
+export struct BackupCounts { hosts: int, keys: int, known-hosts: int, forwards: int, groups: int }
+// One row of the restore review: items of a kind in the file, how many are new, already here, or kept as a copy.
+export struct BackupKindRow { kind: string, in-file: int, new: int, already: int, copies: int }
+// A vault file a replace kept on this device (altor.db.bak).
+export struct OldVault { name: string, desc: string }
+// The file picked for a restore.
+export struct BackupFile { name: string, meta: string, is-vault: bool }
+// Restore adds what is missing (merge) or swaps the whole vault (replace).
+export enum RestoreMode { merge, replace }
+// Busy / error state of a dialog whose work runs in Rust.
+export struct BackupStatus { busy: bool, error: string }
+
+// State of the Backup page and its Export / Restore dialogs: written by src/backup_ui.rs.
+export global BackupBridge {
+    in property <BackupCounts> counts;
+    // The Export dialog was opened from the lock screen: it asks for the current vault's master password.
+    in property <bool> export-locked;
+    in-out property <BackupStatus> export-status;
+    in-out property <BackupStatus> restore-status;
+    // "Today 00:35 · 21 items · altor-backup-2026-12-10.altorbackup", or "" when never exported.
+    in property <string> last-export;
+    in property <[OldVault]> old-vaults;
+    // 0 File, 1 Password, 2 Review.
+    in-out property <int> restore-step;
+    in property <BackupFile> restore-file;
+    in property <[BackupKindRow]> restore-rows;
+    in-out property <RestoreMode> restore-mode: RestoreMode.merge;
+
+    // locked
+    callback open-export(bool);
+    callback open-restore();
+    // includes, backup password, confirm, use the master password, master password of the locked vault.
+    callback export(BackupIncludes, string, string, bool, string);
+    callback restore-browse();
+    callback restore-dropped(string);
+    callback restore-pick-old(string);
+    // password of the picked file
+    callback restore-open(string);
+    callback restore-apply(RestoreMode);
+    callback refresh-old-vaults();
+    callback delete-old-vault(string);
+}
+
+// Settings → Backup.
+export component BackupSection inherits Rectangle {
+    init => { BackupBridge.refresh-old-vaults(); }
+}
+
+component BackupDialogShell inherits FocusScope {
+    in property <string> title;
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            Ov.modal = "";
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        HorizontalLayout {
+            padding: 24px;
+            Text { text: root.title; color: Theme.text; font-size: 20px; font-weight: 600; }
+        }
+        DialogFooter {
+            Btn { label: "Cancel"; kind: 4; clicked => { Ov.modal = ""; } }
+        }
+    }
+}
+
+export component BackupExportDialog inherits BackupDialogShell {
+    title: "Export backup";
+}
+
+export component BackupRestoreDialog inherits BackupDialogShell {
+    title: "Restore backup";
+}

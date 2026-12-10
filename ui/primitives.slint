@@ -66,6 +66,22 @@ export global Icons {
     out property <image> arrow-up: @image-url("icons/arrow-up.svg");
     out property <image> download: @image-url("icons/download.svg");
     out property <image> link: @image-url("icons/link.svg");
+    out property <image> archive: @image-url("icons/archive.svg");
+    out property <image> clock: @image-url("icons/clock.svg");
+    out property <image> cloud: @image-url("icons/cloud.svg");
+    // The bare prompt (">_" without a frame); `terminal` is the framed one.
+    out property <image> cmd: @image-url("icons/terminal-prompt.svg");
+    out property <image> filter: @image-url("icons/filter.svg");
+    out property <image> globe: @image-url("icons/globe.svg");
+    out property <image> grip: @image-url("icons/grip.svg");
+    out property <image> monitor: @image-url("icons/monitor.svg");
+    out property <image> open: @image-url("icons/external-link.svg");
+    out property <image> plug: @image-url("icons/plug.svg");
+    out property <image> unplug: @image-url("icons/unplug.svg");
+    out property <image> upload: @image-url("icons/upload.svg");
+    out property <image> user: @image-url("icons/user.svg");
+    // Same drawing as `terminal`, under the boards' name.
+    out property <image> termsq: @image-url("icons/terminal.svg");
 }
 
 // Scrollbar thumb with no track, shown only when the content overflows.
@@ -86,23 +102,25 @@ export component ScrollThumb inherits Rectangle {
 export component IconButton inherits Rectangle {
     in property <image> icon;
     in property <bool> pressed-look;
-    in property <length> size: 28px;
+    in property <length> size: Theme.icon-btn;
     in property <length> icon-size: 15px;
-    in property <length> radius: Theme.radius-control;
+    // 5 px, 4 px on the small 24 px button.
+    in property <length> radius: size <= Theme.icon-btn-sm ? Theme.radius-btn - 1px : Theme.radius-btn;
     // Icon colour at rest; hover shows it in the text colour.
-    in property <brush> tint: Theme.text-secondary;
+    in property <brush> tint: Theme.muted;
     callback clicked;
     width: size;
     height: size;
     border-radius: radius;
     // Flat ghost button: a fill only while hovered or pressed.
     background: ta.pressed ? Theme.btn-ghost-pressed : ta.has-hover || pressed-look ? Theme.btn-ghost-hover : transparent;
-    animate background { duration: Theme.d-hover; }
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
     Icon {
         source: icon;
         width: icon-size;
         height: icon-size;
         tint: ta.has-hover || root.pressed-look ? Theme.text : root.tint;
+        animate tint { duration: Theme.d-hover; easing: Ease.css; }
     }
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -119,7 +137,8 @@ export component Collapse inherits Rectangle {
     clip: true;
     height: open ? body.preferred-height : 0px;
     opacity: open ? 1.0 : 0.0;
-    animate height, opacity { duration: Theme.d-slide; easing: Ease.slide; }
+    animate height { duration: Theme.d-collapse; easing: Ease.out; }
+    animate opacity { duration: Theme.d-overlay; easing: Ease.css; }
     body := VerticalLayout {
         y: 0px;
         height: self.preferred-height;
@@ -146,6 +165,6 @@ export component CollapseChevron inherits Rectangle {
         source: root.icon;
         tint: root.tint;
         transform-rotation: root.open ? root.opened : root.closed;
-        animate transform-rotation { duration: Theme.reduced-motion ? 0ms : 170ms; easing: cubic-bezier(0, 0, 0, 1); }
+        animate transform-rotation { duration: Theme.d-overlay; easing: Ease.out; }
     }
 }

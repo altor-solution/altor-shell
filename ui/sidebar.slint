@@ -1,36 +1,166 @@
-import { Theme, Ease } from "theme.slint";
-import { IconButton, Icon, Icons, CollapseChevron } from "primitives.slint";
-import { NavLink, SessionRow, SectionHead, Seg, DropZone, Tone } from "controls.slint";
+import { Theme, Ease, Tint } from "theme.slint";
+import { IconButton, Icon, IconSlot, Icons, CollapseChevron } from "primitives.slint";
+import { NavRow, NavIndicator, Avatar, DragGhost, GhostPreset, SectionHead, Seg, Tone, ToneColor, ShimmerText, DashedFrame } from "controls.slint";
 import { TabItem, TabRename } from "titlebar.slint";
-import { HostsStyle } from "hosts.slint";
 import { Terms } from "terminals.slint";
 import { Ov } from "state.slint";
+import { Prefs } from "settings.slint";
 
-// A nav link that can be switched off: dimmed, no hover, no click.
-component SideLink inherits Rectangle {
-    in property <string> text;
-    in property <image> icon;
-    in property <color> icon-tint;
-    in property <string> count;
-    in property <bool> count-ok;
+// Session list row: the group's guide line (with the accent bar on the active row), avatar with status badge, name,
+// sub-line or status text, right meta. The owner's pointer area handles presses on the row and reports `hovered`; the
+// pin and close buttons are the row's own.
+component SessionRow inherits Rectangle {
+    in property <string> name;
+    in property <string> sub;
+    // Shown instead of `sub`, in the status tone, when non-empty.
+    in property <string> status-text;
+    in property <string> monogram;
+    in property <color> avatar-bg: Theme.avatar-slate-bg;
+    in property <color> avatar-fg: Theme.avatar-slate-fg;
+    in property <Tone> status: Tone.neutral;
+    in property <string> meta;
+    in property <image> meta-icon;
     in property <bool> active;
-    in property <bool> enabled;
-    callback clicked;
-    height: link.height;
-    link := NavLink {
-        width: parent.width;
-        height: 34px;
-        text: root.text;
-        icon: root.icon;
-        icon-tint: root.icon-tint;
-        count: root.count;
-        count-ok: root.count-ok;
-        active: root.active;
-        opacity: root.enabled ? 1.0 : 0.45;
-        clicked => { root.clicked(); }
+    // A small pin after the name.
+    in property <bool> pinned;
+    // The row offers pin and close buttons; they take the place of `meta` while the pointer is over the row.
+    in property <bool> show-actions;
+    // Opacity of the whole row; the source row of a drag is left behind as a faint ghost.
+    in property <float> ghost: 1.0;
+    // The pointer is over the row.
+    in property <bool> hovered;
+    callback pin-clicked;
+    callback close-clicked;
+    // Opaque colour of the row's own background, for the avatar badge ring.
+    property <color> ring: active ? Theme.text.mix(Theme.app-bg, 0.075) : Theme.app-bg;
+    property <bool> hot: root.show-actions && (root.hovered || pin-ta.has-hover || close-ta.has-hover);
+    height: max(42px, body.preferred-height);
+    opacity: root.ghost;
+    // The row's guide, as Altor draws it: a 3px bar left of the row, the open row's shorter and in the accent. The
+    // inset animates rather than the height, so the old open row's accent contracts to the guide as the new one grows.
+    Rectangle {
+        property <length> inset: root.active ? 7px : 3px;
+        animate inset { duration: Theme.d-row-guide; easing: ease; }
+        x: 11px;
+        y: self.inset;
+        width: 3px;
+        height: parent.height - 2 * self.inset;
+        border-radius: 3px;
+        background: root.active ? Theme.accent : Theme.line;
+        animate background { duration: Theme.d-row; easing: ease; }
     }
-    // Sits over the link while it is off, so it gets neither hover nor clicks.
-    if !root.enabled: TouchArea { }
+    Rectangle {
+        x: 22px;
+        width: parent.width - 22px;
+        border-radius: Theme.radius-control;
+        background: active ? Theme.selected : root.hovered ? Theme.hover : transparent;
+        animate background { duration: Theme.d-row; easing: ease; }
+        body := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 6px;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Avatar {
+                    size: 26px;
+                    radius: Theme.radius-avatar-sm;
+                    monogram: root.monogram;
+                    fill: root.avatar-bg;
+                    ink: root.avatar-fg;
+                    dot: true;
+                    dot-size: 10px;
+                    status: root.status;
+                    ring: root.ring;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    spacing: 6px;
+                    // A pinned row shows the pin before its title, in the warning tint (Altor's pinned chat).
+                    if root.pinned: Icon { source: Icons.pin; width: 10px; height: 10px; tint: Theme.warn; y: (parent.height - self.height) / 2; }
+                    Text {
+                        text: root.name;
+                        color: root.active ? Theme.text : root.hovered ? Theme.bucket : Theme.text-nav;
+                        animate color { duration: Theme.d-row; easing: ease; }
+                        font-size: 13px;
+                        font-weight: root.active ? 600 : 400;
+                        overflow: elide;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if status-text != "" && root.status != Tone.warn: Text { text: root.status-text; color: root.status == Tone.neutral ? Theme.dim : ToneColor.ink(root.status); font-size: 11px; overflow: elide; }
+                // Only a connecting / reconnecting line shimmers: the shimmer reads the animation clock, which repaints
+                // the window every frame for as long as one is on screen, so steady rows stay plain.
+                if status-text != "" && root.status == Tone.warn: ShimmerText { text: root.status-text; base: ToneColor.ink(root.status); peak: Theme.text; font-size: 11px; overflow: elide; }
+                if status-text == "" && sub != "": Text { text: root.sub; color: Theme.dim; font-size: 11px; overflow: elide; }
+            }
+            if meta != "" && !root.hot: Text { text: root.meta; color: Theme.faint; font-size: 11px; vertical-alignment: center; }
+            if meta == "" && meta-icon.width > 0 && !root.hot: IconSlot { source: root.meta-icon; size: 13px; tint: Theme.dim; }
+            // The room the action buttons take over the end of the row.
+            if root.hot: Rectangle { width: 50px; }
+        }
+    }
+    // Hidden (and so unreachable) unless the pointer is over the row.
+    HorizontalLayout {
+        visible: root.hot;
+        x: parent.width - 6px - 50px;
+        y: (parent.height - 24px) / 2;
+        width: 50px;
+        height: 24px;
+        spacing: 2px;
+        Rectangle {
+            width: 24px;
+            border-radius: 4px;
+            background: pin-ta.pressed ? Theme.btn-ghost-pressed : pin-ta.has-hover ? Theme.btn-ghost-hover : transparent;
+            animate background { duration: Theme.d-hover; }
+            Icon { source: root.pinned ? Icons.pin-off : Icons.pin; width: 13px; height: 13px; tint: pin-ta.has-hover ? Theme.text : Theme.text-secondary; }
+            pin-ta := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: root.pinned ? "Unpin terminal" : "Pin terminal";
+                clicked => { root.pin-clicked(); }
+            }
+        }
+        Rectangle {
+            width: 24px;
+            border-radius: 4px;
+            background: close-ta.pressed ? Theme.btn-ghost-pressed : close-ta.has-hover ? Theme.btn-ghost-hover : transparent;
+            animate background { duration: Theme.d-hover; }
+            Icon { source: Icons.close; width: 13px; height: 13px; tint: close-ta.has-hover ? Theme.text : Theme.text-secondary; }
+            close-ta := TouchArea {
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Close terminal";
+                clicked => { root.close-clicked(); }
+            }
+        }
+    }
+}
+
+// Where a dragged terminal can be dropped into an empty group: a dashed box with a hint, in the accent while the drag
+// would land here (`target`).
+component DropZone inherits Rectangle {
+    in property <string> text;
+    in property <bool> target;
+    border-radius: 6px;
+    background: root.target ? Theme.drop-zone-target-bg : transparent;
+    animate background { duration: Theme.d-hover; }
+    DashedFrame {
+        radius: 6px;
+        stroke: root.target ? Theme.accent : Theme.drop-zone-border;
+    }
+    Text {
+        text: root.text;
+        color: root.target ? Theme.accent : Theme.dim;
+        font-size: Theme.font-sm;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
 }
 
 // A group head in the Terminals list: icon by kind, name (or its rename field), fold chevron, count, and the add button
@@ -38,7 +168,7 @@ component SideLink inherits Rectangle {
 component TermHead inherits Rectangle {
     in property <string> title;
     in property <int> count;
-    // Group tint as `HostsStyle.group-ink` numbers it; -1 none.
+    // Group tint as `Tint.group-ink` numbers it; -1 none.
     in property <int> tint: -1;
     // 0 none, 1 hash, 2 folder.
     in property <int> icon-kind;
@@ -75,7 +205,7 @@ component TermHead inherits Rectangle {
                     source: root.icon-kind == 1 ? Icons.hash : Icons.folder;
                     width: 14px;
                     height: 14px;
-                    tint: root.tint >= 0 ? HostsStyle.group-ink(root.tint) : Theme.muted;
+                    tint: root.tint >= 0 ? Tint.group-ink(root.tint) : Theme.muted;
                 }
             }
             Text {
@@ -113,6 +243,15 @@ component TermHead inherits Rectangle {
     }
 }
 
+// A muted heading over a run of the Settings pane's rows.
+component SetNavLabel inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 12px;
+    padding-top: 14px;
+    padding-bottom: 4px;
+    Text { text: root.text; color: Theme.muted; font-size: 12px; font-weight: 600; }
+}
+
 // 248px sidebar: vault nav links, the open terminals as grouped rows, and the vault footer.
 export component Sidebar inherits Rectangle {
     // Open terminals, for the header's count.
@@ -132,6 +271,8 @@ export component Sidebar inherits Rectangle {
 
     callback nav(int);
     callback settings();
+    // The Settings pane's Back.
+    callback settings-back();
     callback lock();
     // A terminal row was pressed / released with the left button (the list itself goes to `Terms`).
     callback list-pressed();
@@ -150,14 +291,21 @@ export component Sidebar inherits Rectangle {
     clip: true;
     // The content keeps the full width whatever the box's width: folding slides it away instead of squeezing it.
     Rectangle { x: Theme.sidebar-width - 1px; width: 1px; background: Theme.line; }
+    // The open page's highlight, under the links.
+    NavIndicator {
+        x: 8px;
+        width: Theme.sidebar-width - 16px;
+        to-y: root.nav-active == 1 ? keychain-row.y : root.nav-active == 2 ? forwards-row.y : root.nav-active == 3 ? known-row.y : hosts-row.y;
+        shown: root.nav-active >= 0;
+    }
     VerticalLayout {
         x: 0px;
         width: Theme.sidebar-width;
         padding: 8px;
-        padding-top: 10px;
+        padding-top: 2px;
         padding-bottom: 0px;
         spacing: 0px;
-        SideLink {
+        hosts-row := NavRow {
             text: "Hosts";
             icon: @image-url("icons/hosts.svg");
             icon-tint: Theme.accent;
@@ -166,7 +314,7 @@ export component Sidebar inherits Rectangle {
             enabled: root.nav-enabled[0];
             clicked => { root.nav(0); }
         }
-        SideLink {
+        keychain-row := NavRow {
             text: "Keychain";
             icon: Icons.key;
             icon-tint: Theme.warn;
@@ -175,17 +323,17 @@ export component Sidebar inherits Rectangle {
             enabled: root.nav-enabled[1];
             clicked => { root.nav(1); }
         }
-        SideLink {
+        forwards-row := NavRow {
             text: "Port Forwarding";
             icon: Icons.forward;
             icon-tint: Theme.violet;
             count: root.nav-count[2];
-            count-ok: root.forwards-on;
+            count-color: root.forwards-on ? Theme.ok : Theme.dim;
             active: root.nav-active == 2;
             enabled: root.nav-enabled[2];
             clicked => { root.nav(2); }
         }
-        SideLink {
+        known-row := NavRow {
             text: "Known Hosts";
             icon: Icons.shield;
             icon-tint: Theme.ok;
@@ -297,8 +445,8 @@ export component Sidebar inherits Rectangle {
                         sub: row.sub;
                         status-text: row.status == Tone.warn ? row.sub : "";
                         monogram: row.monogram;
-                        avatar-bg: row.local ? Theme.avatar-accent-bg : HostsStyle.avatar-bg(row.tint);
-                        avatar-fg: row.local ? Theme.avatar-accent-fg : HostsStyle.avatar-fg(row.tint);
+                        avatar-bg: row.local ? Theme.avatar-accent-bg : Tint.avatar-bg(row.tint);
+                        avatar-fg: row.local ? Theme.avatar-accent-fg : Tint.avatar-fg(row.tint);
                         status: row.status;
                         meta: row.shortcut;
                         active: row.active;
@@ -338,48 +486,29 @@ export component Sidebar inherits Rectangle {
             }
             // The terminal being dragged, lifted and following the pointer.
             for row in Terms.rows: Rectangle {
-                if Terms.dragging && row.kind == 1 && row.id == Terms.drag-id: Rectangle {
-                    x: 36px;
+                if Terms.dragging && row.kind == 1 && row.id == Terms.drag-id: DragGhost {
+                    preset: GhostPreset.sidebar;
+                    x: 22px;
                     y: Terms.drag-y;
-                    width: min(200px, parent.width - 44px);
-                    height: row.h;
-                    border-radius: Theme.radius-control;
-                    border-width: 1px;
-                    border-color: Theme.control-border;
-                    background: Theme.text.mix(Theme.app-bg, 0.05);
-                    drop-shadow-color: Theme.fly-shadow;
-                    drop-shadow-blur: 28px;
-                    drop-shadow-offset-y: 12px;
-                    // Tilted a little, as a card lifted off the list.
-                    transform-rotation: -1.5deg;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        spacing: 10px;
-                        Rectangle {
-                            width: Theme.avatar-sm;
-                            Rectangle {
-                                y: (parent.height - self.height) / 2;
-                                width: Theme.avatar-sm;
-                                height: Theme.avatar-sm;
-                                border-radius: Theme.radius-avatar-sm;
-                                background: row.local ? Theme.avatar-accent-bg : HostsStyle.avatar-bg(row.tint);
-                                Text {
-                                    text: row.monogram;
-                                    color: row.local ? Theme.avatar-accent-fg : HostsStyle.avatar-fg(row.tint);
-                                    font-size: 11px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
+                    VerticalLayout {
+                        alignment: center;
+                        Avatar {
+                            size: 26px;
+                            radius: Theme.radius-avatar-sm;
+                            monogram: row.monogram;
+                            fill: row.local ? Theme.avatar-accent-bg : Tint.avatar-bg(row.tint);
+                            ink: row.local ? Theme.avatar-accent-fg : Tint.avatar-fg(row.tint);
+                            dot: true;
+                            dot-size: 10px;
+                            status: row.status;
+                            ring: Theme.ghost-sidebar-bg;
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 1;
-                            Text { text: row.title; color: Theme.text; font-size: Theme.font-md; overflow: elide; }
-                            Text { text: row.sub; color: row.status == Tone.warn ? Theme.warn : Theme.dim; font-size: 11px; overflow: elide; }
-                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: row.title; color: Theme.text; font-size: 13.5px; font-weight: 600; overflow: elide; }
+                        Text { text: row.sub; color: row.status == Tone.warn ? Theme.warn : Theme.dim; font-size: 11.5px; overflow: elide; }
                     }
                 }
             }
@@ -440,6 +569,42 @@ export component Sidebar inherits Rectangle {
                     IconButton { y: (parent.height - self.height) / 2; size: 28px; icon: Icons.lock; clicked => { root.lock(); } }
                 }
             }
+        }
+    }
+    // While Settings shows, its sections take the place of the links and terminals above the footer.
+    if root.settings-active: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: Theme.sidebar-width - 1px;
+        height: root.height - 60px;
+        // Opaque: the window ground under the sidebar's own fill (transparent in dark), cut to the pane.
+        background: Theme.app-bg;
+        clip: true;
+        Rectangle { height: root.height; y: 0px; background: Theme.chrome-nav; }
+        // Nothing under the pane takes the pointer.
+        TouchArea { }
+        // The open section's highlight, under the rows.
+        NavIndicator {
+            x: 8px;
+            width: parent.width - 16px;
+            to-y: Prefs.section == 1 ? terminal-row.y : Prefs.section == 2 ? sync-row.y : Prefs.section == 3 ? security-row.y
+                : Prefs.section == 5 ? backup-row.y : Prefs.section == 4 ? about-row.y : appearance-row.y;
+        }
+        VerticalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 4px;
+            alignment: start;
+            NavRow { text: "Back"; icon: Icons.arrow-left; icon-tint: Theme.text; clicked => { root.settings-back(); } }
+            SetNavLabel { text: "App"; }
+            appearance-row := NavRow { text: "Appearance"; icon: Icons.sliders; active: Prefs.section == 0; clicked => { Prefs.section = 0; } }
+            terminal-row := NavRow { text: "Terminal"; icon: Icons.terminal; icon-tint: Theme.ok; active: Prefs.section == 1; clicked => { Prefs.section = 1; } }
+            SetNavLabel { text: "Vault"; }
+            sync-row := NavRow { text: "Sync"; icon: Icons.retry; icon-tint: Theme.violet; active: Prefs.section == 2; clicked => { Prefs.section = 2; } }
+            security-row := NavRow { text: "Security"; icon: Icons.lock; icon-tint: Theme.danger; active: Prefs.section == 3; clicked => { Prefs.section = 3; } }
+            backup-row := NavRow { text: "Backup"; icon: Icons.export; icon-tint: Theme.warn; active: Prefs.section == 5; clicked => { Prefs.section = 5; } }
+            SetNavLabel { text: "Other"; }
+            about-row := NavRow { text: "About"; icon: Icons.info; icon-tint: Theme.muted; active: Prefs.section == 4; clicked => { Prefs.section = 4; } }
         }
     }
 }

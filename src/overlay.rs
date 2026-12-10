@@ -48,16 +48,26 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
 
-use crate::{App, MenuPlace, MenuRow, Ov, ToastRow};
+use crate::{App, MenuPlace, MenuRow, Ov, Theme, ToastRow};
 
-/// How long a toast stays before it leaves on its own.
-const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+/// How long a toast stays before it leaves on its own; longer with an action button, so there is time to press it.
+const TOAST_LIFETIME: Duration = Duration::from_millis(2800);
+const TOAST_LIFETIME_ACTION: Duration = Duration::from_millis(5000);
 /// Slide-out time of a leaving toast, matching the UI's leave animation.
-const TOAST_LEAVE: Duration = Duration::from_millis(220);
+const TOAST_LEAVE: Duration = Duration::from_millis(200);
+/// Fade-out time of a closed menu, matching the UI's leave animation: its child menu stays drawn until then.
+const MENU_LEAVE: Duration = Duration::from_millis(120);
+/// Fade-out time of a closed dialog, matching the UI's leave animation: its content stays mounted until then.
+const MODAL_LEAVE: Duration = Duration::from_millis(160);
+/// How long the pointer rests on a row before its child menu opens, and on another row before the open one closes;
+/// the keys open and close child menus at once.
+const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(110);
+const SUBMENU_CLOSE_DELAY: Duration = Duration::from_millis(220);
 /// Least distance, in logical px, between a menu and the window edge.
 const MENU_MARGIN: f32 = 8.0;
-/// Space between a parent menu and its child menu.
-const SUBMENU_GAP: f32 = 2.0;
+/// Space between a parent menu and its child menu: negative, the child overlaps the parent's edge by 1 px. It sits
+/// 4 px out from the parent row, which is 5 px (border and padding) in from the parent's edge.
+const SUBMENU_GAP: f32 = -1.0;
 /// Width of a plain menu opened without one of its own.
 const MENU_W: f32 = 230.0;
 
@@ -88,7 +98,7 @@ impl Item {
         Item { row: MenuRow { sep: true, ..Default::default() }, children: Vec::new() }
     }
 
-    /// A small title over the rows after it; not clickable.
+    /// A small title over the rows after it (11.5 px, semibold, dim); not clickable, and the keys pass over it.
     #[allow(dead_code, reason = "no menu has a heading yet")]
     pub fn heading(label: &str) -> Item {
         Item { row: MenuRow { label: label.into(), head: true, ..Default::default() }, children: Vec::new() }
@@ -99,7 +109,14 @@ impl Item {
         self
     }
 
-    /// The row's shortcut, in plain text at the right edge.
+    /// The icon in `color` rather than the row's muted one (a folder's blue).
+    #[allow(dead_code, reason = "for the menus whose icons carry their own colour, such as folder rows")]
+    pub fn tint(mut self, color: slint::Color) -> Item {
+        self.row.tint = color;
+        self
+    }
+
+    /// The row's shortcut, in a key cap at the right edge.
     pub fn kbd(mut self, keys: &str) -> Item {
         self.row.kbd = keys.into();
         self
@@ -154,19 +171,45 @@ thread_local! {
     static TOASTS: Rc<VecModel<ToastRow>> = Rc::default();
     static TOAST_ACTIONS: RefCell<HashMap<i32, Box<dyn Fn()>>> = RefCell::new(HashMap::new());
     static NEXT_TOAST: Cell<i32> = const { Cell::new(1) };
+    /// The window, for the motion scale the toast timers follow.
+    static UI: RefCell<Option<slint::Weak<App>>> = const { RefCell::new(None) };
+}
+
+/// `d` as the UI's transitions run it: stretched by `Theme.motion-scale` (the screenshot harness slows motion with it),
+/// so a timer that ends with an animation still ends with it.
+fn paced(d: Duration) -> Duration {
+    let scale = UI.with(|u| u.borrow().as_ref().and_then(slint::Weak::upgrade).map(|ui| ui.global::<Theme>().get_motion_scale()));
+    d.mul_f32(scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0))
+}
+
+/// Milliseconds of `d`, as a Slint `duration` property takes them.
+fn millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// Connects the `Ov` callbacks. Call once after the window exists.
 pub fn install(ui: &App) {
+    UI.with(|u| *u.borrow_mut() = Some(ui.as_weak()));
     let ov = ui.global::<Ov>();
     ov.set_toasts(ModelRc::from(TOASTS.with(Rc::clone)));
+    ov.set_modal_leave(millis(MODAL_LEAVE));
+    ov.set_submenu_open_delay(millis(SUBMENU_OPEN_DELAY));
+    ov.set_submenu_close_delay(millis(SUBMENU_CLOSE_DELAY));
 
     let weak = ui.as_weak();
     ov.on_menu_pick(move |id| {
         if let Some(ui) = weak.upgrade() {
-            let ov = ui.global::<Ov>();
-            ov.set_pop_open(false);
-            ov.set_sub_parent(-1);
+            ui.global::<Ov>().set_pop_open(false);
+            // The child menu fades out with its parent; then nothing is open, unless the pick opened another menu.
+            let weak = ui.as_weak();
+            Timer::single_shot(paced(MENU_LEAVE), move || {
+                if let Some(ui) = weak.upgrade() {
+                    let ov = ui.global::<Ov>();
+                    if !ov.get_pop_open() {
+                        ov.set_sub_parent(-1);
+                    }
+                }
+            });
         }
         // Taken before the call so the handler may open another menu.
         let handler = ON_PICK.with(|h| h.borrow_mut().take());
@@ -399,8 +442,9 @@ fn push_toast(text: &str, action: Option<(&str, Box<dyn Fn()>)>, error: bool) {
         }
         None => String::new(),
     };
+    let lifetime = if label.is_empty() { TOAST_LIFETIME } else { TOAST_LIFETIME_ACTION };
     TOASTS.with(|t| t.push(ToastRow { id, text: text.into(), action: label.into(), error, leaving: false }));
-    Timer::single_shot(TOAST_LIFETIME, move || dismiss_toast(id));
+    Timer::single_shot(paced(lifetime), move || dismiss_toast(id));
 }
 
 /// Marks the toast as leaving, then removes it once the leave animation has played.
@@ -418,7 +462,7 @@ fn dismiss_toast(id: i32) {
     if found.is_none() {
         return;
     }
-    Timer::single_shot(TOAST_LEAVE, move || {
+    Timer::single_shot(paced(TOAST_LEAVE), move || {
         TOASTS.with(|t| {
             if let Some(index) = t.iter().position(|row| row.id == id) {
                 t.remove(index);

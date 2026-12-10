@@ -1,0 +1,49 @@
+import { Theme } from "theme.slint";
+
+// Screenshot harness only: lines of text at fixed positions, which the visual gate's mockup recipe for the
+// calibrate-text scene draws the same way, so the text tolerances are measured on glyph rasterization alone, apart
+// from any layout difference. Keep the sizes, weights, positions, strings and colours in step with that recipe in
+// scripts/visual-gate.scenes.json.
+export component CalibrationSheet inherits Rectangle {
+    // The design boards' main card.
+    background: Theme.card-main;
+
+    // One row per size (12.5 px is the monospace size), one column per weight.
+    property <[{size: length, mono: bool}]> sizes: [
+        { size: Theme.font-xs, mono: false },
+        { size: 11.5px, mono: false },
+        { size: Theme.font-sm, mono: false },
+        { size: 12.5px, mono: true },
+        { size: Theme.font-md, mono: false },
+        { size: 13.5px, mono: false },
+        { size: 14px, mono: false },
+        { size: Theme.font-xl, mono: false },
+    ];
+    property <[int]> weights: [400, 600, 700];
+    property <[length]> columns: [40px, 500px, 960px];
+    // The text tiers whose colours the boards and the theme share: text, hi, nav, muted, dim.
+    property <[color]> tiers: [Theme.text, Theme.text-body, Theme.text-nav, Theme.muted, Theme.dim];
+    property <[length]> tier-sizes: [Theme.font-sm, Theme.font-md, 14px];
+
+    for row[i] in root.sizes: Rectangle {
+        for weight[j] in root.weights: Text {
+            x: root.columns[j];
+            y: 40px + i * 44px;
+            text: row.mono ? "SHA256:q9XcR2mLw0pV7nYqT8yH3bB5vD1sE6g" : "ovh-relay · root@203.0.113.50 · 4 s left";
+            font-family: row.mono ? Theme.mono : Theme.sans;
+            font-size: row.size;
+            font-weight: weight;
+            color: Theme.text-body;
+        }
+    }
+    for tier[k] in root.tiers: Rectangle {
+        for size[j] in root.tier-sizes: Text {
+            x: root.columns[j];
+            y: 420px + k * 40px;
+            text: "Production · 3 hosts · last sync 2 min ago";
+            font-size: size;
+            font-weight: 400;
+            color: tier;
+        }
+    }
+}

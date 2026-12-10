@@ -1,7 +1,7 @@
 import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Ov } from "state.slint";
-import { Icon, IconSlot, Icons, ScrollThumb } from "primitives.slint";
+import { Icon, Icons, ScrollThumb } from "primitives.slint";
 import { Btn, Field, Spinner, StatusDot, Sw, Seg, Tone, ToneColor } from "controls.slint";
 import { VaultUi } from "vault-unlock.slint";
 import { Nav } from "vault.slint";
@@ -61,8 +61,10 @@ export global Prefs {
     in property <Tone> sync-note-tone: Tone.neutral;
     // The server holds another vault: the danger card shows.
     in-out property <bool> sync-mismatch;
+    // The section shown, picked in the sidebar: 0 Appearance, 1 Terminal, 2 Sync, 3 Security, 4 About, 5 Backup.
+    in-out property <int> section;
     // The section the page shows when it opens (or now, when already open): 0 Appearance, 1 Terminal, 2 Sync,
-    // 3 Security, 4 About; -1 for none.
+    // 3 Security, 4 About, 5 Backup; -1 for none.
     in-out property <int> open-section: -1;
     // Turn sync on (url, token) or off.
     callback sync-enable(bool, string, string);
@@ -232,64 +234,12 @@ export component SetSection inherits VerticalLayout {
     }
 }
 
-// A row of the page's own left nav: icon and name, the open one filled with an accent bar.
-component SettingsNavRow inherits Rectangle {
-    in property <string> text;
-    in property <image> icon;
-    in property <color> tint: Theme.accent;
-    in property <bool> active;
-    callback clicked;
-    height: 34px;
-    border-radius: 6px;
-    background: active ? Theme.selected : ta.has-hover ? Theme.hover.with-alpha(0.05) : transparent;
-    animate background { duration: Theme.d-hover; }
-    if active: Rectangle {
-        x: 0px;
-        y: 9px;
-        width: 3px;
-        height: parent.height - 18px;
-        border-radius: 2px;
-        background: Theme.accent;
-    }
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        spacing: 12px;
-        IconSlot { source: root.icon; size: 18px; tint: root.tint; }
-        Text {
-            text: root.text;
-            color: root.active ? Theme.text : Theme.text-secondary;
-            font-size: 13.5px;
-            font-weight: root.active ? 600 : 400;
-            vertical-alignment: center;
-            overflow: elide;
-            horizontal-stretch: 1;
-        }
-    }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        accessible-role: button;
-        accessible-label: root.text;
-        clicked => { root.clicked(); }
-    }
-}
-
-// A small muted heading over a run of nav rows.
-component SettingsNavGroup inherits HorizontalLayout {
-    in property <string> text;
-    padding-left: 12px;
-    padding-top: 14px;
-    padding-bottom: 6px;
-    Text { text: root.text; color: Theme.muted; font-size: Theme.font-sm; }
-}
-
-// The page: its own left nav (Back and the sections) and the one section picked, centred.
+// The page: the section picked in the sidebar (`Prefs.section`), centred.
 export component SettingsPage inherits Rectangle {
-    // The section shown: 0 Appearance, 1 Terminal, 2 Sync, 3 Security, 4 About.
-    in-out property <int> section;
+    property <int> section: Prefs.section;
     // Leaves Settings.
     callback back();
-    property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About"];
+    property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About", "Backup"];
     // The token field shows what is typed.
     property <bool> show-token;
     property <int> wanted: Prefs.open-section;
@@ -301,7 +251,7 @@ export component SettingsPage inherits Rectangle {
     }
     function take-asked() {
         if Prefs.open-section >= 0 {
-            root.section = Prefs.open-section;
+            Prefs.section = Prefs.open-section;
             Prefs.open-section = -1;
         }
     }
@@ -328,37 +278,11 @@ export component SettingsPage inherits Rectangle {
         }
     HorizontalLayout {
         Rectangle {
-            width: Theme.sidebar-width;
-            background: Theme.chrome-nav;
-            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
-            VerticalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                padding-top: 10px;
-                padding-bottom: 10px;
-                spacing: 2px;
-                alignment: start;
-                SettingsNavRow {
-                    text: "Back";
-                    icon: Icons.arrow-left;
-                    clicked => { root.leave(); }
-                }
-                SettingsNavGroup { text: "App"; }
-                SettingsNavRow { text: "Appearance"; icon: Icons.sliders; active: root.section == 0; clicked => { root.section = 0; } }
-                SettingsNavRow { text: "Terminal"; icon: Icons.terminal; tint: Theme.ok; active: root.section == 1; clicked => { root.section = 1; } }
-                SettingsNavGroup { text: "Vault"; }
-                SettingsNavRow { text: "Sync"; icon: Icons.retry; tint: Theme.violet; active: root.section == 2; clicked => { root.section = 2; } }
-                SettingsNavRow { text: "Security"; icon: Icons.lock; tint: Theme.danger; active: root.section == 3; clicked => { root.section = 3; } }
-                SettingsNavGroup { text: "Other"; }
-                SettingsNavRow { text: "About"; icon: Icons.info; tint: Theme.muted; active: root.section == 4; clicked => { root.section = 4; } }
-            }
-        }
-        Rectangle {
             horizontal-stretch: 1;
             VerticalLayout {
         // Content is at most 880px wide and centred; narrower windows keep a 40px margin.
-        padding-left: max(40px, (root.width - Theme.sidebar-width - Theme.settings-content-width) / 2);
-        padding-right: max(40px, (root.width - Theme.sidebar-width - Theme.settings-content-width) / 2);
+        padding-left: max(40px, (root.width - Theme.settings-content-width) / 2);
+        padding-right: max(40px, (root.width - Theme.settings-content-width) / 2);
         padding-top: 36px;
         spacing: 26px;
         Text { text: root.names[root.section]; color: Theme.text; font-size: 26px; font-weight: 600; }

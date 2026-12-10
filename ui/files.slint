@@ -64,11 +64,20 @@ export global FilesBridge {
     in-out property <string> server-filter;
     // The pane the keys act on.
     in-out property <int> active-side: 1;
+    // A pane's address bar is a text field holding the whole path.
+    in-out property <bool> local-editing;
+    in-out property <bool> server-editing;
+    // A pane shows its "New folder" row, the name being typed.
+    in-out property <bool> local-new-folder;
+    in-out property <bool> server-new-folder;
 
     callback navigate(int, int);
     // A path typed into a pane's address bar.
     callback go-to(int, string);
     callback go-up(int);
+    // The › after crumb `index` of pane `side` (0 this device, 1 server): the folders there, as a menu opening at the
+    // window point x, y (under the ›).
+    callback crumb-menu(int, int, length, length);
     callback refresh(int);
     callback new-folder(int);
     callback filter-edited(int, string);

@@ -1,6 +1,7 @@
 // Row of every popup menu and select list. The fields after `head` are what a context menu adds; a plain menu or select
 // list leaves them empty and looks as it always did. `kbd` is the shortcut at the right edge ("Ctrl+W"), `note` dim text
-// before it (on a disabled row, why it is disabled), `submenu` an arrow that opens the row's child menu beside it.
+// before it (on a disabled row, why it is disabled), `submenu` an arrow that opens the row's child menu beside it, `tint`
+// the icon's colour where it is not the row's own (a folder's blue); transparent keeps the row's.
 export struct MenuRow {
     id: string,
     label: string,
@@ -14,6 +15,7 @@ export struct MenuRow {
     note: string,
     disabled: bool,
     submenu: bool,
+    tint: color,
 }
 
 // Top-left corner of a placed menu, in window coordinates.
@@ -41,8 +43,16 @@ export global Ov {
     in-out property <int> sub-parent: -1;
     in property <[MenuRow]> sub-menu;
     callback submenu-open(int);
+    // Timings Rust sets (src/overlay.rs): how long a closed dialog stays drawn while it fades out, and how long the
+    // pointer rests on a row before its child menu opens, or on another row before the open one closes.
+    in property <duration> modal-leave;
+    in property <duration> submenu-open-delay;
+    in property <duration> submenu-close-delay;
+    // The last input was a pointer press rather than a key (set from the window's events): a button a dialog focuses
+    // then shows no focus ring, as CSS :focus-visible decides.
+    in property <bool> pointer-input;
     // Keyboard position: the highlighted row of the menu (-1 none) and of the open child menu (-1: the keys are in the
-    // parent menu). pop-kb is set while the keys drive the highlight, which then shows a focus ring.
+    // parent menu). pop-kb is set while the keys drive the highlight.
     in-out property <int> pop-cur: -1;
     in-out property <int> sub-cur: -1;
     in-out property <bool> pop-kb;
@@ -153,6 +163,8 @@ export global Ov {
     in property <[MenuRow]> sel-options;
     // Option highlighted from the keyboard (-1 none).
     in-out property <int> sel-kc: -1;
+    // The list has its search field; a short list of fixed choices (as the boards draw a select) leaves it out.
+    in-out property <bool> sel-search: true;
     callback sel-filter(string);
     callback sel-pick(string, string);
 

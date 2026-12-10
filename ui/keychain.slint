@@ -1,7 +1,7 @@
 //! Private SSH keys: import, parse and use for authentication.
 import { Theme } from "theme.slint";
 import { Icon, IconSlot, Icons, IconButton, ScrollThumb } from "primitives.slint";
-import { Btn, Card, Note, Sw, Seg, Spinner, Tone, DialogFooter, FormLabel, SectionTitle, DrawerSlot, DrawerFooter, ListFilter, ListSort } from "controls.slint";
+import { Btn, Card, Note, Sw, Seg, Spinner, Tone, DialogFooter, FormLabel, SectionTitle, DrawerSlot, DrawerFooter, ListFilter, ListSort, Avatar, Badge } from "controls.slint";
 import { DialogInput } from "ssh-dialogs.slint";
 import { Ov } from "state.slint";
 
@@ -24,6 +24,8 @@ export global KeysBridge {
     callback sort-menu(length, length);
     // The paste shortcut named in the drop zone: "Ctrl+V" or "⌘V".
     in property <string> paste-hint: "Ctrl+V";
+    // A file from the system is held over the page: the drop zone shows that it takes the drop.
+    in-out property <bool> drop-over;
 
     // The key shown in the detail panel (-1 for none), its label field, public key line and the hosts using it.
     in property <int> selected: -1;
@@ -66,13 +68,11 @@ export global KeysBridge {
 }
 
 // The key tile of a row and of the drawer's header: the key glyph on the warn tint.
-component KeyTile inherits Rectangle {
-    in property <length> size: Theme.avatar-lg;
-    width: root.size;
-    height: root.size;
-    border-radius: Theme.radius-avatar-lg;
-    background: Theme.warn-tint;
-    Icon { source: Icons.key; width: root.size / 2; height: root.size / 2; tint: Theme.warn; }
+component KeyTile inherits Avatar {
+    size: Theme.avatar-lg;
+    fill: Theme.warn-tint;
+    ink: Theme.warn;
+    icon: Icons.key;
 }
 
 // One key row of the list card: tile, label with its type and use, the fingerprint (left out while the drawer is open)
@@ -123,21 +123,6 @@ component KeyListItem inherits Rectangle {
                 clicked => { root.menu(self.absolute-position.x, self.absolute-position.y + self.height); }
             }
         }
-    }
-}
-
-// A host using the key; click opens it on the Hosts page.
-component HostChip inherits Rectangle {
-    in property <string> text;
-    callback clicked;
-    width: t.preferred-width + 18px;
-    height: 22px;
-    border-radius: Theme.radius-pill;
-    background: Theme.accent-tint;
-    t := Text { x: 9px; text: root.text; color: Theme.accent; font-size: 12px; vertical-alignment: center; }
-    TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
     }
 }
 
@@ -252,7 +237,7 @@ component KeyDrawer inherits FocusScope {
                     spacing: 6px;
                     for host[i] in KeysBridge.sel-used: HorizontalLayout {
                         alignment: start;
-                        HostChip { text: host; clicked => { KeysBridge.open-host(i); } }
+                        Badge { host: true; text: host; clicked => { KeysBridge.open-host(i); } }
                     }
                 }
                 HorizontalLayout {

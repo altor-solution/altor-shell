@@ -297,6 +297,11 @@ pub fn on_unlocked(ctx: &Rc<AppCtx>) {
             }
         }
     });
+    // The screenshot harness shows auto-start rules as saved without dialling their hosts.
+    #[cfg(debug_assertions)]
+    if crate::screenshot_harness::active() {
+        starts.clear();
+    }
     for id in starts {
         // Only loopback rules reach here: nothing to confirm.
         start_now(ctx, &id);
@@ -323,6 +328,21 @@ pub fn status_text_for(_ctx: &Rc<AppCtx>, key: &ConnKey) -> Option<String> {
             ForwardKind::Dynamic => format!("D SOCKS5 {bind}:{}", s.bind_port),
         })
     })
+}
+
+/// Screenshot harness only: shows rule `id` running without dialling its host, so the page can show a state a real
+/// start would reach. A rule with no host stays as it is.
+#[cfg(debug_assertions)]
+pub fn set_running_for_harness(ctx: &Rc<AppCtx>, id: &str) {
+    let Some(rule) = Saved::read(ctx).and_then(|saved| saved.rule(id).cloned()) else { return };
+    let Some(host_id) = rule.host_id.clone() else { return };
+    let id: RuleId = id.to_owned();
+    let run = Run { host_id, label: rule.label.clone(), spec: spec_of(&id, &rule), status: RunStatus::Running };
+    with_page(|page| {
+        page.held.remove(&id);
+        page.runs.insert(id, run);
+    });
+    publish(ctx);
 }
 
 /// Picks up status changes from the runtime and retries starts that waited for it.

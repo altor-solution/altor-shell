@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Btn, Banner, Card, Note, Tone, ListFilter } from "controls.slint";
+import { Btn, Banner, Card, Note, Tone, ListFilter, Avatar } from "controls.slint";
 import { Icon, Icons, IconButton } from "primitives.slint";
 import { Ov } from "state.slint";
 
@@ -31,12 +31,12 @@ component KnownListItem inherits Rectangle {
         spacing: 14px;
         VerticalLayout {
             alignment: center;
-            Rectangle {
-                width: Theme.avatar-lg;
-                height: Theme.avatar-lg;
-                border-radius: Theme.radius-avatar-lg;
-                background: root.entry.hashed ? Theme.avatar-slate-bg : Theme.ok-tint;
-                Icon { source: root.entry.hashed ? Icons.hash : Icons.shield; width: 17px; height: 17px; tint: root.entry.hashed ? Theme.avatar-slate-fg : Theme.ok; }
+            Avatar {
+                size: Theme.avatar-lg;
+                fill: root.entry.hashed ? Theme.avatar-slate-bg : Theme.ok-tint;
+                ink: root.entry.hashed ? Theme.avatar-slate-fg : Theme.ok;
+                icon: root.entry.hashed ? Icons.hash : Icons.shield;
+                icon-size: 17px;
             }
         }
         VerticalLayout {

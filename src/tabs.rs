@@ -68,8 +68,8 @@ pub struct SshTab {
     pub target: Target,
     /// The host's name as the user knows it (the host typed into quick connect).
     pub label: String,
-    /// Letters and tint of the tab's badge (a saved host's system); the tint is the number `HostsStyle` in
-    /// `ui/hosts.slint` maps to a colour. Letters derived from `label`, slate, when `None`.
+    /// Letters and tint of the tab's badge (a saved host's system); the tint is the number `Tint` in
+    /// `ui/theme.slint` maps to a colour. Letters derived from `label`, slate, when `None`.
     pub avatar: Option<(String, i32)>,
     /// The host key's type as the status strip shows it ("ED25519"), once the host presented it.
     pub key_type: Option<String>,

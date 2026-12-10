@@ -652,6 +652,8 @@ fn rebuild(ctx: &Rc<AppCtx>) {
                 tint,
                 selected: picked.as_deref() == Some(h.id.as_str()),
                 has_tab: tabs > 0,
+                heading: false,
+                heading_label: "".into(),
             }
         })
         .collect();

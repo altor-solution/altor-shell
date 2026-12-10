@@ -11,6 +11,7 @@
 //! confirm and keeping it as a backup file.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -102,7 +103,7 @@ pub fn check_new_password(password: &str, confirm: &str) -> Result<(), &'static 
         return Err("Use at least 8 characters.");
     }
     if password != confirm {
-        return Err("The two passwords do not match.");
+        return Err("The two passwords don't match.");
     }
     Ok(())
 }
@@ -216,6 +217,15 @@ fn counts_text(store: &Store) -> String {
         })
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// Live items per kind (`KIND_*` → count) from the plaintext metadata, so also while locked; `None` without a vault
+/// database or when it cannot be read.
+#[allow(dead_code, reason = "read by the Backup dialogs and the sign-in mode switch warning")]
+pub(crate) fn live_counts() -> Option<BTreeMap<String, usize>> {
+    let gate = gate()?;
+    let store = gate.store.borrow();
+    store.as_ref()?.count_live_by_kind().ok()
 }
 
 fn unlock_error(e: &VaultError) -> String {
@@ -382,8 +392,12 @@ pub fn start(
         ui.global::<VaultUi>().set_error("No home directory: the vault cannot be stored.".into());
         return;
     };
+    // `ALTOR_NO_SEED=1` with the harness on: no demo vault, so an empty data directory launches as a first run.
+    #[cfg(debug_assertions)]
+    let no_seed = crate::screenshot_harness::active() && std::env::var_os("ALTOR_NO_SEED").is_some_and(|v| v == "1");
     #[cfg(debug_assertions)]
     if crate::screenshot_harness::active()
+        && !no_seed
         && let Err(e) = crate::screenshot_harness::seed(&db)
     {
         overlay::toast_error(&format!("Demo vault: {e}"));
@@ -409,15 +423,21 @@ pub fn start(
             ui.global::<VaultUi>().set_error(format!("Could not open the vault database: {e}").into());
         }
     }
-    // The demo vault opens by itself, unless the Unlock card is the screen asked for (shown filled in).
+    // The demo vault opens by itself, unless the Unlock card is the screen asked for (shown filled in) or there is no
+    // demo vault.
     #[cfg(debug_assertions)]
-    if crate::screenshot_harness::active() && ui.get_locked() {
+    if crate::screenshot_harness::active() && ui.get_locked() && !no_seed {
         let password = crate::screenshot_harness::PASSWORD;
         if crate::screenshot_harness::wants_locked() {
             ui.global::<VaultUi>().set_password(password.into());
         } else {
             submit_unlock(ui, Zeroizing::new(password.to_owned()), false);
         }
+    }
+    // The lock screen is up: a harness page that lives on it sets itself up now.
+    #[cfg(debug_assertions)]
+    if ui.get_locked() {
+        crate::screenshot_harness::show_locked_page(ui);
     }
 }
 
@@ -951,13 +971,13 @@ fn submit_setup(ui: &App, url: &str, token: Zeroizing<String>, password: Zeroizi
         return;
     }
     let problem = if url.is_empty() {
-        Some("Enter the server URL.".to_owned())
+        Some("Enter the server address.".to_owned())
     } else if let Err(e) = sync::validate_url(url) {
         Some(setup_error(&e))
     } else if token.is_empty() {
-        Some("Enter the access token.".to_owned())
+        Some("Paste the access token from the server.".to_owned())
     } else if password.is_empty() {
-        Some("Enter the master password of the vault on the server.".to_owned())
+        Some("Enter the vault master password.".to_owned())
     } else if gate.db.is_none() {
         Some("No home directory: the vault cannot be stored.".to_owned())
     } else {

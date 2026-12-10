@@ -15,7 +15,7 @@ use slint::winit_030::winit::keyboard::{Key, ModifiersState, NamedKey};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 
 use crate::app_ctx::AppCtx;
-use crate::{App, Ov, Page, files, keychain};
+use crate::{App, Ov, Page, backup_ui, files, keychain};
 use crate::tabs::Tabs;
 use crate::term_view::TermView;
 
@@ -23,7 +23,17 @@ use crate::term_view::TermView;
 pub fn install(ui: &App, ctx: Rc<AppCtx>, focused: Rc<Cell<bool>>) {
     let mods = Cell::new(ModifiersState::empty());
     let cursor = Cell::new(None::<(f32, f32)>);
+    let weak = ui.as_weak();
     ui.window().on_winit_window_event(move |window, event| {
+        // Which kind of input came last, for the focus ring a dialog's default button shows.
+        let pointer = match event {
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => Some(true),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => Some(false),
+            _ => None,
+        };
+        if let (Some(pointer), Some(ui)) = (pointer, weak.upgrade()) {
+            ui.global::<Ov>().set_pointer_input(pointer);
+        }
         // AppKit puts the traffic lights back at their own position whenever the window's size changes.
         #[cfg(target_os = "macos")]
         if matches!(event, WindowEvent::Resized(_)) {
@@ -55,7 +65,23 @@ pub fn install(ui: &App, ctx: Rc<AppCtx>, focused: Rc<Cell<bool>>) {
 
 /// Input meant for the Keychain page: a file dropped on the window, or Ctrl/Cmd+V while no dialog is open. True when
 /// the page took it; the clipboard text of a paste is only offered, so a paste meant for a text field goes on to it.
+/// Files held over the Keychain page light its drop zone instead of the Files view's; a file dropped while the Restore
+/// dialog waits for one is the backup to restore.
 fn page_input(event: &WindowEvent, mods: ModifiersState, ctx: &Rc<AppCtx>) -> bool {
+    match event {
+        WindowEvent::HoveredFile(path) if keychain_shown(ctx) => {
+            keychain::os_hover(ctx, Some(path));
+            return true;
+        }
+        // Leaving the window or dropping ends the hover wherever the drag went meanwhile.
+        WindowEvent::HoveredFileCancelled | WindowEvent::DroppedFile(_) => keychain::os_hover(ctx, None),
+        _ => {}
+    }
+    if let WindowEvent::DroppedFile(path) = event
+        && backup_ui::on_dropped_file(ctx, path)
+    {
+        return true;
+    }
     let is_paste = |e: &KeyEvent| {
         let command = if cfg!(target_os = "macos") { mods.super_key() } else { mods.control_key() };
         e.state == ElementState::Pressed

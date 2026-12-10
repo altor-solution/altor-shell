@@ -1,0 +1,491 @@
+//! The lock screen's bridge (`AuthBridge`): which mode and view each tab shows, and the work its buttons start.
+//!
+//! Local and token-synced vaults go through the real vault gate (`VaultUi`, `vault_ui`). Altor Cloud, restoring a
+//! backup into a new vault and the server check are seams whose bodies are not built yet: debug builds simulate them
+//! (`PREVIEW`), release builds answer that they are not available. Seams report back through `done` on the event loop.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use slint::ComponentHandle;
+use zeroize::Zeroizing;
+
+use crate::app_ctx::AppCtx;
+use crate::backup_ui::{NOT_BUILT, PREVIEW, file_name_of, finish, not_built};
+use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Prefs, ProbeKind, VaultUi, backup_ui, overlay};
+
+/// What the lock screen knows about the vault on this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceIdentity {
+    pub has_vault: bool,
+    pub mode: AuthModeRs,
+    pub title: String,
+    pub sub: String,
+}
+
+/// Mirrors the Slint `AuthMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuthModeRs {
+    Local,
+    SelfHosted,
+    Cloud,
+}
+
+#[allow(dead_code, reason = "read once Altor Cloud sign-in is built")]
+pub(crate) struct CloudSignIn {
+    pub email: String,
+    pub password: Zeroizing<String>,
+    pub secret_key: String,
+    pub server: String,
+    pub remember: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "`SignedIn` is answered once Altor Cloud sign-in is built")]
+pub(crate) enum CloudNext {
+    NeedsTotp { email: String },
+    SignedIn,
+}
+
+#[allow(dead_code, reason = "read once restoring into a new vault is built")]
+pub(crate) struct LocalRestore {
+    pub file: PathBuf,
+    pub backup_password: Zeroizing<String>,
+    /// `None`: the backup password becomes the vault's master password.
+    pub master: Option<Zeroizing<String>>,
+    pub remember: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    Reachable(String),
+    Unreachable(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AddDeviceLink {
+    pub email: String,
+    pub secret_key: String,
+}
+
+thread_local! {
+    /// The backup file the Local restore view picked.
+    static RESTORE_FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// Number of the latest server check; an older check's answer is dropped.
+    static PROBE_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The links the lock screen opens, by id.
+fn link_url(id: &str) -> Option<&'static str> {
+    match id {
+        "self-hosting-guide" => Some("https://github.com/altor-solution/altor-shell/blob/main/docs/server-setup.md"),
+        "sign-up" => Some("https://altor.dev/signup"),
+        _ => None,
+    }
+}
+
+fn status(busy: bool, error: &str) -> AuthStatus {
+    AuthStatus { busy, error: error.into() }
+}
+
+/// The status a finished seam leaves: idle, with its error if it failed.
+fn status_of<T>(result: &Result<T, String>) -> AuthStatus {
+    status(false, result.as_ref().err().map_or("", String::as_str))
+}
+
+fn to_slint(mode: AuthModeRs) -> AuthMode {
+    match mode {
+        AuthModeRs::Local => AuthMode::Local,
+        AuthModeRs::SelfHosted => AuthMode::SelfHosted,
+        AuthModeRs::Cloud => AuthMode::Cloud,
+    }
+}
+
+pub(crate) fn install(ctx: &Rc<AppCtx>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let b = ui.global::<AuthBridge>();
+
+    b.on_refresh_device({
+        let ctx = ctx.clone();
+        move || {
+            if let Some(ui) = ctx.app.upgrade() {
+                refresh_device(&ui);
+            }
+        }
+    });
+    b.on_unlock({
+        let ctx = ctx.clone();
+        move |mode, password, remember| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            if mode != AuthMode::Cloud {
+                ui.global::<VaultUi>().invoke_unlock(password, remember);
+                return;
+            }
+            ui.global::<AuthBridge>().set_cloud_unlock_status(status(true, ""));
+            cloud_unlock(&ui, Zeroizing::new(password.to_string()), remember, |ui, result| {
+                ui.global::<AuthBridge>().set_cloud_unlock_status(status_of(&result));
+            });
+        }
+    });
+    b.on_create_local({
+        let ctx = ctx.clone();
+        move |password, confirm, remember| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            if ui.global::<VaultUi>().get_creating() {
+                ui.global::<VaultUi>().invoke_create(password, confirm, remember);
+                return;
+            }
+            create_local_over_existing(&ui, |ui, result| {
+                if let Err(e) = result {
+                    ui.global::<VaultUi>().set_error(e.into());
+                }
+            });
+        }
+    });
+    b.on_connect_token({
+        let ctx = ctx.clone();
+        move |url, token, password, remember| {
+            if let Some(ui) = ctx.app.upgrade() {
+                ui.global::<VaultUi>().invoke_setup_submit(url, token, password, remember);
+            }
+        }
+    });
+    b.on_probe_server({
+        let ctx = ctx.clone();
+        move |url| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            let b = ui.global::<AuthBridge>();
+            let seq = PROBE_SEQ.with(|s| {
+                s.set(s.get() + 1);
+                s.get()
+            });
+            let url = url.trim().to_owned();
+            if url.is_empty() {
+                b.set_probe(ProbeKind::Idle);
+                b.set_probe_text("".into());
+                return;
+            }
+            b.set_probe(ProbeKind::Checking);
+            b.set_probe_text("Checking…".into());
+            probe_server(&ui, url, move |ui, probe| {
+                if PROBE_SEQ.with(Cell::get) != seq {
+                    return;
+                }
+                let b = ui.global::<AuthBridge>();
+                let (kind, text) = match probe {
+                    Probe::Reachable(text) => (ProbeKind::Ok, text),
+                    Probe::Unreachable(text) => (ProbeKind::Bad, text),
+                };
+                b.set_probe(kind);
+                b.set_probe_text(text.into());
+            });
+        }
+    });
+    b.on_cloud_sign_in({
+        let ctx = ctx.clone();
+        move |email, password, secret_key, server, remember| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            ui.global::<AuthBridge>().set_cloud_status(status(true, ""));
+            let req = CloudSignIn {
+                email: email.trim().to_lowercase(),
+                password: Zeroizing::new(password.to_string()),
+                secret_key: secret_key.to_string(),
+                server: server.trim().to_owned(),
+                remember,
+            };
+            cloud_sign_in(&ui, req, |ui, result| {
+                let b = ui.global::<AuthBridge>();
+                b.set_cloud_status(status_of(&result));
+                if let Ok(CloudNext::NeedsTotp { email }) = result {
+                    b.set_totp_email(email.into());
+                    b.set_totp_status(status(false, ""));
+                    b.set_totp_open(true);
+                }
+            });
+        }
+    });
+    b.on_cloud_totp({
+        let ctx = ctx.clone();
+        move |code| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            let b = ui.global::<AuthBridge>();
+            b.set_totp_status(status(true, ""));
+            cloud_verify_totp(&ui, b.get_totp_email().to_string(), code.to_string(), |ui, result| {
+                ui.global::<AuthBridge>().set_totp_status(status_of(&result));
+            });
+        }
+    });
+    b.on_paste_add_device_link({
+        let ctx = ctx.clone();
+        move || {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            let text = arboard::Clipboard::new().and_then(|mut cb| cb.get_text()).unwrap_or_default();
+            match read_add_device_link(&text) {
+                Some(link) => {
+                    let b = ui.global::<AuthBridge>();
+                    b.set_cloud_fill_email(link.email.into());
+                    b.set_cloud_fill_sk(format_secret_key(&link.secret_key).into());
+                    overlay::toast("Filled email and Secret Key from the add-device link", None);
+                }
+                None => overlay::toast_error(if PREVIEW { "That isn't an add-device link." } else { NOT_BUILT }),
+            }
+        }
+    });
+    b.on_use_recovery_code(|| {
+        if PREVIEW {
+            overlay::toast("Recovery code accepted in the real app (preview, nothing changed)", None);
+        } else {
+            overlay::toast_error(NOT_BUILT);
+        }
+    });
+    b.on_pick_restore_file({
+        let ctx = ctx.clone();
+        move || {
+            // The native dialog runs its own loop: nothing is borrowed while it is open.
+            let Some(path) = backup_ui::pick_backup_file() else { return };
+            let Some(ui) = ctx.app.upgrade() else { return };
+            ui.global::<AuthBridge>().set_restore_file_name(file_name_of(&path).into());
+            RESTORE_FILE.with(|f| *f.borrow_mut() = Some(path));
+        }
+    });
+    b.on_restore_local({
+        let ctx = ctx.clone();
+        move |backup_password, same, master, remember| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            let b = ui.global::<AuthBridge>();
+            let Some(file) = RESTORE_FILE.with(|f| f.borrow().clone()) else {
+                b.set_restore_status(status(false, "Choose a backup file."));
+                return;
+            };
+            b.set_restore_status(status(true, ""));
+            let req = LocalRestore {
+                file,
+                backup_password: Zeroizing::new(backup_password.to_string()),
+                master: (!same).then(|| Zeroizing::new(master.to_string())),
+                remember,
+            };
+            restore_into_new_vault(&ui, req, |ui, result| {
+                ui.global::<AuthBridge>().set_restore_status(status_of(&result));
+                if let Ok(items) = result {
+                    overlay::toast(&format!("Restored {items} items from the backup"), None);
+                }
+            });
+        }
+    });
+    b.on_export_first({
+        let ctx = ctx.clone();
+        move || backup_ui::open_export(&ctx, true)
+    });
+    b.on_open_link(|id| {
+        let result = link_url(id.as_str()).ok_or_else(|| format!("unknown link {id}")).and_then(crate::open_url);
+        if let Err(e) = result {
+            overlay::toast_error(&format!("Could not open the link: {e}"));
+        }
+    });
+    b.on_format_secret_key(|raw| format_secret_key(&raw).into());
+}
+
+/// Puts what this device holds on the lock screen: identity card, the tab shown and each tab's view.
+fn refresh_device(ui: &App) {
+    let has_vault = !ui.global::<VaultUi>().get_creating();
+    let id = device_identity(has_vault, &ui.global::<Prefs>().get_sync_url());
+    let view = |mode| if id.has_vault && id.mode == mode { AuthView::Unlock } else { AuthView::Setup };
+    let b = ui.global::<AuthBridge>();
+    b.set_device_has_vault(id.has_vault);
+    b.set_device_mode(to_slint(id.mode));
+    b.set_device_title(id.title.as_str().into());
+    b.set_device_sub(id.sub.as_str().into());
+    b.set_secret_key_found(PREVIEW);
+    b.set_mode(to_slint(id.mode));
+    b.set_local_view(view(AuthModeRs::Local));
+    b.set_self_view(view(AuthModeRs::SelfHosted));
+    b.set_cloud_view(view(AuthModeRs::Cloud));
+    b.set_totp_open(false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Seams
+
+/// Signs in to an Altor Cloud account.
+pub(crate) fn cloud_sign_in(ui: &App, req: CloudSignIn, done: impl FnOnce(&App, Result<CloudNext, String>) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(900), cloud_sign_in_with(PREVIEW, &req), done);
+}
+
+fn cloud_sign_in_with(preview: bool, req: &CloudSignIn) -> Result<CloudNext, String> {
+    if !preview {
+        return not_built();
+    }
+    if req.password.as_str() == "wrong" {
+        return Err("Email, master password or Secret Key doesn't match.".to_owned());
+    }
+    Ok(CloudNext::NeedsTotp { email: req.email.clone() })
+}
+
+/// Checks the two-step code of a sign-in.
+pub(crate) fn cloud_verify_totp(ui: &App, email: String, code: String, done: impl FnOnce(&App, Result<(), String>) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(800), cloud_verify_totp_with(PREVIEW, &email, &code), done);
+}
+
+fn cloud_verify_totp_with(preview: bool, _email: &str, code: &str) -> Result<(), String> {
+    if !preview {
+        return not_built();
+    }
+    if code == "000000" {
+        return Err("That code has expired. Try the next one.".to_owned());
+    }
+    Err("Altor Cloud is not connected yet (preview).".to_owned())
+}
+
+/// Unlocks the Altor Cloud vault this device holds.
+pub(crate) fn cloud_unlock(ui: &App, password: Zeroizing<String>, remember: bool, done: impl FnOnce(&App, Result<(), String>) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(700), cloud_unlock_with(PREVIEW, &password, remember), done);
+}
+
+fn cloud_unlock_with(preview: bool, password: &str, _remember: bool) -> Result<(), String> {
+    if !preview {
+        return not_built();
+    }
+    if password == "wrong" {
+        return Err("That password doesn't open this vault.".to_owned());
+    }
+    Err("Altor Cloud is not connected yet (preview).".to_owned())
+}
+
+/// Creates a new local vault while one already exists on this device: refused until replacing a vault is built here.
+pub(crate) fn create_local_over_existing(ui: &App, done: impl FnOnce(&App, Result<(), String>) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(900), create_local_over_existing_with(PREVIEW), done);
+}
+
+fn create_local_over_existing_with(preview: bool) -> Result<(), String> {
+    if !preview {
+        return not_built();
+    }
+    Err("Creating a second vault on this device is not built yet (preview).".to_owned())
+}
+
+/// Checks that `url` answers as an altor-server.
+pub(crate) fn probe_server(ui: &App, url: String, done: impl FnOnce(&App, Probe) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(650), probe_server_with(PREVIEW, &url), done);
+}
+
+fn probe_server_with(preview: bool, url: &str) -> Probe {
+    if !preview {
+        return Probe::Unreachable(NOT_BUILT.to_owned());
+    }
+    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or("");
+    let host = host.split(['/', ':']).next().unwrap_or("");
+    let tld = host.rsplit_once('.').map_or("", |(_, tld)| tld);
+    let plausible = !host.starts_with('.')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic());
+    if plausible {
+        Probe::Reachable("altor-server 0.3.1 · access-token mode · 38 ms".to_owned())
+    } else {
+        Probe::Unreachable("Can't reach this address".to_owned())
+    }
+}
+
+/// Restores a backup file into a new vault on this device; `Ok` carries the number of items restored.
+pub(crate) fn restore_into_new_vault(ui: &App, req: LocalRestore, done: impl FnOnce(&App, Result<usize, String>) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(1000), restore_into_new_vault_with(PREVIEW, &req), done);
+}
+
+fn restore_into_new_vault_with(preview: bool, req: &LocalRestore) -> Result<usize, String> {
+    if !preview {
+        return not_built();
+    }
+    if req.backup_password.as_str() == "wrong" {
+        return Err("Wrong backup password.".to_owned());
+    }
+    Err("Restoring a backup is not built yet (preview).".to_owned())
+}
+
+/// Reads an add-device link (copied on a signed-in device) from the clipboard text.
+pub(crate) fn read_add_device_link(text: &str) -> Option<AddDeviceLink> {
+    read_add_device_link_with(PREVIEW, text)
+}
+
+fn read_add_device_link_with(preview: bool, _text: &str) -> Option<AddDeviceLink> {
+    preview.then(|| AddDeviceLink {
+        email: "tu@altor.dev".to_owned(),
+        secret_key: "A17KQ2MX4HV9TPJ2WD8RNXZC3F6QHKMTBW7".to_owned(),
+    })
+}
+
+/// What the lock screen shows for this device: no vault (first run), a local vault, or a vault synced through the
+/// server at `sync_url` (named by its host).
+pub(crate) fn device_identity(has_vault: bool, sync_url: &str) -> DeviceIdentity {
+    if !has_vault {
+        return DeviceIdentity { has_vault, mode: AuthModeRs::Local, title: String::new(), sub: String::new() };
+    }
+    let url = sync_url.trim();
+    if url.is_empty() {
+        return DeviceIdentity {
+            has_vault,
+            mode: AuthModeRs::Local,
+            title: "Vault on this device".to_owned(),
+            sub: "Local only · not synced".to_owned(),
+        };
+    }
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = host.split('/').next().unwrap_or(host);
+    DeviceIdentity {
+        has_vault,
+        mode: AuthModeRs::SelfHosted,
+        title: host.to_owned(),
+        sub: "Self-hosted sync · token saved on this device".to_owned(),
+    }
+}
+
+/// Lengths of the Secret Key's groups: `A1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX-X`.
+const SECRET_KEY_GROUPS: [usize; 8] = [2, 6, 5, 5, 5, 5, 6, 1];
+
+/// Groups a typed or pasted Secret Key as it is displayed: letters and digits only, upper case, cut at 35.
+pub(crate) fn format_secret_key(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
+    let mut out = String::new();
+    let mut at = 0;
+    for len in SECRET_KEY_GROUPS {
+        if at >= chars.len() {
+            break;
+        }
+        if at > 0 {
+            out.push('-');
+        }
+        out.extend(&chars[at..chars.len().min(at + len)]);
+        at += len;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_builds_refuse_every_seam_that_is_not_built() {
+        let sign_in = CloudSignIn {
+            email: "tu@altor.dev".to_owned(),
+            password: Zeroizing::new("correct horse".to_owned()),
+            secret_key: String::new(),
+            server: "https://api-shell.altor.dev".to_owned(),
+            remember: false,
+        };
+        let restore = LocalRestore {
+            file: PathBuf::from("altor-backup.altorbackup"),
+            backup_password: Zeroizing::new("correct horse".to_owned()),
+            master: None,
+            remember: false,
+        };
+        assert_eq!(cloud_sign_in_with(false, &sign_in).unwrap_err(), NOT_BUILT);
+        assert_eq!(cloud_verify_totp_with(false, "tu@altor.dev", "123456").unwrap_err(), NOT_BUILT);
+        assert_eq!(cloud_unlock_with(false, "correct horse", false).unwrap_err(), NOT_BUILT);
+        assert_eq!(create_local_over_existing_with(false).unwrap_err(), NOT_BUILT);
+        assert_eq!(restore_into_new_vault_with(false, &restore).unwrap_err(), NOT_BUILT);
+        assert_eq!(probe_server_with(false, "https://sync.example.net"), Probe::Unreachable(NOT_BUILT.to_owned()));
+        assert_eq!(read_add_device_link_with(false, "anything"), None);
+    }
+}

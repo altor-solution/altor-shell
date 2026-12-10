@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Btn, Card, PulseDot, Tone, ToneColor, Seg, Note, Field, Sw, FormLabel, PickBox, SectionTitle, DrawerSlot, DrawerFooter, ListFilter, ListSort } from "controls.slint";
+import { Btn, Card, PulseDot, Tone, ToneColor, Seg, Note, Field, Sw, FormLabel, PickBox, SectionTitle, DrawerSlot, DrawerFooter, ListFilter, ListSort, Avatar } from "controls.slint";
 import { Icons, IconButton, ScrollThumb } from "primitives.slint";
 import { Ov } from "state.slint";
 
@@ -50,21 +50,14 @@ export global ForwardsBridge {
 }
 
 // The rule's type as a tile: its letter on the type's tint (L accent, R warn, D violet).
-component TypeTile inherits Rectangle {
+component TypeTile inherits Avatar {
     in property <string> kind;
-    in property <length> size: Theme.avatar-lg;
-    width: root.size;
-    height: root.size;
-    border-radius: Theme.radius-avatar-lg;
-    background: root.kind == "R" ? Theme.warn-tint : root.kind == "D" ? Theme.violet-tint : Theme.accent-tint;
-    Text {
-        text: root.kind;
-        color: root.kind == "R" ? Theme.warn : root.kind == "D" ? Theme.violet : Theme.accent;
-        font-size: root.size > 36px ? 15px : 13px;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
+    size: Theme.avatar-lg;
+    monogram: root.kind;
+    fill: root.kind == "R" ? Theme.warn-tint : root.kind == "D" ? Theme.violet-tint : Theme.accent-tint;
+    ink: root.kind == "R" ? Theme.warn : root.kind == "D" ? Theme.violet : Theme.accent;
+    font-size: root.size > 36px ? 15px : 13px;
+    font-weight: 700;
 }
 
 // One rule row of the list card, as a host row: the type tile with the status dot, the label with its host and state,

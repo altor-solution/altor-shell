@@ -218,8 +218,10 @@ pub mod font {
     pub const SM: f32 = MD - 2.0;
     pub const LG: f32 = MD + 2.0;
     pub const XL: f32 = MD + 6.0;
+    /// The name DirectWrite lists the variable Segoe UI under for body text: its system collection has no
+    /// "Segoe UI Variable" family, only the Text / Small / Display optical sizes.
     #[cfg(not(target_os = "macos"))]
-    pub const SANS: &str = "Segoe UI Variable";
+    pub const SANS: &str = "Segoe UI Variable Text";
     /// Empty: the system UI font.
     #[cfg(target_os = "macos")]
     pub const SANS: &str = "";
