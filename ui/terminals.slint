@@ -5,8 +5,11 @@ import { Tone } from "controls.slint";
 // kind: 0 group head, 1 terminal, 2 the line after a group's pinned terminals, 3 an empty group's drop zone.
 // id: the terminal (kind 1), else the custom group behind the row (-1 for none).
 // bucket: key of the group the row belongs to. icon-kind (heads): 0 none, 1 hash, 2 folder. tint -1: none.
-// count / folded (heads): terminals in the group, folded. drop-target (drop zone): the drag would land here.
-// edge: where the row's group stops showing; a folded group's body stays laid out and is clipped at this edge.
+// count (heads): terminals in the group. folded: the row's group is folded. drop-target (drop zone): the drag would
+// land here. edge: where the row's group stops showing; a folded group's body stays laid out and is clipped at this
+// edge. body-y: where the row's group body starts (under its head). folding: the rows last moved because a group
+// folded (they slide on the fold's curve) rather than by a reorder. settle (terminal): how long its drag ghost stays,
+// settling onto the row, after it was dropped; 0 otherwise. leaving (terminal): closed, sliding out.
 export struct TermRow {
     kind: int,
     id: int,
@@ -27,6 +30,10 @@ export struct TermRow {
     y: length,
     h: length,
     edge: length,
+    body-y: length,
+    folding: bool,
+    settle: duration,
+    leaving: bool,
 }
 
 export global Terms {
