@@ -1,6 +1,7 @@
-import { Theme } from "theme.slint";
-import { Btn, PulseDot, Seg, Tone, ToneColor } from "controls.slint";
-import { IconButton, Icons } from "primitives.slint";
+import { Theme, Ease, Tint } from "theme.slint";
+import { Avatar, Btn, PulseDot, Seg, Tone, ToneColor } from "controls.slint";
+import { IconButton, IconSlot, Icons } from "primitives.slint";
+import { Terms } from "terminals.slint";
 
 
 // What the shown tab's connection looks like; Rust sets it every frame.
@@ -71,6 +72,10 @@ export component TerminalSurface inherits Rectangle {
     }
 
     property <float> scale: 1px / 1phx;
+    // A connection is being made (not a lost one coming back): the terminal waits under a cover that fades away.
+    property <bool> connecting: TermLink.tone == Tone.warn && TermLink.notice == "";
+    property <float> conn-opacity: root.connecting ? 1 : 0;
+    animate conn-opacity { duration: Theme.d-conn; easing: Ease.css; }
 
     clip: true;
     background: Theme.code-bg;
@@ -141,6 +146,43 @@ export component TerminalSurface inherits Rectangle {
                 root.ime-preedit(self.preedit-text);
             }
         }
+        // The cover while connecting: the terminal ground, a turning ring and where it connects to.
+        if root.conn-opacity > 0: Rectangle {
+            background: Theme.code-bg;
+            opacity: root.conn-opacity;
+            TouchArea { }
+            VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 14px;
+                        border-width: 2.5px;
+                        border-color: Theme.accent.with-alpha(0.2);
+                        Path {
+                            width: parent.width;
+                            height: parent.height;
+                            viewbox-width: 28;
+                            viewbox-height: 28;
+                            commands: "M 4.985 4.985 A 12.75 12.75 0 0 1 23.015 4.985";
+                            stroke: Theme.accent;
+                            stroke-width: 2.5px;
+                            transform-rotation: Theme.reduced-motion || Theme.still ? 0deg : mod(Theme.clock / 1ms, 800) * 0.45deg;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    Text { text: "Connecting to "; color: Theme.muted; font-size: Theme.font-md; vertical-alignment: center; }
+                    for row in Terms.rows: HorizontalLayout {
+                        if row.kind == 1 && row.active: Text { text: row.sub; color: Theme.bucket; font-family: Theme.mono; font-size: Theme.font-mono; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
         // Over the top of the terminal while its connection is down.
         if TermLink.notice != "": Rectangle {
             x: 0px;
@@ -186,7 +228,24 @@ export component TerminalSurface inherits Rectangle {
     init => { root.resized(self.width, self.height, root.scale); }
 }
 
-// The strip under the terminal: where it runs, its size, and what the input method is doing. Rust sets every value.
+// A key cap: 11 px text on a faint chip, 3 / 6 px padding.
+export component KeyCap inherits Rectangle {
+    in property <string> text;
+    width: cap.preferred-width + 12px;
+    height: 17px;
+    border-radius: Theme.radius-kbd;
+    background: Theme.keycap;
+    cap := Text {
+        text: root.text;
+        color: Theme.muted;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// The strip under the terminal: how it is connected, its type and size, the forwards on its connection, and what the
+// pointer does (or what the input method is doing). Rust sets every value.
 export component TermStatusBar inherits Rectangle {
     in property <string> endpoint;
     in property <string> size;
@@ -196,32 +255,34 @@ export component TermStatusBar inherits Rectangle {
     in property <bool> composing;
     in property <string> hint;
     height: Theme.terminal-status-height;
-    // Chrome, not terminal ground: the bar sits on the page like the header above the terminal.
-    background: transparent;
+    background: Theme.status-bar-bg;
     Rectangle { y: 0px; height: 1px; background: Theme.line; }
     HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 16px;
+        padding-left: 14px;
+        padding-right: 14px;
         spacing: 16px;
         HorizontalLayout {
             spacing: 6px;
             horizontal-stretch: 0;
-            Rectangle {
-                width: 6px;
-                Rectangle { y: (parent.height - self.height) / 2; height: 6px; border-radius: 3px; background: ToneColor.dot(TermLink.tone); }
-            }
-            Text { text: root.endpoint; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
+            IconSlot { source: TermLink.files-capable ? Icons.key : Icons.termsq; size: 13px; tint: Theme.dim; }
+            Text { text: root.endpoint; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; overflow: elide; }
         }
-        Text { text: root.size; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; horizontal-stretch: 0; }
-        if root.forward != "": Text { text: root.forward; color: Theme.violet; font-size: 11.5px; vertical-alignment: center; }
+        Text { text: root.size; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; horizontal-stretch: 0; }
+        if root.forward != "": HorizontalLayout {
+            spacing: 6px;
+            horizontal-stretch: 0;
+            IconSlot { source: Icons.forward; size: 13px; tint: Theme.dim; }
+            Text { text: root.forward; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
+        }
         Rectangle { horizontal-stretch: 1; }
-        if root.composing: Text { text: "IME · composing"; color: Theme.warn; font-size: 11.5px; vertical-alignment: center; }
-        if root.hint != "": Text { text: root.hint; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
+        if root.composing: Text { text: "IME · composing"; color: Theme.warn; font-size: Theme.font-sm; vertical-alignment: center; }
+        if root.hint != "": Text { text: root.hint; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
     }
 }
 
-// The bar over the terminal: the tab's name and how its connection is doing, with the actions that apply to it. Rust sets
-// every value through TermLink.
+// The bar over the terminal: the tab's avatar, name and how its connection is doing, then the Terminal | Files switch
+// and its key, Reconnect and the tab's menu. Rust sets every value through TermLink; the avatar is the open terminal's
+// row in the sidebar's list.
 export component TermHeader inherits Rectangle {
     // The more button was pressed at this window point.
     callback more(length, length);
@@ -234,64 +295,81 @@ export component TermHeader inherits Rectangle {
     background: transparent;
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
     HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 12px;
-        spacing: 10px;
+        padding-left: 16px;
+        padding-right: 10px;
+        spacing: 12px;
         Rectangle {
-            width: 7px;
-            PulseDot { tone: ToneColor.dot(TermLink.tone); pulse: TermLink.tone == Tone.warn; y: (parent.height - self.height) / 2; }
+            width: 30px;
+            for row in Terms.rows: Rectangle {
+                if row.kind == 1 && row.active && !row.leaving: Avatar {
+                    y: (parent.height - self.height) / 2;
+                    size: 30px;
+                    radius: row.local ? 7px : Theme.radius-avatar-lg;
+                    monogram: row.monogram;
+                    fill: row.local ? Theme.accent.with-alpha(0.13) : Tint.avatar-bg(row.tint);
+                    ink: row.local ? Theme.avatar-accent-fg : Tint.avatar-fg(row.tint);
+                    font-size: 11px;
+                    font-weight: row.local ? 700 : 600;
+                }
+            }
         }
-        Text {
-            text: TermLink.title;
-            color: Theme.text;
-            font-size: Theme.font-md;
-            font-weight: 600;
-            vertical-alignment: center;
-            overflow: elide;
-            horizontal-stretch: 0;
-            accessible-role: text;
-        }
-        Text {
-            text: TermLink.state;
-            color: TermLink.tone == Tone.warn ? Theme.warn : Theme.dim;
-            font-size: Theme.font-sm;
-            vertical-alignment: center;
-            overflow: elide;
+        VerticalLayout {
+            alignment: center;
             horizontal-stretch: 1;
-        }
-        if TermLink.files-capable: Text {
-            text: "Ctrl+Shift+F switches view";
-            color: Theme.dim;
-            font-size: Theme.font-sm;
-            vertical-alignment: center;
-            horizontal-stretch: 0;
+            Text {
+                height: 20.3px;
+                text: TermLink.title;
+                color: Theme.text;
+                font-size: Theme.font-base;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: text;
+            }
+            Text {
+                height: 17.39px;
+                text: TermLink.state;
+                // A connected SSH tab's line is in the ok tone, as the board's "Connected".
+                color: TermLink.tone == Tone.warn ? Theme.warn : TermLink.files-capable && TermLink.tone == Tone.ok ? Theme.ok : Theme.muted;
+                font-size: Theme.font-sm;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
         if TermLink.files-capable: Rectangle {
             width: view-seg.preferred-width;
             view-seg := Seg {
                 y: (parent.height - self.height) / 2;
-                compact: true;
                 items: ["Terminal", "Files"];
-                icons: [Icons.terminal, Icons.folder];
+                icons: [Icons.cmd, Icons.folder];
                 current <=> root.view-index;
                 selected(i) => { TermLink.set-files(i == 1); }
             }
         }
-        if TermLink.can-reconnect: Rectangle {
-            width: 28px;
+        if TermLink.files-capable: Rectangle {
+            width: 6px + view-key.width;
+            view-key := KeyCap {
+                x: 6px;
+                y: (parent.height - self.height) / 2;
+                text: "Ctrl+Shift+F";
+            }
+        }
+        Rectangle {
+            width: Theme.icon-btn;
             IconButton {
                 y: (parent.height - self.height) / 2;
                 icon: Icons.retry;
                 accessible-role: button;
                 accessible-label: "Reconnect";
-                clicked => { TermLink.reconnect(); }
+                clicked => { if TermLink.can-reconnect { TermLink.reconnect(); } }
             }
         }
         Rectangle {
-            width: 28px;
+            width: Theme.icon-btn;
             more-btn := IconButton {
                 y: (parent.height - self.height) / 2;
                 icon: Icons.more;
+                icon-size: 16px;
                 accessible-role: button;
                 accessible-label: "Tab actions";
                 clicked => { root.more(self.absolute-position.x, self.absolute-position.y + self.height); }
