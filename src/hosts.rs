@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use altor_shell_core::ssh::{ConnKey, HostId, OsId, Target, parse_quick_connect};
-use altor_shell_core::vault::{AuthMethod, Group, Host, Item, ItemData, VaultError};
+use altor_shell_core::vault::{AuthMethod, Group, Host, Item, ItemData, UnlockedVault, VaultError};
 use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
 use zeroize::Zeroizing;
 
@@ -151,20 +151,6 @@ pub(crate) fn os_name(os: &str) -> String {
         // Any other os-release id, as detected.
         _ => os.to_string(),
     }
-}
-
-/// The editor header's sub-line after the status: the system and the open sessions, each left out when unknown or
-/// none.
-fn editor_detail(os: &str, sessions: usize) -> String {
-    let mut parts = Vec::new();
-    let name = os_name(os);
-    if !name.is_empty() {
-        parts.push(name);
-    }
-    if sessions > 0 {
-        parts.push(format!("{sessions} session{}", if sessions == 1 { "" } else { "s" }));
-    }
-    parts.join(" · ")
 }
 
 /// A host's tab state as the editor header words it.
@@ -570,7 +556,7 @@ fn rebuild(ctx: &Rc<AppCtx>) {
             bridge.set_ed_tint(tint);
             bridge.set_ed_status(tone);
             bridge.set_ed_status_text(text.into());
-            bridge.set_ed_detail(editor_detail(&h.os, tab_count.get(h.id.as_str()).copied().unwrap_or(0)).into());
+            bridge.set_ed_detail(os_name(&h.os).into());
         }
         let group_tint = editor_group.as_deref().and_then(|g| groups.iter().position(|x| x.id == g)).map_or(-1, |i| tint_of[&i] as i32);
         bridge.set_ed_group_tint(group_tint);
@@ -699,6 +685,7 @@ fn open_editor_new(ctx: &Rc<AppCtx>, group: Option<String>) {
         s.editor_key = None;
     });
     let b = ui.global::<HostsBridge>();
+    b.set_ed_id("".into());
     b.set_ed_new(true);
     b.set_ed_label("".into());
     b.set_ed_address("".into());
@@ -723,13 +710,9 @@ fn open_editor(ctx: &Rc<AppCtx>, id: &str) {
         let Ok(guard) = ctx.vault.try_borrow() else { return };
         let Some(vault) = guard.as_ref() else { return };
         let Some(Item { data: ItemData::Host(h), .. }) = vault.get(id).ok().flatten() else { return };
-        // Same "label · TYPE" form the key picker writes.
         let key_name = match h.key_id.as_deref() {
             None => "No key selected".to_string(),
-            Some(k) => keychain::key_options(ctx)
-                .into_iter()
-                .find(|(id, _)| id.as_str() == k)
-                .map_or_else(|| "Key missing".to_string(), |(_, label)| label),
+            Some(k) => key_label(vault, k),
         };
         (h.clone(), key_name)
     };
@@ -740,6 +723,7 @@ fn open_editor(ctx: &Rc<AppCtx>, id: &str) {
         s.editor_key = h.key_id.clone();
     });
     let b = ui.global::<HostsBridge>();
+    b.set_ed_id(id.into());
     b.set_ed_new(false);
     b.set_ed_label(h.label.as_str().into());
     b.set_ed_address(h.address.as_str().into());
@@ -1080,7 +1064,7 @@ fn host_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
         move_row,
         MenuItem::separator(),
         MenuItem::new(HOST_COPY_ADDRESS, "Copy address").icon(icons.get_clipboard()),
-        MenuItem::new(MENU_COPY, "Copy SSH command").icon(icons.get_terminal()).note(&command_note),
+        MenuItem::new(MENU_COPY, "Copy SSH command").icon(icons.get_cmd()).note(&command_note),
         MenuItem::separator(),
         MenuItem::new(MENU_DELETE, "Delete host…").icon(icons.get_trash()).danger(),
     ];
@@ -1238,6 +1222,27 @@ fn pick_group_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
     });
 }
 
+/// The label of key `id` as the editor's key box shows it.
+fn key_label(vault: &UnlockedVault, id: &str) -> String {
+    match vault.get(id).ok().flatten() {
+        Some(Item { data: ItemData::Key(k), .. }) => k.label.clone(),
+        _ => "Key missing".to_string(),
+    }
+}
+
+/// Puts the public half of the key chosen in the editor on the clipboard.
+fn copy_editor_public_key(ctx: &AppCtx) {
+    let Some(key) = with_state(|s| s.editor_key.clone()) else { return overlay::toast_error("Choose a key first.") };
+    let public = ctx.vault.try_borrow().ok().and_then(|g| match g.as_ref()?.get(&key).ok().flatten() {
+        Some(Item { data: ItemData::Key(k), .. }) => Some(k.public.clone()),
+        _ => None,
+    });
+    match public {
+        Some(public) => overlay::copy_text(&public, "Public key copied"),
+        None => overlay::toast_error("The key is no longer in the keychain."),
+    }
+}
+
 /// Menu row id when the keychain holds no key.
 const NO_KEYS: &str = "-";
 
@@ -1256,7 +1261,7 @@ fn pick_key_menu(ctx: &Rc<AppCtx>, x: f32, y: f32, w: f32) {
             if id == NO_KEYS {
                 return;
             }
-            let name = keychain::key_options(&ctx).into_iter().find(|(k, _)| *k == id).map(|(_, label)| label);
+            let name = ctx.vault.try_borrow().ok().and_then(|g| g.as_ref().map(|v| key_label(v, &id)));
             if let Some(ui) = ctx.app.upgrade() {
                 ui.global::<HostsBridge>().set_ed_key_name(name.unwrap_or_else(|| "Key missing".into()).into());
             }
@@ -1291,7 +1296,7 @@ fn group_menu(ctx: &Rc<AppCtx>, id: &str, x: f32, y: f32) {
         MenuItem::new(GROUP_NEW_HOST, "New host in group").icon(icons.get_plus()),
         MenuItem::new(GROUP_NEW_SUB, "New subgroup").icon(icons.get_stack()),
         MenuItem::separator(),
-        MenuItem::new(GROUP_RENAME, "Rename").icon(icons.get_rename()),
+        MenuItem::new(GROUP_RENAME, "Rename").icon(icons.get_edit()),
         move_row,
         MenuItem::separator(),
         MenuItem::new(GROUP_DELETE, "Delete group…").icon(icons.get_trash()).danger().note(&group_delete_note(hosts, subgroups)),
@@ -1591,6 +1596,10 @@ pub fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move |x, y, w| pick_group_menu(&ctx, x, y, w)
     });
+    b.on_ed_copy_public_key({
+        let ctx = ctx.clone();
+        move || copy_editor_public_key(&ctx)
+    });
     b.on_ed_pick_key({
         let ctx = ctx.clone();
         move |x, y, w| pick_key_menu(&ctx, x, y, w)
@@ -1817,11 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn editor_sub_line_leaves_out_what_is_not_known() {
-        assert_eq!(editor_detail("debian", 1), "Debian · 1 session");
-        assert_eq!(editor_detail("", 3), "3 sessions");
-        assert_eq!(editor_detail("opensuse-leap", 0), "opensuse-leap");
-        assert_eq!(editor_detail("", 0), "");
+    fn editor_header_words_the_tab_state() {
         assert_eq!(editor_status(Some(Status::Running)), (Tone::Ok, "Connected"));
         assert_eq!(editor_status(None), (Tone::Neutral, "Not connected"));
     }

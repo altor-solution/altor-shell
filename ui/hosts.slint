@@ -1,6 +1,6 @@
 import { Theme, Tint, Ease } from "theme.slint";
 import { Icon, IconSlot, Icons, IconButton, ScrollThumb } from "primitives.slint";
-import { Btn, Field, Seg, Sw, Note, DialogFooter, Tone, ToneColor, FormLabel, PickBox, SectionTitle, DrawerSlot, Avatar, NavRow, NavIndicator, DragGhost, Badge, PageHeader } from "controls.slint";
+import { Btn, Field, Seg, Sw, Note, DialogFooter, Tone, ToneColor, PickBox, SectionTitle, DrawerSlot, DrawerFooter, Avatar, NavRow, NavIndicator, DragGhost, Badge, PageHeader } from "controls.slint";
 import { Ov } from "state.slint";
 
 // One row of the Hosts page's group column. `kind`: 0 every host, 1 a group, 2 the hosts without a group; `depth` is a
@@ -64,8 +64,9 @@ export global HostsBridge {
     // The ⋯ menu of the page header: New host and New group, opened with (x, y) as its top-right corner.
     callback new-host-menu(length, length);
 
-    // Host editor.
+    // Host editor; `ed-id` is the host it shows ("" for a new one).
     in-out property <bool> ed-open;
+    in property <string> ed-id;
     in property <bool> ed-new;
     in-out property <string> ed-label;
     in-out property <string> ed-address;
@@ -104,6 +105,8 @@ export global HostsBridge {
     callback ed-target-paste(int, string) -> bool;
     callback ed-pick-group(length, length, length);
     callback ed-pick-key(length, length, length);
+    // The key callout's "Copy public key": the chosen key's public half to the clipboard.
+    callback ed-copy-public-key();
 
     // Group dialog (Ov.modal "hosts").
     in property <bool> gd-editing;
@@ -118,28 +121,38 @@ export global HostsBridge {
     callback gd-open-parents(length, length, length);
 }
 
-// One part of the SSH target: a box with the input's bottom stroke, turning accent and 2px while it has focus.
+// One part of the SSH target: the input box, its bottom stroke turning accent and 2 px while it has focus.
 component TargetBox inherits Rectangle {
     in property <bool> focused;
-    height: Theme.control-height;
-    border-radius: Theme.radius-input;
-    background: focused ? Theme.input-focus : Theme.input;
-    border-width: 1px;
-    border-color: Theme.input-border;
-    clip: true;
+    height: Theme.input-height;
+    // The fill and the bottom stroke, cut to the corners; the edge goes over them.
     Rectangle {
-        y: parent.height - self.height;
-        height: root.focused ? 2px : 1px;
-        background: root.focused ? Theme.accent : Theme.input-stroke;
+        border-radius: Theme.radius-input;
+        background: root.focused ? Theme.input-focus : Theme.input;
+        clip: true;
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: root.focused ? Theme.accent : Theme.input-stroke-line;
+        }
+        if root.focused: Rectangle { y: parent.height - 2px; height: 1px; background: Theme.accent; }
     }
-    @children
+    Rectangle {
+        border-radius: Theme.radius-input;
+        border-width: 1px;
+        border-color: Theme.input-border;
+    }
+    Rectangle {
+        clip: true;
+        @children
+    }
 }
 
-// User, host and port as three boxes. Typing "@" in the user box moves on to the host, ":" in the host box to the port
-// (unless the host is a bracketed IPv6 address still being typed); a whole "user@host:port" pasted into any box is
-// split by Rust. The address text is mono, regular weight.
+// User, host and port as three boxes with "@" and ":" between them. Typing "@" in the user box moves on to the host,
+// ":" in the host box to the port (unless the host is a bracketed IPv6 address still being typed); a whole
+// "user@host:port" pasted into any box is split by Rust. The address text is mono, regular weight.
 component SshTarget inherits HorizontalLayout {
-    spacing: 8px;
+    spacing: 4px;
     TargetBox {
         width: 96px;
         focused: user.has-focus;
@@ -154,13 +167,13 @@ component SshTarget inherits HorizontalLayout {
                 return reject;
             }
             user := TextInput {
-                x: 10px;
-                width: parent.width - 20px;
+                x: 12px;
+                width: parent.width - 24px;
                 height: parent.height;
                 vertical-alignment: center;
                 single-line: true;
                 color: Theme.text;
-                font-size: 12.5px;
+                font-size: Theme.font-md;
                 font-family: Theme.mono;
                 selection-background-color: Theme.selection;
                 accessible-label: "User";
@@ -171,9 +184,10 @@ component SshTarget inherits HorizontalLayout {
                     }
                 }
             }
-            if user.text == "": Text { x: 10px; text: "user"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+            if user.text == "": Text { x: 12px; text: "user"; color: Theme.faint; font-family: Theme.mono; font-size: Theme.font-md; vertical-alignment: center; }
         }
     }
+    Text { width: 14px; text: "@"; color: Theme.dim; font-family: Theme.mono; font-size: Theme.font-md; horizontal-alignment: center; vertical-alignment: center; }
     TargetBox {
         horizontal-stretch: 1;
         focused: host.has-focus;
@@ -188,13 +202,13 @@ component SshTarget inherits HorizontalLayout {
                 return reject;
             }
             host := TextInput {
-                x: 10px;
-                width: parent.width - 20px;
+                x: 12px;
+                width: parent.width - 24px;
                 height: parent.height;
                 vertical-alignment: center;
                 single-line: true;
                 color: Theme.text;
-                font-size: 12.5px;
+                font-size: Theme.font-md;
                 font-family: Theme.mono;
                 selection-background-color: Theme.selection;
                 accessible-label: "Host";
@@ -205,9 +219,10 @@ component SshTarget inherits HorizontalLayout {
                     }
                 }
             }
-            if host.text == "": Text { x: 10px; text: "hostname or IP"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+            if host.text == "": Text { x: 12px; text: "host or IP"; color: Theme.faint; font-family: Theme.mono; font-size: Theme.font-md; vertical-alignment: center; }
         }
     }
+    Text { width: 10px; text: ":"; color: Theme.dim; font-family: Theme.mono; font-size: Theme.font-md; horizontal-alignment: center; vertical-alignment: center; }
     TargetBox {
         width: 64px;
         focused: port.has-focus;
@@ -215,13 +230,13 @@ component SshTarget inherits HorizontalLayout {
             focus-on-click: false;
             focus-on-tab-navigation: false;
             port := TextInput {
-                x: 10px;
-                width: parent.width - 20px;
+                x: 12px;
+                width: parent.width - 24px;
                 height: parent.height;
                 vertical-alignment: center;
                 single-line: true;
                 color: Theme.text;
-                font-size: 12.5px;
+                font-size: Theme.font-md;
                 font-family: Theme.mono;
                 selection-background-color: Theme.selection;
                 accessible-label: "Port";
@@ -232,13 +247,80 @@ component SshTarget inherits HorizontalLayout {
                     }
                 }
             }
-            if port.text == "": Text { x: 10px; text: "22"; color: Theme.faint; font-family: Theme.mono; font-size: 12.5px; vertical-alignment: center; }
+            if port.text == "": Text { x: 12px; text: "22"; color: Theme.faint; font-family: Theme.mono; font-size: Theme.font-md; vertical-alignment: center; }
+        }
+    }
+}
+
+// A drawer select: an optional icon, the value and a chevron in the 34 px box; `open` gets its window rect.
+component DrawerSelect inherits Rectangle {
+    in property <string> value;
+    in property <image> icon;
+    in property <color> icon-tint: Theme.dim;
+    callback open(length, length, length);
+    height: Theme.input-height;
+    border-radius: Theme.radius-btn;
+    background: ta.has-hover ? Theme.select-hover : Theme.select-bg;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
+    border-width: 1px;
+    border-color: Theme.select-border;
+    // The lighter top edge, drawn over the border.
+    Rectangle {
+        clip: true;
+        border-radius: root.border-radius;
+        Rectangle { y: 0px; height: 1px; background: Theme.select-top; }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 11px;
+        spacing: 8px;
+        if root.icon.width > 0: VerticalLayout { alignment: center; Icon { source: root.icon; width: 14px; height: 14px; tint: root.icon-tint; } }
+        Text { horizontal-stretch: 1; text: root.value; color: Theme.text; font-size: Theme.font-base; vertical-alignment: center; overflow: elide; }
+        VerticalLayout { alignment: center; Icon { source: Icons.chevron-down; width: 14px; height: 14px; tint: Theme.muted; } }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.open(root.absolute-position.x, root.absolute-position.y + root.height, root.width); }
+    }
+}
+
+// A drawer field: its 13 px label over the control (the children), 7 px apart.
+component DrawerField inherits VerticalLayout {
+    in property <string> label;
+    spacing: 7px;
+    // The board's line is 18.84 px; Chrome paints the control under it on the next whole pixel, as 19 does.
+    Text { height: 19px; text: root.label; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+    @children
+}
+
+// A quiet hint box: an info glyph and the text (the children), 12.5 px lines 18.75 high.
+component InfoCallout inherits Rectangle {
+    border-radius: 7px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.line;
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        padding-top: 11px;
+        padding-bottom: 11px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 1.875px;
+            Icon { source: Icons.info; width: 15px; height: 15px; tint: Theme.text-secondary; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            @children
         }
     }
 }
 
 // Right-hand host editor, a column beside the list. Esc closes it (or the menu it opened), Ctrl/Cmd+S saves.
 component HostDrawer inherits FocusScope {
+    // The fields went back to the saved host: the drawer comes in again, as for another host.
+    callback discarded();
     init => { self.focus(); }
     capture-key-pressed(e) => {
         if e.text == Key.Escape {
@@ -261,15 +343,15 @@ component HostDrawer inherits FocusScope {
         }
         return reject;
     }
-    Rectangle { background: Theme.drawer-bg; }
-    Rectangle { x: 0px; width: 1px; background: Theme.line; }
     VerticalLayout {
         // Header.
         HorizontalLayout {
-            padding-left: 20px;
+            // The board's 20 + 42 + 16.
+            height: 78px;
+            padding-left: 22px;
             padding-right: 16px;
             padding-top: 20px;
-            padding-bottom: 18px;
+            padding-bottom: 16px;
             spacing: 12px;
             VerticalLayout {
                 alignment: center;
@@ -287,184 +369,222 @@ component HostDrawer inherits FocusScope {
             }
             VerticalLayout {
                 alignment: center;
-                spacing: 2px;
                 horizontal-stretch: 1;
                 Text {
+                    height: 22px;
                     text: HostsBridge.ed-new ? "New host" : HostsBridge.ed-label != "" ? HostsBridge.ed-label : HostsBridge.ed-address;
                     color: Theme.text;
-                    font-size: 16px;
+                    font-size: Theme.font-lg;
                     font-weight: 600;
+                    vertical-alignment: center;
                     overflow: elide;
                 }
-                if HostsBridge.ed-new: Text { text: "OS icon is detected on first connect"; color: Theme.muted; font-size: 12px; overflow: elide; }
-                if !HostsBridge.ed-new: HorizontalLayout {
-                    spacing: 6px;
+                HorizontalLayout {
+                    height: 17.39px;
                     alignment: start;
-                    Rectangle {
-                        width: 7px;
-                        Rectangle {
-                            y: (parent.height - self.height) / 2;
-                            width: 7px;
-                            height: 7px;
-                            border-radius: 3.5px;
-                            background: ToneColor.dot(HostsBridge.ed-status);
-                        }
+                    if HostsBridge.ed-new: Text { text: "Not saved yet"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                    // The tab state, in its tone while it is worth noticing; then the system.
+                    if !HostsBridge.ed-new: Text {
+                        text: HostsBridge.ed-status == Tone.ok ? "\u{25cf} " + HostsBridge.ed-status-text : HostsBridge.ed-status-text;
+                        color: HostsBridge.ed-status == Tone.neutral ? Theme.muted : ToneColor.ink(HostsBridge.ed-status);
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
                     }
-                    Text {
-                        text: HostsBridge.ed-detail != "" ? HostsBridge.ed-status-text + " · " + HostsBridge.ed-detail : HostsBridge.ed-status-text;
+                    if !HostsBridge.ed-new && HostsBridge.ed-detail != "": Text {
+                        text: "\u{a0}· " + HostsBridge.ed-detail;
                         color: Theme.muted;
-                        font-size: 12px;
+                        font-size: Theme.font-sm;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
             }
-            if !HostsBridge.ed-new: IconButton {
-                icon: Icons.more;
-                clicked => { HostsBridge.ed-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+            if !HostsBridge.ed-new: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.more;
+                    icon-size: 16px;
+                    accessible-role: button;
+                    accessible-label: "More";
+                    clicked => { HostsBridge.ed-menu(self.absolute-position.x + self.width, self.absolute-position.y + self.height); }
+                }
             }
-            IconButton {
-                icon: Icons.close;
-                clicked => { HostsBridge.ed-close(); }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.close;
+                    icon-size: 16px;
+                    accessible-role: button;
+                    accessible-label: "Close";
+                    clicked => { HostsBridge.ed-close(); }
+                }
             }
         }
         // Body: scrolls when the window is short; the footer stays.
         fl := Flickable {
             vertical-stretch: 1;
+            // Takes the height the header and footer leave, however short the form.
+            max-height: 100000px;
             content-height: form.preferred-height;
             form := VerticalLayout {
                 width: fl.width;
-                padding-left: 20px;
-                padding-right: 20px;
+                padding-left: 22px;
+                padding-right: 22px;
                 padding-top: 4px;
-                padding-bottom: 20px;
+                padding-bottom: 24px;
                 spacing: 18px;
-                FormLabel {
-                    text: "Label";
-                    Field { placeholder: HostsBridge.ed-new ? "e.g. Home server" : ""; text <=> HostsBridge.ed-label; }
+                DrawerField {
+                    label: "Label";
+                    Field { placeholder: "e.g. web-01"; text <=> HostsBridge.ed-label; }
                 }
-                FormLabel {
-                    text: "SSH target";
+                DrawerField {
+                    label: "SSH target";
                     SshTarget { }
-                    if HostsBridge.ed-new: Text {
-                        text: "Paste root@10.0.0.5:2222 — user and port are split out for you.";
-                        color: Theme.dim;
-                        font-size: 11.5px;
-                        wrap: word-wrap;
-                    }
                 }
-                FormLabel {
-                    text: "Group";
-                    PickBox {
+                DrawerField {
+                    label: "Group";
+                    DrawerSelect {
                         value: HostsBridge.ed-group-name;
-                        icon: Icons.hash;
+                        icon: HostsBridge.ed-group-tint >= 0 ? Icons.hash : Icons.folder;
                         icon-tint: HostsBridge.ed-group-tint >= 0 ? Tint.group-ink(HostsBridge.ed-group-tint) : Theme.dim;
                         open(x, y, w) => { HostsBridge.ed-pick-group(x, y, w); }
                     }
                 }
-                SectionTitle { text: "Authentication"; padding-top: 4px; }
+                VerticalLayout {
+                    padding-top: 4px;
+                    // 18 rather than its 18.84 line keeps the switch below on the whole pixel Chrome paints it at.
+                    SectionTitle { height: 18px; text: "Authentication"; }
+                }
                 Seg {
                     fill: true;
                     items: ["Password", "Key", "Interactive"];
                     current <=> HostsBridge.ed-auth;
                 }
-                if HostsBridge.ed-auth == 0: FormLabel {
-                    text: "Password";
-                    Field {
-                        password: true;
-                        revealable: true;
-                        enabled: !HostsBridge.ed-ask;
-                        placeholder: HostsBridge.ed-ask ? "Asked when connecting" : "";
-                        text <=> HostsBridge.ed-password;
-                        edited => { HostsBridge.ed-password-edited = true; }
-                    }
-                }
-                if HostsBridge.ed-auth == 1: FormLabel {
-                    text: "Key";
-                    PickBox {
-                        value: HostsBridge.ed-key-name;
-                        icon: Icons.key;
-                        icon-tint: Theme.warn;
-                        open(x, y, w) => { HostsBridge.ed-pick-key(x, y, w); }
-                    }
-                }
-                if HostsBridge.ed-auth == 0: Rectangle {
-                    border-radius: Theme.radius-card;
-                    background: Theme.inset;
-                    border-width: 1px;
-                    border-color: Theme.line;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 10px;
-                        VerticalLayout {
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-                            Text { text: "Ask every time"; color: Theme.text; font-size: 12.5px; }
-                            Text { text: "Don't keep the password in the vault"; color: Theme.dim; font-size: 11.5px; overflow: elide; }
+                if HostsBridge.ed-auth == 0: VerticalLayout {
+                    spacing: 14px;
+                    DrawerField {
+                        label: "Password";
+                        Field {
+                            password: true;
+                            revealable: true;
+                            enabled: !HostsBridge.ed-ask;
+                            placeholder: HostsBridge.ed-ask ? "Asked when connecting" : "Saved in the vault";
+                            text <=> HostsBridge.ed-password;
+                            edited => { HostsBridge.ed-password-edited = true; }
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            Sw {
-                                on <=> HostsBridge.ed-ask;
-                                toggled(on) => {
-                                    if on && HostsBridge.ed-password != "" {
-                                        HostsBridge.ed-password = "";
-                                        HostsBridge.ed-password-edited = true;
+                    }
+                    Rectangle {
+                        border-radius: 7px;
+                        background: Theme.inset;
+                        border-width: 1px;
+                        border-color: Theme.line-soft;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+                            spacing: 14px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { height: 19.58px; text: "Ask every time"; color: Theme.text; font-size: 13.5px; vertical-alignment: center; }
+                                Text { height: 17.39px; text: "Don't keep the password in the vault"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; overflow: elide; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Sw {
+                                    on <=> HostsBridge.ed-ask;
+                                    toggled(on) => {
+                                        if on && HostsBridge.ed-password != "" {
+                                            HostsBridge.ed-password = "";
+                                            HostsBridge.ed-password-edited = true;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                if HostsBridge.ed-auth == 1: VerticalLayout {
+                    spacing: 14px;
+                    DrawerField {
+                        label: "Private key";
+                        DrawerSelect {
+                            value: HostsBridge.ed-key-name;
+                            icon: Icons.key;
+                            icon-tint: Theme.warn;
+                            open(x, y, w) => { HostsBridge.ed-pick-key(x, y, w); }
+                        }
+                    }
+                    InfoCallout {
+                        Text { height: 18.75px; text: "Add the public key to the server's"; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+                        HorizontalLayout {
+                            height: 18.75px;
+                            alignment: start;
+                            Text { text: "~/.ssh/authorized_keys"; color: Theme.text-secondary; font-family: Theme.mono; font-size: Theme.font-sm; vertical-alignment: center; }
+                            Text { text: ".\u{a0}"; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+                            Text {
+                                text: "Copy public key";
+                                color: Theme.accent;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    accessible-role: button;
+                                    accessible-label: "Copy public key";
+                                    clicked => { HostsBridge.ed-copy-public-key(); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if HostsBridge.ed-auth == 2: InfoCallout {
+                    Text {
+                        text: "The server asks its own questions when you connect — one-time codes, two-factor prompts. Nothing is saved.";
+                        color: Theme.text-secondary;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
                 HorizontalLayout {
+                    height: 17.39px;
                     spacing: 6px;
-                    IconSlot { source: Icons.lock; size: 12px; tint: Theme.ok; }
-                    Text { text: "Encrypted end-to-end in your vault"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                    alignment: start;
+                    VerticalLayout { alignment: center; Icon { source: Icons.lock; width: 13px; height: 13px; tint: Theme.dim; } }
+                    Text { text: "Encrypted end-to-end in your vault"; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
                 }
                 if HostsBridge.ed-error != "": Note { text: HostsBridge.ed-error; tone: Tone.danger; }
             }
         }
-        // Footer: a 64px band, its buttons at the right.
-        Rectangle {
-            background: Theme.drawer-footer;
-            height: 64px;
-            Rectangle { y: 0px; height: 1px; background: Theme.line; }
-            HorizontalLayout {
-                padding-left: 20px;
-                padding-right: 20px;
-                spacing: 8px;
-                HorizontalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 7px;
-                    if !HostsBridge.ed-new && HostsBridge.ed-dirty: VerticalLayout {
-                        alignment: center;
-                        Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.warn; }
+        DrawerFooter {
+            VerticalLayout {
+                alignment: center;
+                Btn {
+                    kind: 4;
+                    label: "Discard";
+                    enabled: HostsBridge.ed-dirty;
+                    clicked => {
+                        if HostsBridge.ed-new {
+                            HostsBridge.ed-close();
+                        } else {
+                            HostsBridge.ed-discard();
+                            root.discarded();
+                        }
                     }
-                    if !HostsBridge.ed-new && HostsBridge.ed-dirty: Text { text: "Unsaved"; color: Theme.warn; font-size: 12px; vertical-alignment: center; }
-                    // Keeps the buttons right-aligned while the mark is hidden and this row would otherwise be empty.
-                    Rectangle { horizontal-stretch: 1; }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    if HostsBridge.ed-new: Btn { kind: 4; label: "Cancel"; clicked => { HostsBridge.ed-close(); } }
-                    if !HostsBridge.ed-new: Btn { kind: 4; label: "Discard"; enabled: HostsBridge.ed-dirty; clicked => { HostsBridge.ed-discard(); } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Btn { label: "Save"; clicked => { HostsBridge.ed-save(); } }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Btn {
-                        kind: 1;
-                        label: HostsBridge.ed-new ? "Save & connect" : HostsBridge.ed-status == Tone.ok ? "Open terminal" : "Connect";
-                        icon: Icons.play;
-                        icon-size: 11px;
-                        clicked => { HostsBridge.ed-connect(); }
-                    }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Btn { label: HostsBridge.ed-new ? "Add host" : "Save"; clicked => { HostsBridge.ed-save(); } }
+            }
+            if !HostsBridge.ed-new: VerticalLayout {
+                alignment: center;
+                Btn {
+                    kind: 1;
+                    label: "Connect";
+                    icon: Icons.play;
+                    icon-size: 12px;
+                    clicked => { HostsBridge.ed-connect(); }
                 }
             }
         }
@@ -887,6 +1007,18 @@ component HostListItem inherits Rectangle {
     }
 }
 
+// A row of the group column: a NavRow whose fill eases in on hover and under a dragged host. While a host is dragged
+// (`live`) every row it could land on shows a faint ring.
+component GroupColItem inherits NavRow {
+    in property <bool> live;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
+    if root.live && !root.target: Rectangle {
+        border-radius: root.border-radius;
+        border-width: 1px;
+        border-color: Theme.drag-live-ring;
+    }
+}
+
 // The Hosts page: the group column, the list and the drawer it pushes aside. Dialogs it opens go in HostsDialogs and
 // are mounted while Ov.modal is "hosts".
 export component HostsPage inherits Rectangle {
@@ -904,6 +1036,11 @@ export component HostsPage inherits Rectangle {
     property <length> target-y;
     // The picked row of the group column (-1 none), for its highlight.
     property <int> group-sel: -1;
+    // The group column gives way to the drawer: it narrows to its 1 px edge and fades out.
+    property <length> groups-width: HostsBridge.ed-open ? 1px : Theme.group-column-width;
+    animate groups-width { duration: Theme.d-drawer; easing: Ease.drawer; }
+    property <float> groups-opacity: HostsBridge.ed-open ? 0 : 1;
+    animate groups-opacity { duration: Theme.d-swap; easing: Ease.css; }
     // The settle after a release, and when it is over the drop state is cleared for the next drag.
     property <bool> settling: HostsBridge.ghost-settling;
     changed settling => {
@@ -944,11 +1081,14 @@ export component HostsPage inherits Rectangle {
     }
     HorizontalLayout {
         Rectangle {
-            width: Theme.group-column-width;
+            width: root.groups-width;
+            opacity: root.groups-opacity;
             background: Theme.group-column-bg;
             clip: true;
             Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
             VerticalLayout {
+                x: 0px;
+                width: Theme.group-column-width;
                 padding-top: 24px;
                 padding-bottom: 24px;
                 padding-left: 10px;
@@ -1002,7 +1142,8 @@ export component HostsPage inherits Rectangle {
                                     root.group-sel = -1;
                                 }
                             }
-                            nav := NavRow {
+                            nav := GroupColItem {
+                                live: root.drag-live && g.kind != 0;
                                 height: Theme.group-row-height;
                                 text: g.name;
                                 icon: g.kind == 0 ? Icons.server : g.kind == 1 ? Icons.hash : Icons.folder;
@@ -1014,12 +1155,6 @@ export component HostsPage inherits Rectangle {
                                 target: root.drag-live && HostsBridge.drop-kind == "column" && HostsBridge.drop-id == g.id;
                                 clicked => { HostsBridge.pick-group(g.id); }
                                 menu(x, y) => { if g.kind == 1 { Ov.context-menu("group", g.id, x, y); } }
-                                // Every group a dragged host could land on shows a faint ring.
-                                if root.drag-live && g.kind != 0 && !nav.target: Rectangle {
-                                    border-radius: parent.border-radius;
-                                    border-width: 1px;
-                                    border-color: Theme.drag-live-ring;
-                                }
                             }
                             // "All hosts" stands apart from the groups.
                             if g.kind == 0: Rectangle {
@@ -1160,7 +1295,8 @@ export component HostsPage inherits Rectangle {
         }
         slot := DrawerSlot {
             open: HostsBridge.ed-open;
-            if slot.shown: HostDrawer { }
+            item: HostsBridge.ed-id;
+            if slot.shown: HostDrawer { discarded => { slot.play-swap(); } }
         }
     }
     // The dragged host, lifted and following the pointer; the wrapper carries the settle's shrink and turn.
@@ -1202,18 +1338,23 @@ export component HostsPage inherits Rectangle {
     }
 }
 
-// Group dialog: name and parent; deleting is offered when editing.
+// Group dialog: the name, focused as it opens. A new subgroup also shows the group it goes under; an edited group can
+// be deleted.
 export component HostsDialogs inherits VerticalLayout {
+    init => { name.focus-input(); }
     VerticalLayout {
         padding-left: 24px;
         padding-right: 24px;
         padding-top: 22px;
         padding-bottom: 22px;
-        spacing: 14px;
-        Text { text: HostsBridge.gd-editing ? "Edit group" : "New group"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
-        Field { label: "Name"; text <=> HostsBridge.gd-name; accepted => { HostsBridge.gd-save(); } }
-        FormLabel {
-            text: "Parent group";
+        spacing: 16px;
+        Text { height: 24px; text: HostsBridge.gd-editing ? "Rename group" : "New group"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+        DrawerField {
+            label: "Name";
+            name := Field { placeholder: "e.g. Customers"; text <=> HostsBridge.gd-name; accepted => { HostsBridge.gd-save(); } }
+        }
+        if !HostsBridge.gd-editing && HostsBridge.gd-parent-name != "Top level": DrawerField {
+            label: "Inside";
             PickBox {
                 value: HostsBridge.gd-parent-name;
                 open(x, y, w) => { HostsBridge.gd-open-parents(x, y, w); }
@@ -1224,7 +1365,7 @@ export component HostsDialogs inherits VerticalLayout {
     DialogFooter {
         if HostsBridge.gd-editing: Btn { label: "Delete group"; kind: 3; clicked => { HostsBridge.gd-delete(); } }
         Rectangle { horizontal-stretch: 1; }
-        Btn { label: "Cancel"; clicked => { HostsBridge.gd-cancel(); } }
-        Btn { label: "Save"; kind: 1; clicked => { HostsBridge.gd-save(); } }
+        Btn { label: "Cancel"; kind: 4; clicked => { HostsBridge.gd-cancel(); } }
+        Btn { label: HostsBridge.gd-editing ? "Save" : "Create"; kind: 1; clicked => { HostsBridge.gd-save(); } }
     }
 }
