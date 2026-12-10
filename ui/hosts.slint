@@ -1150,11 +1150,18 @@ export component HostsPage inherits Rectangle {
                     property <int> hit: self.over && self.row-hit >= 0 && self.row-hit < HostsBridge.group-rows.length && HostsBridge.group-rows[self.row-hit].kind != 0 ? self.row-hit : -1;
                     changed hit => {
                         if self.hit >= 0 {
-                            root.aim("column", HostsBridge.group-rows[self.hit].id, HostsBridge.group-rows[self.hit].path, groups.absolute-position.x,
-                                groups.absolute-position.y + Theme.group-row-height + 17px + (self.hit - 1) * Theme.group-row-height);
+                            self.aim-row();
                         } else if HostsBridge.drop-kind == "column" {
                             root.unaim("column", HostsBridge.drop-id);
                         }
+                    }
+                    // The row's window place is taken again whenever the rows move under a held host (the page still
+                    // easing in), so the ghost settles where the row is at the release.
+                    property <length> rows-y: groups.absolute-position.y;
+                    changed rows-y => { if self.hit >= 0 { self.aim-row(); } }
+                    function aim-row() {
+                        root.aim("column", HostsBridge.group-rows[self.hit].id, HostsBridge.group-rows[self.hit].path, groups.absolute-position.x,
+                            groups.absolute-position.y + Theme.group-row-height + 17px + (self.hit - 1) * Theme.group-row-height);
                     }
                     NavIndicator {
                         width: parent.width;
@@ -1284,6 +1291,13 @@ export component HostsPage inherits Rectangle {
                                 }
                             }
                             init => {
+                                if self.over {
+                                    root.aim("heading", h.id, h.heading-label, self.pill-x, self.pill-y);
+                                }
+                            }
+                            // Taken again as the heading moves under a held host, so the ghost settles where it is
+                            // at the release.
+                            changed pill-y => {
                                 if self.over {
                                     root.aim("heading", h.id, h.heading-label, self.pill-x, self.pill-y);
                                 }

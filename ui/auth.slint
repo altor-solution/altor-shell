@@ -1801,7 +1801,14 @@ component AuthPaneWrap inherits Rectangle {
     property <length> track-x: -root.index * root.width;
     animate track-x { duration: Theme.d-auth; easing: Ease.out; }
     height: round(root.pane-h / 1px) * 1px;
-    animate height { duration: Theme.d-rise; easing: Ease.out; }
+    // The frame takes its first height at once (the lock screen comes up whole, as on the boards); later changes ease.
+    property <bool> placed;
+    Timer {
+        interval: 1ms;
+        running: !root.placed;
+        triggered => { root.placed = true; }
+    }
+    animate height { duration: root.placed ? Theme.d-rise : 0ms; easing: Ease.out; }
     clip: true;
     p0 := VerticalLayout {
         property <float> pane-opacity: root.index == 0 ? 1 : 0;
@@ -1809,6 +1816,9 @@ component AuthPaneWrap inherits Rectangle {
         x: root.track-x;
         width: root.width;
         height: self.preferred-height;
+        // At the frame's top, as the boards keep every pane while the frame eases to another height; at rest the
+        // same place as centred in the frame (whose height is this pane's, rounded).
+        y: (round(self.height / 1px) * 1px - self.height) / 2;
         opacity: self.pane-opacity;
         padding: 3px;
         alignment: start;
@@ -1822,6 +1832,7 @@ component AuthPaneWrap inherits Rectangle {
         x: root.track-x + root.width;
         width: root.width;
         height: self.preferred-height;
+        y: (round(self.height / 1px) * 1px - self.height) / 2;
         opacity: self.pane-opacity;
         padding: 3px;
         alignment: start;
@@ -1834,6 +1845,7 @@ component AuthPaneWrap inherits Rectangle {
         x: root.track-x + 2 * root.width;
         width: root.width;
         height: self.preferred-height;
+        y: (round(self.height / 1px) * 1px - self.height) / 2;
         opacity: self.pane-opacity;
         padding: 3px;
         alignment: start;
@@ -1846,6 +1858,7 @@ component AuthPaneWrap inherits Rectangle {
         x: root.track-x + 3 * root.width;
         width: root.width;
         height: self.preferred-height;
+        y: (round(self.height / 1px) * 1px - self.height) / 2;
         opacity: self.pane-opacity;
         padding: 3px;
         alignment: start;
