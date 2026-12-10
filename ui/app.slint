@@ -141,6 +141,9 @@ export component App inherits Window {
     callback win-resize(int);
     // The vault is locked: only the create / unlock card shows. Terminals keep running behind it.
     in property <bool> locked: true;
+    // The lock screen is fading in or leaving: the shell stays drawn under it.
+    property <bool> auth-see-through;
+    property <bool> shell-shown: !root.locked || root.auth-see-through;
     // The sidebar footer's Lock button.
     callback lock-vault();
     // Screenshot harness only: the text calibration sheet covers the whole window.
@@ -194,7 +197,7 @@ export component App inherits Window {
         }
         VerticalLayout {
             titlebar := TitleBar {
-                tools-visible: !root.locked;
+                tools-visible: root.shell-shown;
                 tabs: root.tabs;
                 terminal-title: !root.vault-shown && !root.settings-shown;
                 title: root.settings-shown ? "Settings"
@@ -202,7 +205,6 @@ export component App inherits Window {
                     : "Terminals";
                 crumb: root.vault-shown || root.settings-shown ? Nav.crumb : "";
                 sidebar-open: root.sidebar-visible;
-                nav-width: root.sidebar-w;
                 any-popup: Ov.pop-open || Ov.sel-open || Ov.modal != "";
                 show-theme-toggle: false;
                 apple: root.apple;
@@ -218,7 +220,7 @@ export component App inherits Window {
                 // Removed once it has slid all the way out.
                 if root.sidebar-w > 0px: Sidebar {
                     width: root.sidebar-w;
-                    visible: !root.locked;
+                    visible: root.shell-shown;
                     tabs: root.tabs;
                     renaming <=> root.tab-renaming;
                     settings-enabled: true;
@@ -236,7 +238,7 @@ export component App inherits Window {
                         root.show-vault();
                         shortcuts.focus();
                     }
-                    lock-visible: !root.locked;
+                    lock-visible: root.shell-shown;
                     lock => { root.lock-vault(); }
                     settings => {
                         root.settings-shown = true;
@@ -307,7 +309,7 @@ export component App inherits Window {
                                         height: parent.height;
                                         opacity: 1 - root.view-fade;
                                         // Hidden, not removed, while the tab shows its files: the shell keeps its size.
-                                        visible: !root.locked && !root.vault-shown && !root.settings-shown && (!TermLink.files-shown || root.view-fade < 1);
+                                        visible: root.shell-shown && !root.vault-shown && !root.settings-shown && (!TermLink.files-shown || root.view-fade < 1);
                                         frame: root.term-frame;
                                         apple: root.apple;
                                         ime-textinput: root.ime-textinput;
@@ -318,7 +320,7 @@ export component App inherits Window {
                                         width: parent.width;
                                         height: parent.height;
                                         opacity: root.view-fade;
-                                        visible: !root.locked && !root.vault-shown && !root.settings-shown && (TermLink.files-shown || root.view-fade > 0);
+                                        visible: root.shell-shown && !root.vault-shown && !root.settings-shown && (TermLink.files-shown || root.view-fade > 0);
                                     }
                                     if root.vault-shown && !root.settings-shown: VaultArea { width: parent.width; height: parent.height; }
                                     if root.settings-shown: SettingsPage {
@@ -346,7 +348,12 @@ export component App inherits Window {
     if root.locked: Rectangle {
         y: Theme.titlebar-height;
         height: root.height - Theme.titlebar-height;
-        AuthScreen { width: parent.width; height: parent.height; }
+        AuthScreen {
+            width: parent.width;
+            height: parent.height;
+            init => { root.auth-see-through = self.see-through; }
+            changed see-through => { root.auth-see-through = self.see-through; }
+        }
     }
 
     // Resize edges of the frameless window.

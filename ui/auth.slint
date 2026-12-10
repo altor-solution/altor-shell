@@ -614,7 +614,7 @@ component AuthBack inherits AuthLink {
 }
 
 // One view of a tab (`.sv`): its rows 15 px apart. It comes in fading up 4 px; `error` turning non-empty shakes it.
-component AuthView inherits Rectangle {
+component AuthViewBody inherits Rectangle {
     in property <string> error;
     property <float> enter;
     animate enter { duration: Theme.d-sidebar; easing: Ease.out; }
@@ -744,7 +744,7 @@ component AuthIdCard inherits Rectangle {
 // The views.
 
 // Unlock the vault this device holds in `mode`.
-component AuthUnlockView inherits AuthView {
+component AuthUnlockView inherits AuthViewBody {
     in property <AuthMode> mode;
     in property <bool> active;
     property <bool> cloud: root.mode == AuthMode.cloud;
@@ -858,7 +858,7 @@ component AuthSetupHead inherits VerticalLayout {
 }
 
 // Local: choose the master password of a new vault on this device.
-component AuthLocalSetup inherits AuthView {
+component AuthLocalSetup inherits AuthViewBody {
     in property <bool> active;
     property <int> score: AuthBridge.password-score(VaultUi.password);
     property <color> score-ink: root.score == 1 ? Theme.danger : root.score == 2 ? Theme.warn : root.score == 3 ? Theme.accent : Theme.ok;
@@ -937,7 +937,7 @@ component AuthLocalSetup inherits AuthView {
 }
 
 // Local: restore a backup file into a new vault on this device.
-component AuthLocalRestore inherits AuthView {
+component AuthLocalRestore inherits AuthViewBody {
     in property <bool> active;
     in-out property <string> backup-password;
     in-out property <string> master;
@@ -1053,7 +1053,7 @@ component AuthLocalRestore inherits AuthView {
 }
 
 // Self-hosted: connect this device to an altor-server with its access token.
-component AuthSelfSetup inherits AuthView {
+component AuthSelfSetup inherits AuthViewBody {
     in property <bool> active;
     error: VaultUi.error;
     property <int> tick: AuthBridge.focus-tick;
@@ -1144,7 +1144,7 @@ component AuthSelfSetup inherits AuthView {
 }
 
 // Altor Cloud: sign in to an account (email, master password, Secret Key).
-component AuthCloudSetup inherits AuthView {
+component AuthCloudSetup inherits AuthViewBody {
     in property <bool> active;
     in-out property <string> email;
     in-out property <string> password;
@@ -1366,7 +1366,7 @@ component AuthOtpBox inherits Rectangle {
 }
 
 // The two-step code asked after an Altor Cloud sign-in.
-component AuthTotp inherits AuthView {
+component AuthTotp inherits AuthViewBody {
     in property <bool> active;
     // The six digits typed so far.
     in-out property <string> d0; in-out property <string> d1; in-out property <string> d2;
@@ -1933,6 +1933,8 @@ export component AuthScreen inherits Rectangle {
         if VaultUi.setup { root.open-setup(); }
     }
     property <bool> shown;
+    // Fading in or leaving: what is under the screen shows through it.
+    out property <bool> see-through: root.opacity < 1 || AuthBridge.leaving;
     property <float> leave: AuthBridge.leaving ? 1 : 0;
     animate leave { duration: Theme.d-auth; easing: Ease.out; }
     opacity: root.shown ? 1 : 0;

@@ -110,7 +110,6 @@ fn focus_after_slide(ui: &App) {
 }
 
 /// Plays the lock screen's leave (it fades out growing a little), then runs `then`, which removes the screen.
-#[allow(dead_code, reason = "called by the vault gate once it lets the lock screen play its leave before removing it")]
 pub(crate) fn leave(ui: &App, then: impl FnOnce(&App) + 'static) {
     ui.global::<AuthBridge>().set_leaving(true);
     let weak = ui.as_weak();
@@ -359,7 +358,7 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
 }
 
 /// Puts what this device holds on the lock screen: identity card, the tab shown and each tab's view.
-fn refresh_device(ui: &App) {
+pub(crate) fn refresh_device(ui: &App) {
     let has_vault = !ui.global::<VaultUi>().get_creating();
     let id = device_identity(has_vault, &ui.global::<Prefs>().get_sync_url());
     let view = |mode| if id.has_vault && id.mode == mode { AuthView::Unlock } else { AuthView::Setup };
@@ -375,8 +374,6 @@ fn refresh_device(ui: &App) {
     b.set_self_view(view(AuthModeRs::SelfHosted));
     b.set_cloud_view(view(AuthModeRs::Cloud));
     b.set_totp_open(false);
-    // "Remember on this device for 7 days" starts on, as the lock screen offers it.
-    ui.global::<VaultUi>().set_remember(true);
     // Over a vault, the unlock field takes the focus once the screen has come in.
     if id.has_vault {
         focus_after_slide(ui);
@@ -384,7 +381,7 @@ fn refresh_device(ui: &App) {
 }
 
 /// "6 hosts, 3 keys": what a vault holds, as the switch warning names it.
-fn counts_text(counts: &BTreeMap<String, usize>) -> String {
+pub(crate) fn counts_text(counts: &BTreeMap<String, usize>) -> String {
     let n = |kind: &str| counts.get(kind).copied().unwrap_or(0);
     let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
     format!("{}, {}", plural(n(KIND_HOST), "host"), plural(n(KIND_KEY), "key"))

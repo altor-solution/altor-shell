@@ -26,7 +26,7 @@ use altor_shell_core::vault::{KEY_LEN, KIND_FORWARD, KIND_HOST, KIND_KEY, KdfPar
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use zeroize::Zeroizing;
 
-use crate::{App, Nav, Ov, Prefs, Tone, VaultUi, overlay};
+use crate::{App, Nav, Ov, Prefs, Tone, VaultUi, auth_ui, overlay};
 
 /// The open vault, `None` while locked. Shared with the screens that read and write items.
 pub type VaultCell = Rc<RefCell<Option<UnlockedVault>>>;
@@ -40,7 +40,7 @@ const PASSWORD_MODAL: &str = "vault-password";
 pub const MIN_PASSWORD_CHARS: usize = 8;
 /// `meta` key: "0" when sync is turned off on this device; absent or "1" runs it whenever the vault names a server.
 const META_SYNC: &str = "sync_enabled";
-/// How often sync events are drained and the "Synced N min ago" text is refreshed.
+/// How often sync events are drained and the "Synced N minutes ago" text is refreshed.
 const SYNC_TICK: Duration = Duration::from_millis(250);
 /// What replacing this device's vault does, said before it happens.
 const REPLACE_WARNING: &str = "Items on this device that are not on the server will be removed from this device. The current vault is kept as a backup file next to it (altor.db.bak).";
@@ -269,6 +269,8 @@ struct SyncSlot {
     /// Items a pull changed that the open vault has not re-read yet.
     reload: Vec<String>,
     timer: Timer,
+    /// The screenshot harness's synced vault: shown as synced with its server, no engine and no connection.
+    display_only: bool,
 }
 
 type ItemsChanged = Rc<dyn Fn(&App, &[String])>;
@@ -483,9 +485,24 @@ fn opened(ui: &App, gate: &Gate, mut vault: UnlockedVault) {
     v.set_remember(gate.store.borrow().as_ref().is_some_and(remembered));
     v.set_setup(false);
     v.set_setup_token("".into());
-    ui.set_locked(false);
+    // Opened with the remembered key before the window is up: no lock screen was seen, so none leaves.
+    let on_screen = ui.window().is_visible();
+    if !on_screen {
+        ui.set_locked(false);
+    }
+    // The pages fill under the lock screen while it plays its leave.
     (gate.on_unlocked)(ui);
     start_engine(ui, gate);
+    if on_screen {
+        auth_ui::leave(ui, |ui| {
+            // Locked again while the screen was leaving: it stays.
+            if self::gate().is_some_and(|g| g.vault.borrow().is_some()) {
+                ui.set_locked(false);
+                // The terminal could not take the keys while the screen was up.
+                ui.invoke_focus_terminal();
+            }
+        });
+    }
 }
 
 fn submit_unlock(ui: &App, password: Zeroizing<String>, remember: bool) {
@@ -661,12 +678,13 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// "just now", "5 min ago", "3 h ago", "2 days ago".
+/// "just now", "1 minute ago", "5 minutes ago", "3 h ago", "2 days ago".
 fn ago(ms: i64) -> String {
     let mins = ms.max(0) / 60_000;
     match mins {
         0 => "just now".to_owned(),
-        1..60 => format!("{mins} min ago"),
+        1 => "1 minute ago".to_owned(),
+        2..60 => format!("{mins} minutes ago"),
         60..1440 => format!("{} h ago", mins / 60),
         _ => match mins / 1440 {
             1 => "1 day ago".to_owned(),
@@ -765,6 +783,7 @@ fn stop_engine(gate: &Gate, final_push: bool) {
     let mut slot = gate.sync.borrow_mut();
     slot.timer.stop();
     slot.status = None;
+    slot.display_only = false;
     slot.reload.clear();
     let engine = slot.engine.take();
     let events = slot.events.take();
@@ -789,6 +808,18 @@ fn start_engine(ui: &App, gate: &Gate) {
     if let (Some(cfg), Some(store), Some(key)) = (cfg, store, key)
         && sync_allowed(&store)
     {
+        let host = sync::validate_url(&cfg.url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+        // The screenshot harness never dials: its vault reads as synced two minutes ago with the server it names.
+        #[cfg(debug_assertions)]
+        if crate::screenshot_harness::active() {
+            let mut slot = gate.sync.borrow_mut();
+            slot.host = host;
+            slot.status = Some(SyncStatus::Synced(now_ms() - 2 * 60_000));
+            slot.display_only = true;
+            drop(slot);
+            show_sync(ui, gate);
+            return;
+        }
         // Two engines on one store would push the same rows twice.
         wait_stopped(gate);
         let started = runtime_handle(gate).and_then(|rt| SyncEngine::start(&rt, &cfg, store, key).map_err(|e| e.to_string()));
@@ -798,7 +829,7 @@ fn start_engine(ui: &App, gate: &Gate) {
                     vault.set_change_listener(Some(engine.change_notifier()));
                 }
                 let mut slot = gate.sync.borrow_mut();
-                slot.host = sync::validate_url(&cfg.url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+                slot.host = host;
                 slot.engine = Some(engine);
                 slot.events = Some(events);
                 slot.status = Some(SyncStatus::Idle);
@@ -868,7 +899,7 @@ fn drain_sync(ui: &App, gate: &Gate) {
 /// Puts the sync state on the title bar, Settings → Sync and the sidebar footer; only what changed is set.
 fn show_sync(ui: &App, gate: &Gate) {
     let slot = gate.sync.borrow();
-    let running = slot.engine.is_some();
+    let running = slot.engine.is_some() || slot.display_only;
     let now = now_ms();
     let (label, status, tone, spinning) = match &slot.status {
         _ if !running => {
@@ -876,7 +907,10 @@ fn show_sync(ui: &App, gate: &Gate) {
             ("", if configured { "Off on this device" } else { "Not set up" }.to_owned(), Tone::Neutral, false)
         }
         None | Some(SyncStatus::Idle) | Some(SyncStatus::Syncing) => ("Syncing", "Syncing…".to_owned(), Tone::Accent, true),
-        Some(SyncStatus::Synced(at)) => ("Synced", format!("Synced {}", ago(now - at)), Tone::Ok, false),
+        Some(SyncStatus::Synced(at)) => {
+            let counts = live_counts().map(|c| format!(" · {}", auth_ui::counts_text(&c))).unwrap_or_default();
+            ("Synced", format!("Synced {}{counts}", ago(now - at)), Tone::Ok, false)
+        }
         Some(SyncStatus::Offline) => ("Offline", "Offline".to_owned(), Tone::Neutral, false),
         Some(SyncStatus::Error(why)) => ("Error", capitalized(why), Tone::Danger, false),
     };
@@ -1250,6 +1284,65 @@ mod tests {
         assert!(matches!(Vault::unlock(store.clone(), PW), Err(VaultError::WrongPassword)));
         assert!(Vault::unlock(store, "new password 123").is_ok());
         assert!(matches!(boot(&dir.db(), &keys), Ok((Boot::Unlocked(..), None))));
+    }
+
+    /// The app on this test's thread: Windows lets winit's event loop live off the main thread. The loop never runs,
+    /// and winit allows one per process, so only this test builds it.
+    #[cfg(windows)]
+    fn test_app() -> App {
+        use slint::winit_030::winit::event_loop::EventLoop;
+        use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
+        let mut events = EventLoop::with_user_event();
+        events.with_any_thread(true);
+        slint::BackendSelector::new().with_winit_event_loop_builder(events).select().unwrap();
+        App::new().unwrap()
+    }
+
+    /// Settings → Security → Remember on this device, then Lock: the lock screen's switch shows the choice the user
+    /// made, so an unlock does not quietly put the key back in the keychain after the user turned remembering off
+    /// (and a user who keeps it on is not asked again).
+    #[cfg(windows)]
+    #[test]
+    fn locking_shows_remember_as_the_user_left_it() {
+        let ui = test_app();
+        for remember in [false, true] {
+            let dir = TempDir::new();
+            let keys = Arc::new(MemKeys::default());
+            let id = new_vault(&dir, keys.as_ref(), !remember);
+            let store = Store::open(&dir.db()).unwrap();
+            let vault = Vault::unlock(store.clone(), PW).unwrap();
+            GATE.with(|g| {
+                *g.borrow_mut() = Some(Rc::new(Gate {
+                    vault: Rc::new(RefCell::new(Some(vault))),
+                    db: Some(dir.db()),
+                    store: RefCell::new(Some(store.clone())),
+                    keys: keys.clone(),
+                    settings_path: None,
+                    on_unlocked: Box::new(|_| {}),
+                    runtime: Box::new(|| Err("no runtime in tests".to_owned())),
+                    sync: RefCell::default(),
+                    replace_confirmed: Cell::new(false),
+                }));
+            });
+
+            set_remember(&ui, remember);
+            lock(&ui);
+            // What the lock screen runs as it comes in.
+            crate::auth_ui::refresh_device(&ui);
+            let offered = ui.global::<VaultUi>().get_remember();
+            assert_eq!(offered, remember, "the lock screen offers what the user chose");
+
+            unlock_with_password(store, PW, offered, keys.as_ref()).unwrap();
+            assert_eq!(keys.get(&id).unwrap().is_some(), remember, "the keychain holds the key only when asked to");
+            GATE.with(|g| g.borrow_mut().take());
+        }
+    }
+
+    #[test]
+    fn sync_status_counts_minutes_in_words() {
+        assert_eq!(ago(30_000), "just now");
+        assert_eq!(ago(60_000), "1 minute ago");
+        assert_eq!(ago(2 * 60_000 + 5_000), "2 minutes ago");
     }
 
     #[test]
