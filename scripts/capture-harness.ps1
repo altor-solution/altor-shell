@@ -378,8 +378,16 @@ foreach ($theme in ($Themes -split '[,\s]+' | Where-Object { $_ })) {
         for ($try = 1; $try -le $Tries; $try++) {
             # One capture at a time on this machine: every capture raises its window to the foreground, so two gate runs
             # (other worktrees) would take it from each other.
+            # The wait is announced, so the gate does not count it against the capture's own time limit.
             $held = $false
-            try { $held = $captureLock.WaitOne([TimeSpan]::FromMinutes(15)) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+            try {
+                $held = $captureLock.WaitOne(0)
+                if (-not $held) {
+                    Write-Host 'capture lock: waiting'
+                    $held = $captureLock.WaitOne([TimeSpan]::FromMinutes(15))
+                    Write-Host "capture lock: held$(if (-not $held) { ' (not acquired)' })"
+                }
+            } catch [System.Threading.AbandonedMutexException] { $held = $true; Write-Host 'capture lock: held (abandoned)' }
             if (-not $held) { Write-Host "warning: another capture held the machine-wide capture lock for 15 min; capturing anyway" }
             try { $lines = Capture $page $theme $png } catch { Write-Host "FAIL $page $theme $_"; if ("$_" -like 'frame late*') { $late = $true }; break }
             finally { if ($held) { $captureLock.ReleaseMutex() } }

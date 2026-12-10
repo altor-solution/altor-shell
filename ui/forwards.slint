@@ -105,7 +105,7 @@ component RuleStatus inherits HorizontalLayout {
     in property <length> font-size: 12.5px;
     property <bool> on: root.tone == Tone.ok;
     // The pulse: the ring grows to 2.1x and fades out over the first 70 % (eased out), then is gone.
-    property <float> p: min(1, mod(Theme.clock / 1ms, 2200) / 2200 / 0.7);
+    property <float> p: min(1, mod(Theme.pulse-clock / 1ms, 2200) / 2200 / 0.7);
     property <float> e: 1 - (1 - root.p) * (1 - root.p);
     spacing: 7px;
     dot-cell := Rectangle {

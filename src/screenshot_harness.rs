@@ -429,11 +429,15 @@ pub fn show_start_page(ui: &App, ctx: &Rc<AppCtx>) {
 }
 
 /// The switches every page obeys: the motion scale, set on the theme here, and the pointer. A page captured still (no
-/// motion marker asked for) shows its loops at rest, as the boards' still frames do.
+/// motion marker asked for) shows its loops at rest, as the boards' still frames do; a motion page holds its status
+/// pulse rings at one time of their loop, as the gate holds the boards' (the rings loop for ever, so each side would
+/// otherwise show them at whatever phase its clock had reached).
 fn read_switches(ui: &App) -> (f32, Option<(f32, f32, bool)>) {
     let scale = motion_scale().unwrap_or_else(|e| fail(&e));
     if std::env::var_os("ALTOR_MOTION_MARK").is_none_or(|m| m.is_empty()) {
         ui.global::<Theme>().set_still(true);
+    } else {
+        ui.global::<Theme>().set_pulse_pinned(true);
     }
     if scale != 1.0 {
         let theme = ui.global::<Theme>();
@@ -1207,11 +1211,18 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
             let open = |open: bool| move |ui: &App| ui.global::<FilesBridge>().set_xfer_open(open);
             fire_motion_legs(ui, scale, QUEUE_MS, open(true), open(false));
         }
+        // The listing reaches the pane on the fire's tick, as the board's rows change on its click: the Files hub hands
+        // it over on the app's 16 ms pump, which would otherwise run after the frame due at the fire.
         "motion-file-rows" => {
             let Some([ovh, ..]) = terms else { return };
             files_page(ui, ctx, ovh);
             let ctx = ctx.clone();
-            fire_motion(ui, scale, move |_| files_logs(&ctx, ovh));
+            fire_motion(ui, scale, move |ui| {
+                files_logs(&ctx, ovh);
+                if let (Ok(mut ssh), Ok(mut tabs)) = (ctx.ssh.try_borrow_mut(), ctx.tabs.try_borrow_mut()) {
+                    ssh.drain(ui, &mut tabs);
+                }
+            });
         }
         // ovh-relay's terminal is shown.
         "motion-view-swap" => {

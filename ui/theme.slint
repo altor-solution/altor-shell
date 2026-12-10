@@ -400,6 +400,11 @@ export global Theme {
     out property <duration> d-ghost-fade-delay: reduced-motion ? 0ms : 120ms * motion-scale;
     // Time that looping animations (shimmer, pulse, spinner) read.
     out property <duration> clock: animation-tick();
+    // Screenshot harness only: the status pulse rings hold one time of their loop (faded out, past 70 % of both the
+    // 2.2 s and the 2.4 s loop), as the visual gate holds the design boards' rings in a motion capture
+    // (PULSE_PIN_MS, scripts/visual-gate-cdp.mjs); off, they read `clock`.
+    in property <bool> pulse-pinned;
+    out property <duration> pulse-clock: pulse-pinned ? 2000ms : clock;
     // Screenshot harness only: loops show their resting look (spinner at 0°, dots steady, no shimmer band), as the
     // design boards draw them in a still capture.
     in property <bool> still;

@@ -9,12 +9,11 @@
 //
 // Exit 0 pass · 1 a scene fails, a baseline regression or an incomplete inventory · 2 tool failure (Chrome, capture,
 // PNG, size, frame late, missing artifact, bad manifest or arguments).
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { cloneImage, decodePng, encodePng } from './visual-gate-png.mjs';
 import { INK_CONTRAST, TEXT_INFLATE, compareCells, compareStatic, sideBySide } from './visual-gate-compare.mjs';
 import { HEIGHT, SLOW, WIDTH, captureMotion, captureStatic, launchChrome, motionFrames } from './visual-gate-cdp.mjs';
@@ -25,7 +24,8 @@ const KINDS = ['static', 'hover', 'motion'];
 const THRESHOLDS = ['tolerance', 'clusterMin', 'totalMax', 'inkBox', 'inkBoxPerPx', 'inkColour', 'iconInkBox', 'iconInkCentre', 'iconInkColour', 'motionTolerance', 'motionThreshold'];
 const INVENTORY_SECTIONS = ['## Root-cause groups', '## Token table', '## Manual motion checks'];
 const CAPTURE_SCRIPT = path.join(SCRIPT_DIR, 'capture-harness.ps1');
-/** Longest one scene's app capture may take (launch, seed, settle, slowed frames). */
+/** Longest one scene's app capture may take (launch, seed, settle, slowed frames), not counting the time it waits for
+ * the machine-wide capture lock while another run captures. */
 const CAPTURE_TIMEOUT_MS = 180000;
 
 // ---------- arguments ----------
@@ -285,6 +285,52 @@ export function captureArgs(scene, { dataRoot, out }) {
   return args;
 }
 
+/**
+ * How long a capture has worked: the wall time since `start` less every span from a "capture lock: waiting" line of the
+ * harness to its next "capture lock: held" line (the wait for another run's capture). `line(text, now)` takes each
+ * output line as it arrives, `used(now)` gives the time worked so far.
+ */
+export function captureClock(start) {
+  let waitingSince = null, waited = 0;
+  return {
+    line(text, now) {
+      if (waitingSince === null && /^capture lock: waiting/.test(text)) waitingSince = now;
+      else if (waitingSince !== null && /^capture lock: held/.test(text)) { waited += now - waitingSince; waitingSince = null; }
+    },
+    used(now) { return now - start - waited - (waitingSince === null ? 0 : now - waitingSince); },
+  };
+}
+
+/** Runs the capture harness; stopped once it has worked `CAPTURE_TIMEOUT_MS` (`captureClock`). Rejects as `execFile`
+ * does (`code`, `killed`, `stdout`, `stderr`) on a non-zero exit or the timeout. */
+function runCapture(args) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn('powershell.exe', args, { windowsHide: true });
+    const clock = captureClock(Date.now());
+    let stdout = '', stderr = '', partial = '', killed = false;
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', (d) => {
+      stdout += d;
+      const lines = (partial + d).split(/\r?\n/);
+      partial = lines.pop();
+      for (const l of lines) clock.line(l.trim(), Date.now());
+    });
+    proc.stderr.on('data', (d) => { stderr += d; });
+    const watch = setInterval(() => {
+      if (clock.used(Date.now()) <= CAPTURE_TIMEOUT_MS) return;
+      killed = true;
+      proc.kill();
+    }, 1000);
+    proc.on('error', (e) => { clearInterval(watch); reject(Object.assign(e, { stdout, stderr, killed })); });
+    proc.on('close', (code) => {
+      clearInterval(watch);
+      if (code === 0 && !killed) resolve({ stdout, stderr });
+      else reject(Object.assign(new Error(`capture harness exit ${code}`), { code, killed, stdout, stderr }));
+    });
+  });
+}
+
 /** Captures one scene from the app into `appDir` as `<scene>.png` or `<scene>-f<ms>.png`, from a fresh data root. */
 async function captureApp(scene, appDir) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'altor-visual-gate-app-'));
@@ -293,7 +339,7 @@ async function captureApp(scene, appDir) {
     const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', CAPTURE_SCRIPT, ...captureArgs(scene, { dataRoot: path.join(tmp, 'data'), out })];
     let output;
     try {
-      ({ stdout: output } = await promisify(execFile)('powershell.exe', args, { encoding: 'utf8', timeout: CAPTURE_TIMEOUT_MS, windowsHide: true }));
+      ({ stdout: output } = await runCapture(args));
     } catch (e) {
       const said = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim().split(/\r?\n/).slice(-6).join(' | ');
       throw new Error(`app capture of ${scene.name} failed (${e.killed ? 'timed out' : `exit ${e.code}`})${said ? `: ${said}` : ''}`);
@@ -319,21 +365,40 @@ async function captureApp(scene, appDir) {
   }
 }
 
+/**
+ * The board twice: `gpu`, as Chrome draws it by default (the reference of everything but icons), and `cpu`, rasterized
+ * on the CPU (the reference of icon boxes); see `defaults.reason` in the manifest. `close()` in a `finally`.
+ */
+export async function launchBoards({ chromePath } = {}) {
+  const gpu = await launchChrome({ chromePath });
+  let cpu;
+  try {
+    cpu = await launchChrome({ chromePath, cpuRaster: true });
+  } catch (e) {
+    await gpu.close();
+    throw e;
+  }
+  return { gpu, cpu, version: gpu.version, async close() { await Promise.all([gpu.close(), cpu.close()]); } };
+}
+
 /** Captures and compares one scene; writes its images under `outDir/<scene>/`. */
-async function runScene(browser, mockup, scene, defaults, o, outDir) {
+async function runScene(boards, mockup, scene, defaults, o, outDir) {
   if (o.captureApp) await captureApp(scene, o.appDir);
   const dir = path.join(outDir, scene.name);
   fs.mkdirSync(dir, { recursive: true });
   const res = { name: scene.name, kind: scene.kind, owner: scene.owner, dir, warnings: unreasoned(scene) };
   const opts = { ...defaults, masks: scene.masks, aa: scene.aa };
   if (scene.kind === 'motion') {
-    const cap = await captureMotion(browser, mockup, scene);
+    const cap = await captureMotion(boards.gpu, mockup, scene);
+    const icons = await captureMotion(boards.cpu, mockup, scene);
     res.frames = [];
-    for (const f of cap.frames) {
+    for (const [i, f] of cap.frames.entries()) {
       const app = readApp(o.appDir, [`${scene.name}-f${f.ms}.png`, `${scene.page}-dark-f${f.ms}.png`], `${scene.name} ${f.leg} ${f.pct}%`);
-      const c = compareCells(f.image, app, { ...opts, region: cap.region, textBoxes: f.textBoxes });
+      const iconMock = icons.frames[i].image;
+      const c = compareCells(f.image, app, { ...opts, region: cap.region, textBoxes: f.textBoxes, iconMock });
       const stem = `${f.leg}-${f.pct}`;
       writePng(path.join(dir, `${stem}-mockup.png`), f.image);
+      writePng(path.join(dir, `${stem}-mockup-icons.png`), iconMock);
       writePng(path.join(dir, `${stem}-app.png`), app);
       writePng(path.join(dir, `${stem}-side.png`), sideBySide(f.image, app));
       writePng(path.join(dir, `${stem}-diff.png`), c.image);
@@ -345,10 +410,12 @@ async function runScene(browser, mockup, scene, defaults, o, outDir) {
     res.diffPixels = 0;
     res.diffCells = res.frames.reduce((n, f) => n + f.cellsDiffer, 0);
   } else {
-    const cap = await captureStatic(browser, mockup, scene);
+    const cap = await captureStatic(boards.gpu, mockup, scene);
+    const icons = await captureStatic(boards.cpu, mockup, scene);
     const app = readApp(o.appDir, [`${scene.name}.png`, `${scene.page}-dark.png`], scene.name);
-    const c = compareStatic(cap.image, app, { ...opts, region: cap.region, textBoxes: cap.textBoxes });
+    const c = compareStatic(cap.image, app, { ...opts, region: cap.region, textBoxes: cap.textBoxes, iconMock: icons.image });
     writePng(path.join(dir, 'mockup.png'), cap.image);
+    writePng(path.join(dir, 'mockup-icons.png'), icons.image);
     writePng(path.join(dir, 'app.png'), app);
     writePng(path.join(dir, 'side.png'), sideBySide(cap.image, app));
     writePng(path.join(dir, 'diff.png'), c.image);
@@ -427,9 +494,9 @@ export function shiftBlock(img, textBoxes, size = 20, levels = 8) {
   throw new Error('self-test: no 20x20 block clear of text');
 }
 
-/** The glyph pixels of the first text box in the content card (wider than 40 px) moved by 8 levels: a text colour change. */
-export function tintText(img, textBoxes, levels = 8) {
-  const t = textBoxes.find((b) => !b.kind && b.x >= 400 && b.y >= 150 && b.w > 40);
+/** The glyph pixels of the first text box in the content card (wider than 40 px), or of box `t`, moved by 8 levels: a
+ * text (or icon) colour change. */
+export function tintText(img, textBoxes, levels = 8, t = textBoxes.find((b) => !b.kind && b.x >= 400 && b.y >= 150 && b.w > 40)) {
   if (!t) throw new Error('self-test: no text box in the content card');
   const out = cloneImage(img);
   const at = (x, y) => (y * img.width + x) * 4;
@@ -443,11 +510,36 @@ export function tintText(img, textBoxes, levels = 8) {
   return { image: out, text: t.text };
 }
 
+/** `img` with `cpu`'s pixels inside every icon box (widened by `TEXT_INFLATE`): the board with its icons rasterized on
+ * the CPU, as the app rasterizes them. */
+export function withCpuIcons(img, cpu, textBoxes) {
+  const out = cloneImage(img);
+  for (const b of textBoxes) {
+    if (b.kind !== 'icon') continue;
+    const x0 = Math.max(0, b.x - TEXT_INFLATE), x1 = Math.min(img.width, b.x + b.w + TEXT_INFLATE);
+    for (let y = Math.max(0, b.y - TEXT_INFLATE); y < Math.min(img.height, b.y + b.h + TEXT_INFLATE); y++) {
+      out.data.set(cpu.data.subarray((y * img.width + x0) * 4, (y * img.width + x1) * 4), (y * img.width + x0) * 4);
+    }
+  }
+  return out;
+}
+
+/** Draws the icon whose box starts at `x`, `y` with another icon's paths: a wrong glyph. */
+const wrongGlyphJs = (x, y) => `(() => {
+  const all = [...document.querySelectorAll('svg.i')];
+  const t = all.find((e) => { const b = e.getBoundingClientRect(); return Math.floor(b.left) === ${x} && Math.floor(b.top) === ${y}; });
+  const s = t && all.find((e) => e.innerHTML !== t.innerHTML && e.getAttribute('viewBox') === t.getAttribute('viewBox'));
+  if (!s) throw new Error('self-test: no icon at ${x},${y} or no other icon on the page');
+  t.innerHTML = s.innerHTML;
+  return true;
+})()`;
+
 async function selfTest(o, manifest) {
   const outDir = path.resolve(o.out ?? defaultOut());
   const mockup = requireFile(path.resolve(mainCheckout(), o.mockup ?? manifest.mockup), 'mockup');
   const scene = { name: 'self-test', kind: 'static', owner: 'self-test', route: 'hosts', page: 'hosts-list' };
-  const browser = await launchChrome({ chromePath: o.chrome });
+  const boards = await launchBoards({ chromePath: o.chrome });
+  const browser = boards.gpu;
   const results = [];
   try {
     const base = await captureStatic(browser, mockup, scene);
@@ -467,8 +559,23 @@ async function selfTest(o, manifest) {
     const halfLine = half.textBoxes.filter((b) => b.text === line.text && b.x === line.x && b.y === line.y);
     if (halfLine.length !== 1 || halfLine[0].w >= line.w) throw new Error(`self-test: the half-covered line "${line.text}" was not cut to its uncovered part`);
     const halfTint = tintText(half.image, halfLine);
-    // name, app image, expected verdict, for a failure the text / icon failure that must be among the reasons, and the
-    // board capture compared against (default: base).
+    // Icons judged against the board rasterized on the CPU: the app's icons are that board's, so a real change of an
+    // icon (2 px over, 8 levels, another glyph) must still fail on that icon.
+    const pair = async (js) => {
+      const [gpu, cpu] = [await captureStatic(browser, mockup, scene, js), await captureStatic(boards.cpu, mockup, scene, js)];
+      return withCpuIcons(gpu.image, cpu.image, gpu.textBoxes);
+    };
+    const baseCpu = await captureStatic(boards.cpu, mockup, scene);
+    const asApp = await pair();
+    // The search field's icon, and the first host row's: another glyph in the search field's box (the terminal's) keeps
+    // its ink box, centre and stroke colour, which is all an icon is judged by, so the row's icon is swapped instead.
+    const firstIcon = base.textBoxes.find((b) => b.kind === 'icon' && b.x >= 400 && b.y >= 150);
+    const rowIcon = base.textBoxes.find((b) => b.kind === 'icon' && b.x >= 400 && b.y >= 180);
+    if (!firstIcon || !rowIcon) throw new Error('self-test: no icon in the content card');
+    const on = (t) => (f) => f.kind === 'icon' && f.box[0] === t.x - TEXT_INFLATE && f.box[1] === t.y - TEXT_INFLATE;
+    const onIcon = on(firstIcon);
+    // name, app image, expected verdict, for a failure the text / icon failure that must be among the reasons, the
+    // board capture compared against (default: base) and its CPU raster, the icons' reference (default: none).
     const cases = [
       ['identical', again.image, true],
       ['card-margin-1px', margin.image, false],
@@ -477,9 +584,13 @@ async function selfTest(o, manifest) {
       ['icons-2px', icons.image, false, (f) => f.kind === 'icon' && /ink box/.test(f.reason)],
       [`text-colour-8-levels "${tint.text}"`, tint.image, false, (f) => f.kind === 'text' && /ink colour/.test(f.reason)],
       [`half-under-card-8-levels "${line.text}"`, halfTint.image, false, (f) => f.kind === 'text' && f.text === line.text.slice(0, 80) && /ink colour/.test(f.reason), half],
+      ['cpu-icons-identical', asApp, true, null, base, baseCpu],
+      ['cpu-icons-2px', await pair(injectCss('svg.i{position:relative;left:2px}')), false, (f) => onIcon(f) && /ink box/.test(f.reason), base, baseCpu],
+      ['cpu-icon-colour-8-levels', tintText(asApp, [], 8, firstIcon).image, false, (f) => onIcon(f) && /ink colour/.test(f.reason), base, baseCpu],
+      ['cpu-icon-wrong-glyph', await pair(wrongGlyphJs(rowIcon.x, rowIcon.y)), false, on(rowIcon), base, baseCpu],
     ];
-    for (const [name, img, expectPass, why, board = base] of cases) {
-      const c = compareStatic(board.image, img, { ...manifest.defaults, textBoxes: board.textBoxes });
+    for (const [name, img, expectPass, why, board = base, icons = null] of cases) {
+      const c = compareStatic(board.image, img, { ...manifest.defaults, textBoxes: board.textBoxes, iconMock: icons?.image });
       const dir = path.join(outDir, 'self-test', name.replace(/[^\w.-]/g, '_'));
       fs.mkdirSync(dir, { recursive: true });
       writePng(path.join(dir, 'diff.png'), c.image);
@@ -497,7 +608,7 @@ async function selfTest(o, manifest) {
     console.log(`self-test ${exit ? 'FAILED' : 'passed'} · ${browser.version} · report ${path.join(outDir, 'report.md')}`);
     return exit;
   } finally {
-    await browser.close();
+    await boards.close();
   }
 }
 
@@ -520,17 +631,17 @@ async function run(o) {
   if (scenes.length) {
     meta.mockup = requireFile(path.resolve(main, o.mockup ?? manifest.mockup), 'mockup');
     if (o.appDir) requireFile(meta.appDir, 'app capture directory');
-    const browser = await launchChrome({ chromePath: o.chrome });
-    meta.chrome = browser.version;
+    const boards = await launchBoards({ chromePath: o.chrome });
+    meta.chrome = boards.version;
     try {
       for (const s of scenes) {
-        const r = await runScene(browser, meta.mockup, s, manifest.defaults, { ...o, appDir: meta.appDir, captureApp: !o.appDir }, outDir);
+        const r = await runScene(boards, meta.mockup, s, manifest.defaults, { ...o, appDir: meta.appDir, captureApp: !o.appDir }, outDir);
         applyRequests([r], requests);
         results.push(r);
         console.log(`${r.status.toUpperCase().padEnd(5)} ${s.name}${r.reasons.length ? ` — ${r.reasons.join('; ')}` : ''}`);
       }
     } finally {
-      await browser.close();
+      await boards.close();
     }
   }
   const regs = baseline ? regressions(results, baseline) : [];
