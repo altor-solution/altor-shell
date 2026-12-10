@@ -316,6 +316,8 @@ export component TermHeader inherits Rectangle {
         }
         VerticalLayout {
             alignment: center;
+            // Slint sets Segoe UI 1 px lower in its line than the browser: the two lines are centred 1 px higher.
+            padding-bottom: 2px;
             horizontal-stretch: 1;
             Text {
                 height: 20.3px;

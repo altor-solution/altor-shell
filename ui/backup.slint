@@ -416,7 +416,7 @@ component RestoreFileCard inherits Rectangle {
             Text { height: 20px; text: root.file.name; color: Theme.text; font-size: 13.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
             Text { height: 17px; text: root.file.meta; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; overflow: elide; }
         }
-        VerticalLayout { alignment: center; LinkText { text: "Change"; clicked => { root.change(); } } }
+        VerticalLayout { alignment: center; LinkText { text: "Change"; font-size: 12px; clicked => { root.change(); } } }
     }
 }
 
