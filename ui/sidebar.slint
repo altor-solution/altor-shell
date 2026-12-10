@@ -494,7 +494,9 @@ export component Sidebar inherits Rectangle {
             Seg {
                 x: 12px;
                 y: 192px;
-                width: self.preferred-width;
+                // The board's width (166.45 px with Group picked, 167.5 with Custom: the picked label is 600), on the
+                // whole pixels Chrome paints it at; Slint measures the labels wider.
+                width: self.current == 0 ? 166px : 168px;
                 compact: true;
                 items: ["Group", "Custom"];
                 icons: [Icons.hash, Icons.folder];
