@@ -120,6 +120,8 @@ export component ChangePasswordDialog inherits FocusScope {
             Btn { label: "Cancel"; kind: 4; enabled: !VaultUi.cp-busy; clicked => { Ov.modal = ""; } }
             Btn {
                 label: "Change password";
+                // The board's width (Slint measures the label a little wider), and room for the spinner while busy.
+                width: 134px + (VaultUi.cp-busy ? 14px + 7px : 0px);
                 kind: 1;
                 busy: VaultUi.cp-busy;
                 clicked => { VaultUi.change-password(VaultUi.cp-old, VaultUi.cp-new, VaultUi.cp-confirm); }

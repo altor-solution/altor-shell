@@ -1063,14 +1063,8 @@ export component HostsPage inherits Rectangle {
     // The picked row of the group column (-1 none), for its highlight.
     property <int> group-sel: -1;
     // The group column gives way to the drawer: it narrows to its 1 px edge and fades out. It starts with the drawer's
-    // slide, which the drawer slot holds back a frame (16 ms) to build its content, so the list does not move first.
-    property <bool> groups-folded;
-    Timer {
-        interval: 16ms;
-        running: root.groups-folded != HostsBridge.ed-open;
-        triggered => { root.groups-folded = HostsBridge.ed-open; }
-    }
-    init => { root.groups-folded = HostsBridge.ed-open; }
+    // slide, on the tick the drawer is asked for, so the list and the drawer move together.
+    property <bool> groups-folded: HostsBridge.ed-open;
     property <length> groups-width: root.groups-folded ? 1px : Theme.group-column-width;
     animate groups-width { duration: Theme.d-drawer; easing: Ease.drawer; }
     property <float> groups-opacity: root.groups-folded ? 0 : 1;

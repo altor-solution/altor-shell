@@ -346,6 +346,8 @@ component AuthInput inherits Rectangle {
             y: 3px;
             size: 28px;
             icon-size: 15px;
+            // 6.5 px in on the board, which the browser paints at 6 and Slint at 7.
+            icon-y: 6px;
             icon: root.shown ? Icons.eye-off : Icons.eye;
             tint: Theme.muted;
             clicked => { root.shown = !root.shown; }
