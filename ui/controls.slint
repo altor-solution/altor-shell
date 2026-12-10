@@ -1076,7 +1076,7 @@ export component Avatar inherits Rectangle {
         : root.status == Tone.danger ? Theme.danger : Theme.faint;
     animate dot-color { duration: Theme.d-drawer; easing: Ease.css; }
     // The pulse: 2.4 s, the ring growing to 2.1x and fading out over the first 70 % (eased out), then gone.
-    property <float> pulse-e: ease-out(min(1, mod(Theme.clock / 1ms, 2400) / 2400 / 0.7));
+    property <float> pulse-e: ease-out(min(1, mod(Theme.pulse-clock / 1ms, 2400) / 2400 / 0.7));
     property <bool> pulsing: root.dot && root.status == Tone.ok;
     // The browser snaps each box it paints to the window's pixel grid (every edge rounded) while text stays where the
     // layout put it: the tile, the dot and its ring each land on whole pixels; the monogram follows the unsnapped box.
