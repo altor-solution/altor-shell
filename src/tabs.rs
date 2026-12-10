@@ -100,8 +100,9 @@ pub enum Signin {
     Password,
     KeyboardInteractive,
     KeyFile(PathBuf),
-    /// A key kept in the vault, read from it again on every reconnect.
-    SavedKey(String),
+    /// A key kept in the vault (its id), read from it again on every reconnect; `label` is the key's name, which the
+    /// status strip shows.
+    SavedKey { id: String, label: String },
 }
 
 /// A lost connection: the reason shown to the user and what it means for retrying.
@@ -827,6 +828,28 @@ impl Tabs {
         }
     }
 
+    /// Screenshot harness only: dates SSH tab `id`'s connection `ago` back, so its row and header word a connection
+    /// that has been up that long.
+    #[cfg(debug_assertions)]
+    pub fn set_connected_for_harness(&mut self, id: TabId, ago: Duration) {
+        if let Some(Kind::Ssh(ssh)) = self.list.iter_mut().find(|t| t.id == id).map(|t| &mut t.kind) {
+            ssh.connected_at = Instant::now().checked_sub(ago);
+            self.sync();
+        }
+    }
+
+    /// Screenshot harness only: shows `output` in tab `id`'s terminal as if its shell had printed it, over a link that
+    /// goes nowhere (what the terminal answers is dropped).
+    #[cfg(debug_assertions)]
+    pub fn show_output_for_harness(&mut self, id: TabId, output: Vec<u8>) {
+        let Some(view) = self.views.get_mut(&id) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The receiver keeps what was sent after the sender is gone.
+        let _ = tx.send(PtyEvent::Data(output));
+        let (cols, rows) = view.cells();
+        view.attach(Terminal::with_transport(Box::new(HarnessLink), rx, cols as u16, rows as u16));
+    }
+
     /// Adds a tab for `view` at the end and shows it.
     pub fn open(&mut self, view: TermView) -> TabId {
         let title = self.shell.clone();
@@ -1318,7 +1341,8 @@ impl Tabs {
                     Signin::Password => "password".to_string(),
                     Signin::KeyboardInteractive => "keyboard-interactive".to_string(),
                     Signin::KeyFile(path) => format!("key {}", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())),
-                    Signin::SavedKey(_) => "saved key".to_string(),
+                    Signin::SavedKey { label, .. } if !label.is_empty() => format!("key {label}"),
+                    Signin::SavedKey { .. } => "saved key".to_string(),
                 };
                 match &ssh.key_type {
                     Some(key_type) => format!("SSH · {auth} · {key_type}"),
@@ -1605,8 +1629,8 @@ fn header_state(ssh: &SshTab, status: Status) -> String {
             None => "Connected".to_string(),
             Some(open) => match open.as_secs() / 60 {
                 0 => "Connected".to_string(),
-                mins @ 1..60 => format!("Connected {mins} min"),
-                _ => format!("Connected {}", uptime(open)),
+                mins @ 1..60 => format!("Connected · {mins} min"),
+                _ => format!("Connected · {}", uptime(open)),
             },
         },
     }
@@ -1647,6 +1671,23 @@ fn shell_name() -> String {
 fn monogram(shell: &str) -> &'static str {
     let shell = shell.to_ascii_lowercase();
     if shell.starts_with("pwsh") || shell.starts_with("powershell") { "PS" } else { ">_" }
+}
+
+/// The screenshot harness's stand-in for a shell's link: takes everything and sends it nowhere.
+#[cfg(debug_assertions)]
+struct HarnessLink;
+
+#[cfg(debug_assertions)]
+impl altor_shell_core::term::Transport for HarnessLink {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn resize(&mut self, _: u16, _: u16) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn close(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1881,6 +1922,15 @@ mod tests {
     }
 
     #[test]
+    fn the_status_strip_names_the_saved_key_a_tab_signed_in_with() {
+        let mut tabs = Tabs::new(Fonts::load(None), false);
+        let target = Target { host: "h".into(), port: 22, user: "u".into() };
+        let signin = Signin::SavedKey { id: "key-1".into(), label: "laptop-2026".into() };
+        tabs.open_ssh(ConnKey::Host("web".into()), target, "web", None, signin);
+        assert_eq!(tabs.endpoint(), "SSH · key laptop-2026");
+    }
+
+    #[test]
     fn the_hosts_page_hears_of_a_saved_hosts_tab_state_changes_and_nothing_else() {
         let mut tabs = Tabs::new(Fonts::load(None), false);
         let target = Target { host: "h".into(), port: 22, user: "u".into() };
@@ -2089,7 +2139,7 @@ mod tests {
         }
         let up = tabs.active_link();
         assert_eq!(up.title, "h");
-        assert_eq!(up.state, "Connected 11 min");
+        assert_eq!(up.state, "Connected · 11 min");
         tabs.ssh_lost(&key(), 1, "keepalive timed out\u{1b}[2J", LostKind::Network, false, now);
         let link = tabs.active_link();
         assert_eq!(link.state, "Disconnected");

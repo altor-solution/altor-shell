@@ -280,7 +280,6 @@ fn live_counts() -> BackupCounts {
 }
 
 /// A file is being dragged over the window: the drop zone lights up while the Restore dialog waits for a file.
-#[allow(dead_code, reason = "called by the window hook once it routes hovered files here")]
 pub(crate) fn os_hover(ctx: &Rc<AppCtx>, over: bool) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let waiting = ui.global::<Ov>().get_modal() == "backup-restore" && ui.global::<BackupBridge>().get_restore_step() == 0;

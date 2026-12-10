@@ -328,13 +328,23 @@ impl SshSession {
             Signin::Password => Ok(Auth::Password(None)),
             Signin::KeyboardInteractive => Ok(Auth::KeyboardInteractive),
             Signin::KeyFile(path) => read_key_at(&path).map(|key| Auth::Key { key, passphrase: None }),
-            Signin::SavedKey(key_id) => match self.vault.try_borrow() {
+            Signin::SavedKey { id: key_id, .. } => match self.vault.try_borrow() {
                 Ok(guard) => match guard.as_ref() {
                     Some(vault) => saved_key(vault, &key_id).map(|(key, passphrase)| Auth::Key { key, passphrase }),
                     None => Err("The vault is locked.".to_string()),
                 },
                 Err(_) => Err("Busy, try again.".to_string()),
             },
+        }
+    }
+
+    /// The name of the vault key `key_id`, which the status strip shows; empty while the vault cannot be read or the
+    /// key is gone.
+    fn key_label(&self, key_id: &str) -> String {
+        let Ok(guard) = self.vault.try_borrow() else { return String::new() };
+        match guard.as_ref().map(|vault| vault.get(key_id)) {
+            Some(Ok(Some(Item { data: ItemData::Key(key), .. }))) => key.label.clone(),
+            _ => String::new(),
         }
     }
 
@@ -798,7 +808,10 @@ pub fn connect_host(ctx: &Rc<AppCtx>, host_id: HostId, spec: ConnectSpec) -> Res
     let (signin, auth) = match auth {
         HostAuth::Password(password) => (Signin::Password, Auth::Password(password)),
         HostAuth::Interactive => (Signin::KeyboardInteractive, Auth::KeyboardInteractive),
-        HostAuth::Key { key_id, key, passphrase } => (Signin::SavedKey(key_id), Auth::Key { key, passphrase }),
+        HostAuth::Key { key_id, key, passphrase } => {
+            let label = ctx.ssh.try_borrow().map(|s| s.key_label(&key_id)).unwrap_or_default();
+            (Signin::SavedKey { id: key_id, label }, Auth::Key { key, passphrase })
+        }
     };
     let key = ConnKey::Host(host_id);
     {

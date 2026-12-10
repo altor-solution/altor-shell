@@ -3,6 +3,7 @@
 //! Everything goes through the `russh::keys` re-exports, so the key crate version always matches the one the
 //! connection code signs with. Private key text and passphrases travel in `Zeroizing` buffers and are never logged.
 
+use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::ssh_key::rand_core::{TryCryptoRng, TryRng, UnwrapErr};
 use russh::keys::ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, PublicKey};
 use russh::keys::{Error as KeyError, decode_secret_key};
@@ -179,6 +180,17 @@ pub fn generate_key(kind: GenKind, comment: &str, passphrase: Option<&str>) -> R
     Ok(Generated { private, info })
 }
 
+/// The Ed25519 key pair of a fixed 32-byte `seed`, with `comment` in its public line: the same seed always gives the
+/// same key, so made-up key material (a demo vault) reads the same on every launch. Anyone who knows the seed holds
+/// the private key: never use it for a real one.
+pub fn generate_ed25519_from_seed(seed: &[u8; 32], comment: &str) -> Result<Generated, String> {
+    let mut key = PrivateKey::from(Ed25519Keypair::from_seed(seed));
+    key.set_comment(comment);
+    let info = info_of(&key);
+    let private = key.to_openssh(LineEnding::LF).map_err(|e| format!("Could not write the key: {e}"))?;
+    Ok(Generated { private, info })
+}
+
 #[cfg(test)]
 mod tests {
     use russh::keys::ssh_key::private::{Ed25519Keypair, RsaKeypair};
@@ -287,6 +299,17 @@ mod tests {
         assert_eq!(parse_private_key(&made.private, None), KeyParse::NeedsPassphrase);
         assert_eq!(parse_private_key(&made.private, Some("nope")), KeyParse::WrongPassphrase);
         assert_eq!(info(parse_private_key(&made.private, Some(PASS))), made.info);
+    }
+
+    #[test]
+    fn a_seeded_key_is_the_same_on_every_call_and_differs_from_another_seed() {
+        let made = generate_ed25519_from_seed(&[7; 32], "laptop-2026").unwrap();
+        let again = generate_ed25519_from_seed(&[7; 32], "laptop-2026").unwrap();
+        assert_eq!(made.info, again.info);
+        assert_eq!(made.info.kind, "ED25519");
+        assert!(made.info.public.ends_with(" laptop-2026"));
+        assert_eq!(info(parse_private_key(&made.private, None)), made.info);
+        assert_ne!(generate_ed25519_from_seed(&[8; 32], "laptop-2026").unwrap().info.fingerprint, made.info.fingerprint);
     }
 
     #[test]

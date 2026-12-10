@@ -61,7 +61,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use altor_shell_core::keys::{GenKind, generate_key};
+use altor_shell_core::keys::generate_ed25519_from_seed;
+use altor_shell_core::settings::{self as core_settings, Settings};
 use altor_shell_core::sftp::{EntryKind, FsEntry};
 use altor_shell_core::sftp_transfer::{Direction, TransferState, TransferUpdate};
 use altor_shell_core::ssh::{ConnKey, Target};
@@ -79,7 +80,7 @@ use crate::tabs::{Active, GroupId, ROW_DROP, ROW_TERM, Signin, Status, TabId, Ta
 use crate::vault_ui::KeyStore;
 use crate::{
     App, AuthBridge, AuthMode, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge,
-    HostsBridge, KeysBridge, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay,
+    HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay,
     ssh_session,
 };
 
@@ -91,6 +92,7 @@ const HOST_API: &str = "demo-host-staging-api";
 const HOST_DB: &str = "demo-host-db-primary";
 const HOST_BASTION: &str = "demo-host-bastion";
 const HOST_PI: &str = "demo-host-raspberry";
+const KEY_LAPTOP: &str = "demo-key-laptop";
 const GROUP_PRODUCTION: &str = "demo-group-production";
 const FORWARD_POSTGRES: &str = "demo-forward-postgres";
 const KNOWN_FIRST: &str = "demo-known-0";
@@ -131,11 +133,16 @@ const LEG_LEAD: Duration = Duration::from_millis(0);
 /// Mockup ms between the end of a motion page's first leg and its second, so the first leg's last frame and the second
 /// leg's first are two states (`LEG_GAP_MS` in scripts/visual-gate-cdp.mjs; a gate test keeps them equal).
 const LEG_GAP_MS: u64 = 50;
-/// Top-left corner of the Settings font trigger, for the select start page.
-const SELECT_AT: (f32, f32) = (1022.0, 311.0);
-/// Where the boards open a server row's context menu, and the folders menu of the server's "srv" crumb (under its ›).
+/// Top-left corner and width of the Settings font trigger, for the select start page.
+const SELECT_AT: (f32, f32) = (886.0, 168.0);
+const SELECT_W: f32 = 204.0;
+/// The boards' font list, and the font they show picked (the bundled one, as a fresh vault has it).
+const BOARD_FONTS: [&str; 4] = ["JetBrains Mono (bundled)", "Cascadia Mono", "Consolas", "Geist Mono"];
+const BOARD_FONT: &str = "JetBrains Mono (bundled)";
+/// Where the boards open a server row's context menu, and the folders menu of the server's "srv" crumb (4 px under its
+/// ›, where the crumb asks for it).
 const FILES_MENU_AT: (f32, f32) = (1138.0, 351.0);
-const CRUMB_MENU_AT: (f32, f32) = (1011.0, 129.0);
+const CRUMB_MENU_AT: (f32, f32) = (1011.0, 133.0);
 /// More of the boards' first-leg durations (ms): the transfers list, the terminal / files swap, a colour scheme pick.
 const QUEUE_MS: u64 = 340;
 const VIEW_SWAP_MS: u64 = 300;
@@ -171,6 +178,10 @@ const LOCKED_VAULT_PAGES: [&str; 3] = ["auth-unlock", "auth-switch", "export-loc
 const LOCK_SCREEN_AFTER: Duration = Duration::from_millis(400);
 /// The boards' Self-hosted server, its check's answer and the Altor Cloud account.
 const SYNC_URL: &str = "https://sync.example.net";
+/// The access token the demo vault keeps for that server; never sent anywhere.
+const SYNC_TOKEN: &str = "altor_tk_8a7d6f";
+/// How long the boards' SSH sessions have been connected.
+const CONNECTED_FOR: Duration = Duration::from_secs(11 * 60);
 const PROBE_ANSWER: &str = "altor-server 0.3.1 · access-token mode · 38 ms";
 const ACCOUNT_EMAIL: &str = "tu@altor.dev";
 
@@ -280,9 +291,14 @@ fn demo_items() -> Result<Vec<Item>, String> {
     items.push(item("demo-group-homelab", ItemData::Group(Group { name: "Home lab".into(), parent_id: None })));
 
     // The RSA keys carry Ed25519 material under their RSA label: generating RSA keys would slow every fresh launch.
-    let keys = [("demo-key-laptop", "laptop-2026", None), ("demo-key-deploy", "deploy-rsa", Some("RSA 4096")), ("demo-key-hiep", "hiep", Some("RSA 2048"))];
-    for (id, label, rsa) in keys {
-        let made = generate_key(GenKind::Ed25519, label, None)?;
+    // Each key comes from a fixed seed, so its fingerprint and public key read the same on every launch.
+    let keys = [
+        (KEY_LAPTOP, "laptop-2026", None, [1; 32]),
+        ("demo-key-deploy", "deploy-rsa", Some("RSA 4096"), [2; 32]),
+        ("demo-key-hiep", "hiep", Some("RSA 2048"), [3; 32]),
+    ];
+    for (id, label, rsa, seed) in keys {
+        let made = generate_ed25519_from_seed(&seed, label)?;
         let kind = rsa.map_or(made.info.kind, str::to_owned);
         items.push(item(
             id,
@@ -299,8 +315,8 @@ fn demo_items() -> Result<Vec<Item>, String> {
     let (prod, home) = (Some(GROUP_PRODUCTION), Some("demo-group-homelab"));
     let (by_key, password, interactive) = (AuthMethod::Key, AuthMethod::Password, AuthMethod::KeyboardInteractive);
     let hosts = [
-        (HOST_OVH, "ovh-relay", "203.0.113.50", 22, "root", prod, by_key, Some("demo-key-laptop"), "debian"),
-        (HOST_API, "staging-api", "10.0.4.21", 22, "deploy", prod, by_key, Some("demo-key-laptop"), "ubuntu"),
+        (HOST_OVH, "ovh-relay", "203.0.113.50", 22, "root", prod, by_key, Some(KEY_LAPTOP), "debian"),
+        (HOST_API, "staging-api", "10.0.4.21", 22, "deploy", prod, by_key, Some(KEY_LAPTOP), "ubuntu"),
         (HOST_DB, "db-primary", "10.0.4.10", 2222, "postgres", prod, by_key, Some("demo-key-deploy"), "debian"),
         (HOST_PI, "raspberry", "192.168.1.99", 22, "root", home, password, None, "ubuntu"),
         ("demo-host-nas-home", "nas-home", "192.168.1.20", 22, "admin", home, password, None, "synology"),
@@ -370,6 +386,13 @@ fn demo_items() -> Result<Vec<Item>, String> {
             }),
         ));
     }
+
+    // Sync set up with the boards' server, so the open vault reads as synced with it (the harness never dials it).
+    // Not on motion-auth-enter: the vault locks there, and the boards' lock screen is a local vault's.
+    if page() != "motion-auth-enter" {
+        let sync = sync::SyncConfig { url: SYNC_URL.into(), token: SYNC_TOKEN.into() };
+        items.push(item(core_settings::VAULT_ITEM_ID, ItemData::Settings(Settings { sync: Some(sync), ..Settings::default() })));
+    }
     Ok(items)
 }
 
@@ -434,6 +457,8 @@ fn point_when_settled(ui: &App, scale: f32, pointer: Option<(f32, f32, bool)>) {
 /// Sets the lock screen up as `page` shows it. Every password field starts empty, as on the boards.
 fn show_on_lock_screen(ui: &App, page: &str, scale: f32) {
     ui.global::<VaultUi>().set_password("".into());
+    // The boards show "Remember on this device" on; the harness keychain keeps nothing, so it is only drawn.
+    ui.global::<VaultUi>().set_remember(true);
     let b = ui.global::<AuthBridge>();
     match page {
         "auth-local-restore" => b.set_local_view(AuthView::Restore),
@@ -532,19 +557,24 @@ fn vault_page(ui: &App, page: Page) {
     ui.invoke_show_vault();
 }
 
-/// The terminals of the boards: ovh-relay (pinned) and staging-api (Production) running, and a local pwsh; the tabs
-/// the app opened itself are closed. Returns the ids in that order.
+/// The terminals of the boards: ovh-relay (pinned) and staging-api (Production) running for 11 minutes, signed in
+/// with the key laptop-2026, ovh-relay showing the boards' screen, and a local pwsh; the tabs the app opened itself
+/// are closed. Returns the ids in that order.
 fn demo_terminals(ctx: &Rc<AppCtx>) -> Option<[TabId; 3]> {
     let mut tabs = ctx.tabs.try_borrow_mut().ok()?;
     let first: Vec<TabId> = tabs.model().iter().map(|t| t.id).collect();
-    let ssh = |tabs: &mut crate::tabs::Tabs, host: &str, label: &str, address: &str, user: &str, status: Status| {
+    let ssh = |tabs: &mut crate::tabs::Tabs, host: &str, label: &str, address: &str, user: &str, os: &str| {
         let target = Target { host: address.into(), port: 22, user: user.into() };
-        let id = tabs.open_ssh(ConnKey::Host(host.into()), target, label, None, Signin::Password);
-        tabs.set_status_for_harness(id, status);
+        let signin = Signin::SavedKey { id: KEY_LAPTOP.into(), label: "laptop-2026".into() };
+        let avatar = Some(crate::hosts::avatar(os, label));
+        let id = tabs.open_ssh(ConnKey::Host(host.into()), target, label, avatar, signin);
+        tabs.set_status_for_harness(id, Status::Running);
+        tabs.set_connected_for_harness(id, CONNECTED_FOR);
         id
     };
-    let ovh = ssh(&mut tabs, HOST_OVH, "ovh-relay", "203.0.113.50", "root", Status::Running);
-    let api = ssh(&mut tabs, HOST_API, "staging-api", "10.0.4.21", "deploy", Status::Running);
+    let ovh = ssh(&mut tabs, HOST_OVH, "ovh-relay", "203.0.113.50", "root", "debian");
+    let api = ssh(&mut tabs, HOST_API, "staging-api", "10.0.4.21", "deploy", "ubuntu");
+    tabs.show_output_for_harness(ovh, ovh_relay_screen());
     let pwsh = tabs.new_local();
     tabs.rename(pwsh, "pwsh");
     for id in first {
@@ -553,6 +583,40 @@ fn demo_terminals(ctx: &Rc<AppCtx>) -> Option<[TabId; 3]> {
     tabs.toggle_pin(ovh);
     tabs.activate(Active::Tab(ovh));
     Some([ovh, api, pwsh])
+}
+
+/// What ovh-relay's terminal shows on the boards, each part in the colour the boards give it, the cursor after the
+/// last prompt.
+fn ovh_relay_screen() -> Vec<u8> {
+    const GREEN: &str = "\x1b[38;2;52;211;153m";
+    const BLUE: &str = "\x1b[38;2;96;205;255m";
+    const DIM: &str = "\x1b[38;2;111;118;127m";
+    const BRIGHT: &str = "\x1b[1;38;2;255;255;255m";
+    const OFF: &str = "\x1b[0m";
+    let prompt = format!("{GREEN}root@ovh-relay{OFF}:{BLUE}~{OFF}#");
+    let log = |status: &str, ts: &str| format!("{DIM}{{\"level\":\"info\",\"ts\":{ts},\"msg\":\"handled request\",\"status\":{status}}}{OFF}");
+    let lines = [
+        "Welcome to Debian GNU/Linux 12 (bookworm) (GNU/Linux 6.8.0-49-generic x86_64)".to_owned(),
+        String::new(),
+        "  System load:  0.08               Processes:             142".to_owned(),
+        "  Usage of /:   41.2% of 77.35GB   Users logged in:       1".to_owned(),
+        "  Memory usage: 23%                IPv4 address for eth0: 203.0.113.50".to_owned(),
+        String::new(),
+        format!("{DIM}Last login: Mon Dec  8 19:42:11 2026 from 198.51.100.4{OFF}"),
+        format!("{prompt} systemctl status caddy --no-pager"),
+        format!("{GREEN}\u{25cf}{OFF} caddy.service - Caddy"),
+        format!("     Loaded: loaded (/lib/systemd/system/caddy.service; {GREEN}enabled{OFF})"),
+        format!("     Active: {BRIGHT}active (running){OFF} since Mon 2026-12-08 08:02:17 UTC; 11h ago"),
+        "   Main PID: 812 (caddy)".to_owned(),
+        "      Tasks: 9 (limit: 4553)".to_owned(),
+        "     Memory: 38.4M".to_owned(),
+        format!("{prompt} tail -n 3 /var/log/caddy/access.log"),
+        log("200", "1796731201.2"),
+        log("200", "1796731204.9"),
+        log("304", "1796731210.4"),
+        format!("{prompt} "),
+    ];
+    lines.join("\r\n").into_bytes()
 }
 
 /// Custom mode: Deploy (ovh-relay and staging-api of `terms`), the empty Database, and pwsh in Ungrouped. Returns
@@ -990,9 +1054,16 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
             let f = ui.global::<FilesBridge>();
             match page().as_str() {
                 // Once the Files view is up, as files-menu.
-                "files-crumbs" => later(ui, Duration::from_millis(300), |ui| {
-                    ui.global::<FilesBridge>().invoke_crumb_menu(1, 1, CRUMB_MENU_AT.0, CRUMB_MENU_AT.1);
-                }),
+                // Once the Files view is up, as files-menu, listing the boards' /srv: the harness tab has no server to
+                // read it from.
+                "files-crumbs" => {
+                    use EntryKind::Dir;
+                    let ctx = ctx.clone();
+                    later(ui, Duration::from_millis(300), move |_| {
+                        let srv = vec![fs_entry("app", Dir, 0, (TODAY, 0, 8, 2), 0o755), fs_entry("backups", Dir, 0, (12, 7, 12, 0), 0o750)];
+                        crate::files::crumb_menu_for_harness(&ctx, 1, 1, CRUMB_MENU_AT.0, CRUMB_MENU_AT.1, srv);
+                    });
+                }
                 "files-edit" => f.set_server_editing(true),
                 "files-filter" => files_filtered(ctx, ovh),
                 "files-new-folder" => f.set_server_new_folder(true),
@@ -1025,11 +1096,17 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
         }
         "settings-terminal" => settings_page(ui, SECTION_TERMINAL),
         "settings-sync" => settings_page(ui, SECTION_SYNC),
-        "settings-security" => settings_page(ui, SECTION_SECURITY),
+        // The boards' Remember select reads "For 7 days", which it does while the vault key is remembered: drawn only,
+        // the harness keychain keeps nothing.
+        "settings-security" => {
+            settings_page(ui, SECTION_SECURITY);
+            ui.global::<VaultUi>().set_remember(true);
+        }
         "settings-about" => settings_page(ui, SECTION_ABOUT),
         "settings-backup" => settings_page(ui, SECTION_BACKUP),
         "change-password" => {
             settings_page(ui, SECTION_SECURITY);
+            ui.global::<VaultUi>().set_remember(true);
             later(ui, DIALOG_AFTER, |ui| ui.global::<Prefs>().invoke_change_password());
         }
         "export" => {
@@ -1054,17 +1131,26 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
         }
         "motion-auth-enter" => {
             vault_page(ui, Page::Hosts);
-            fire_motion(ui, scale, |ui| ui.invoke_lock_vault());
+            // The lock screen comes up with Remember on, as on the boards (drawn only).
+            fire_motion(ui, scale, |ui| {
+                ui.invoke_lock_vault();
+                ui.global::<VaultUi>().set_remember(true);
+            });
         }
         "select" => {
             ui.invoke_show_vault();
             ui.set_settings_shown(true);
             ui.global::<Prefs>().invoke_font_open();
             let ov = ui.global::<Ov>();
-            // Where the Font trigger sits on the 1440 x 900 Settings page, read off a capture of it.
+            // Where the Font trigger sits on the 1440 x 900 Settings page, read off a capture of it. It opens the list
+            // without a search field, as the boards' select does.
             ov.set_sel_x(SELECT_AT.0);
             ov.set_sel_y(SELECT_AT.1);
-            ov.set_sel_w(240.0);
+            ov.set_sel_w(SELECT_W);
+            ov.set_sel_search(false);
+            // This machine's monospace fonts are not the boards': the list shows the boards' four.
+            let fonts = BOARD_FONTS.map(|name| MenuRow { id: name.into(), label: name.into(), check: name == BOARD_FONT, ..Default::default() });
+            ov.set_sel_options(ModelRc::new(VecModel::from(fonts.to_vec())));
             ov.set_sel_h(34.0);
             ov.set_sel_id("font".into());
             ov.set_sel_query("".into());

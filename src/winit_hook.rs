@@ -68,6 +68,12 @@ pub fn install(ui: &App, ctx: Rc<AppCtx>, focused: Rc<Cell<bool>>) {
 /// Files held over the Keychain page light its drop zone instead of the Files view's; a file dropped while the Restore
 /// dialog waits for one is the backup to restore.
 fn page_input(event: &WindowEvent, mods: ModifiersState, ctx: &Rc<AppCtx>) -> bool {
+    // A file held over the window lights the Restore dialog's drop zone while it waits for one.
+    match event {
+        WindowEvent::HoveredFile(_) => backup_ui::os_hover(ctx, true),
+        WindowEvent::HoveredFileCancelled => backup_ui::os_hover(ctx, false),
+        _ => {}
+    }
     match event {
         WindowEvent::HoveredFile(path) if keychain_shown(ctx) => {
             keychain::os_hover(ctx, Some(path));
