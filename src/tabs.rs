@@ -30,6 +30,10 @@ const RECONNECTED_NOTICE: &str = "--- reconnected ---";
 const REASON_MAX: usize = 200;
 /// How often the uptime on connected SSH rows is brought up to date.
 const UPTIME_REFRESH: Duration = Duration::from_secs(1);
+/// How long a dropped terminal's drag ghost stays, settling onto its row, before it is removed.
+const GHOST_REMOVE: Duration = Duration::from_millis(320);
+/// How long a closed terminal's row stays in the list while it slides out.
+const ROW_LEAVE: Duration = Duration::from_millis(240);
 
 /// `TermRow.kind` values: a group head, a terminal, the line after a group's pinned terminals, an empty group's drop
 /// zone.
@@ -43,12 +47,17 @@ const ICON_HASH: i32 = 1;
 const ICON_FOLDER: i32 = 2;
 /// Row heights in the Terminals section, in logical pixels; a head includes the gap above it, a drop zone its margins.
 const HEAD_H: f32 = 34.0;
-const TERM_H: f32 = 44.0;
-const DIVIDER_H: f32 = 1.0;
-const DROP_H: f32 = 40.0;
-/// Tint of a group without one of its own (Local, Ungrouped); custom groups cycle through `CUSTOM_TINTS` tints.
+const TERM_H: f32 = 46.0;
+const DIVIDER_H: f32 = 7.0;
+/// A drop zone: `DROP_GAP` of space, then a row holding its box (a 12 px line at 1.45, 8 px padding and the 1 px edge
+/// above and below) with 2 px above and under it. The box keeps 6 px above and 2 px under it, and the row's centre is
+/// the box's.
+const DROP_GAP: f32 = 4.0;
+const DROP_H: f32 = 39.39;
+/// Tint of a group without one of its own (Local, Ungrouped); custom groups take `CUSTOM_TINTS` in turn (amber,
+/// violet, blue, green, as `Tint.group-ink` numbers them).
 const NO_TINT: i32 = -1;
-const CUSTOM_TINTS: i32 = 4;
+const CUSTOM_TINTS: [i32; 4] = [3, 1, 0, 2];
 /// Bucket keys of local shells (Group mode) and of terminals in no group.
 const LOCAL_BUCKET: &str = "local";
 const UNGROUPED_BUCKET: &str = "ungrouped";
@@ -288,6 +297,12 @@ pub struct Tabs {
     host_groups: HashMap<HostId, (String, String, i32)>,
     /// The custom group the next terminal opened joins.
     pending_group: Option<GroupId>,
+    /// The rows last moved because a group folded or unfolded (they slide on the fold's curve), not by a reorder.
+    fold_motion: bool,
+    /// The terminal dropped by the last drag, whose ghost settles onto its row.
+    dropped: Option<TabId>,
+    /// Rows of closed terminals sliding out, with when each was closed.
+    leaving: Vec<(TermRow, Instant)>,
 }
 
 impl Tabs {
@@ -319,6 +334,9 @@ impl Tabs {
             folded: HashSet::new(),
             host_groups: HashMap::new(),
             pending_group: None,
+            fold_motion: false,
+            dropped: None,
+            leaving: Vec::new(),
         }
     }
 
@@ -334,6 +352,7 @@ impl Tabs {
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.drag = None;
+        self.fold_motion = false;
         self.sync();
     }
 
@@ -351,6 +370,7 @@ impl Tabs {
         if !self.folded.remove(&entry) {
             self.folded.insert(entry);
         }
+        self.fold_motion = true;
         self.sync();
     }
 
@@ -366,6 +386,7 @@ impl Tabs {
                 self.folded.remove(&entry);
             }
         }
+        self.fold_motion = true;
         self.sync();
     }
 
@@ -384,7 +405,8 @@ impl Tabs {
         let id = self.next_group;
         self.next_group += 1;
         let name = clean_name(name).unwrap_or_else(|| "New group".into());
-        self.custom_groups.push(CustomGroup { id, name, tint: (id - 1) % CUSTOM_TINTS });
+        let tint = CUSTOM_TINTS[(id - 1).rem_euclid(CUSTOM_TINTS.len() as i32) as usize];
+        self.custom_groups.push(CustomGroup { id, name, tint });
         self.sync();
         id
     }
@@ -432,7 +454,7 @@ impl Tabs {
     /// The rows a folded group's body does not hide, top to bottom. The model itself keeps a fixed order (each row
     /// stays in its slot while only its `y` changes), so this is the order on screen.
     fn shown_rows(&self) -> Vec<TermRow> {
-        let mut rows: Vec<TermRow> = self.rows.iter().filter(|r| r.edge > r.y).collect();
+        let mut rows: Vec<TermRow> = self.rows.iter().filter(|r| r.edge > r.y && !r.leaving).collect();
         rows.sort_by(|a, b| a.y.total_cmp(&b.y));
         rows
     }
@@ -447,6 +469,9 @@ impl Tabs {
         let hit = self.shown_rows().into_iter().find(|r| r.kind == ROW_TERM && y >= r.y && y < r.y + r.h);
         if let Some(row) = hit {
             self.drag = Some(Drag { id: row.id, start: y, grab: y - row.y, moving: false, y, over: None });
+            if self.dropped.take().is_some() {
+                self.sync();
+            }
         }
     }
 
@@ -464,6 +489,7 @@ impl Tabs {
                 return false;
             }
             drag.moving = true;
+            self.fold_motion = false;
             // Ungrouped shows up as a target while dragging.
             self.sync();
         }
@@ -622,8 +648,8 @@ impl Tabs {
             push(&mut rows, &mut y, head, HEAD_H);
             // The body is laid out whole even when folded: folding moves its bottom edge up over the rows (they are
             // clipped, not removed), so they stay in their model slots and the fold animates as one edge.
-            let body = rows.len();
-            let mut edge = y;
+            let body = rows.len() - 1;
+            let body_y = y;
             let mut was_pinned = false;
             for id in &b.ids {
                 let pinned = self.pinned.contains(id);
@@ -646,12 +672,10 @@ impl Tabs {
                     active: it.active,
                     pinned,
                     shortcut: it.shortcut,
+                    settle: if self.dropped == Some(it.id) { millis(GHOST_REMOVE) } else { 0 },
                     ..Default::default()
                 };
                 push(&mut rows, &mut y, row, TERM_H);
-                if !folded || pinned {
-                    edge = y;
-                }
             }
             if b.ids.is_empty() {
                 let target = dragging && over.as_deref() == Some(b.key.as_str());
@@ -660,16 +684,24 @@ impl Tabs {
                     _ => "Drag terminals here".to_owned(),
                 };
                 let drop = TermRow { kind: ROW_DROP, id: b.group.unwrap_or(-1), bucket: b.key.as_str().into(), title: title.into(), drop_target: target, ..Default::default() };
+                y += DROP_GAP;
                 push(&mut rows, &mut y, drop, DROP_H);
             }
-            if !folded {
-                edge = y;
-            }
+            // A folded group shows its head only, pinned terminals included.
+            let edge = if folded { body_y } else { y };
+            // The head too carries where its group's body starts and stops showing, for the guide line under it.
             for row in &mut rows[body..] {
                 row.edge = edge;
+                row.body_y = body_y;
+                row.folded = folded;
             }
             // The next group starts where this one's visible part ends.
             y = edge;
+        }
+        // Closed terminals stay where they were while they slide out.
+        rows.extend(self.leaving.iter().map(|(row, _)| row.clone()));
+        for row in &mut rows {
+            row.folding = self.fold_motion;
         }
         rows
     }
@@ -888,6 +920,15 @@ impl Tabs {
     /// it, else the vault.
     pub fn close(&mut self, id: TabId) -> bool {
         let Some(at) = self.list.iter().position(|t| t.id == id) else { return false };
+        // A row on screen slides out; one in a folded group just goes.
+        if let Some(mut row) = self.rows.iter().find(|r| r.kind == ROW_TERM && r.id == id && r.edge > r.y && !r.leaving) {
+            row.leaving = true;
+            row.settle = 0;
+            self.leaving.push((row, Instant::now()));
+        }
+        if self.dropped == Some(id) {
+            self.dropped = None;
+        }
         let tab = self.list.remove(at);
         self.member.remove(&id);
         self.pinned.remove(&id);
@@ -937,7 +978,9 @@ impl Tabs {
     /// Moves every shell's output into its screen. Only the shown terminal is painted; the others catch up when they
     /// are shown. Picks up title changes and shells that ended.
     pub fn pump_all(&mut self) {
-        let mut changed = false;
+        let before = self.leaving.len();
+        self.leaving.retain(|(_, at)| at.elapsed() < ROW_LEAVE);
+        let mut changed = self.leaving.len() != before;
         for tab in &mut self.list {
             let Some(view) = self.views.get_mut(&tab.id) else { continue };
             // An SSH tab never falls back to a local shell: its terminal comes from `attach_shell`.
@@ -1324,7 +1367,15 @@ impl Tabs {
     /// The button went up. A press that never became a drag shows its tab; a drag over an empty custom group (or an
     /// empty Ungrouped) drops the terminal into it. True when what is shown changed.
     pub fn release(&mut self) -> bool {
-        match self.drag.take() {
+        let drag = self.drag.take();
+        if let Some(d) = &drag
+            && d.moving
+            && self.mode == Mode::Custom
+        {
+            self.dropped = Some(d.id);
+            self.fold_motion = false;
+        }
+        match drag {
             Some(drag) if !drag.moving => self.activate(Active::Tab(drag.id)),
             Some(Drag { id, over: Some(over), .. }) if self.mode == Mode::Custom => {
                 let group = self.custom_groups.iter().find(|g| custom_key(g.id) == over).map(|g| g.id);
@@ -1530,6 +1581,11 @@ fn ssh_sub(ssh: &SshTab, status: Status) -> String {
         Some(since) => format!("{address} · {}", uptime(since.elapsed())),
         None => address,
     }
+}
+
+/// Milliseconds of `d`, as a Slint `duration` field takes them.
+fn millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// An IPv6 address in brackets, so that a port can follow it.
@@ -2129,7 +2185,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_group_still_lists_its_pinned_terminals() {
+    fn a_folded_group_hides_all_its_terminals_pinned_ones_too() {
         let mut tabs = Tabs::new(Fonts::load(None), false);
         host_groups(&mut tabs);
         on_host(&mut tabs, "web");
@@ -2137,13 +2193,13 @@ mod tests {
         tabs.toggle_pin(db);
         let bucket = tabs.shown_rows()[0].bucket.to_string();
         tabs.toggle_fold(&bucket);
-        assert_eq!(shape(&tabs), ["# Production +", "db*"]);
+        assert_eq!(shape(&tabs), ["# Production +"]);
         tabs.toggle_fold(&bucket);
         assert_eq!(shape(&tabs), ["# Production", "db*", "---", "web"]);
         // Fold-all folds while any group is open, and opens them all once every one is folded.
         local(&mut tabs, "pwsh");
         tabs.fold_all();
-        assert_eq!(shape(&tabs), ["# Production +", "db*", "# Local +"]);
+        assert_eq!(shape(&tabs), ["# Production +", "# Local +"]);
         tabs.fold_all();
         assert_eq!(shape(&tabs), ["# Production", "db*", "---", "web", "# Local", "pwsh"]);
     }
