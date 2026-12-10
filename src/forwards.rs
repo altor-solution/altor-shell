@@ -22,6 +22,8 @@ use crate::{ForwardRow, ForwardsBridge, Icons, MenuRow, Nav, Tone};
 
 /// How often status changes from the runtime are picked up.
 const TICK: Duration = Duration::from_millis(100);
+/// How long a deleted rule's row folds away before the list drops it: `Theme.d-row-out`.
+const ROW_LEAVE: Duration = Duration::from_millis(260);
 const DEFAULT_SSH_PORT: u16 = 22;
 
 /// Where a started rule is.
@@ -149,15 +151,12 @@ fn kind_letter(kind: ForwardKind) -> &'static str {
     }
 }
 
-/// `127.0.0.1:5433 → localhost:5432`, `remote :8080 → 127.0.0.1:3000`, `SOCKS5 127.0.0.1:1080`.
-fn route(f: &Forward) -> String {
-    let bind = bind_of(&f.bind_addr);
-    match f.kind {
-        ForwardKind::Local => format!("{bind}:{} → {}:{}", f.bind_port, f.dest_host, f.dest_port),
-        ForwardKind::Remote if forward::is_loopback(bind) => format!("remote :{} → {}:{}", f.bind_port, f.dest_host, f.dest_port),
-        ForwardKind::Remote => format!("remote {bind}:{} → {}:{}", f.bind_port, f.dest_host, f.dest_port),
-        ForwardKind::Dynamic => format!("SOCKS5 {bind}:{}", f.bind_port),
-    }
+/// The route's two ends as the table shows them: `127.0.0.1:5432` and `localhost:5432`; a SOCKS proxy has no
+/// destination.
+fn route_ends(f: &Forward) -> (String, String) {
+    let listen = format!("{}:{}", bind_of(&f.bind_addr), f.bind_port);
+    let dest = if f.kind == ForwardKind::Dynamic { String::new() } else { format!("{}:{}", f.dest_host, f.dest_port) };
+    (listen, dest)
 }
 
 /// The table's status cell: text and tone.
@@ -227,6 +226,12 @@ pub fn install(ctx: &Rc<AppCtx>) {
         save(ctx);
     }));
     bridge.on_start_stop(on(start_stop));
+    bridge.on_delete_rule(on(|ctx| {
+        let open = with_page(|page| page.editor.as_ref().and_then(|e| e.id.clone())).flatten();
+        let Some(id) = open else { return };
+        let Some(label) = Saved::read(ctx).and_then(|saved| saved.rule(&id).map(|f| f.label.clone())) else { return };
+        confirm_delete_rule(ctx, &id, &label);
+    }));
     bridge.on_select({
         let ctx = ctx.clone();
         move |id| open_editor(&ctx, Some(id.to_string()))
@@ -406,7 +411,6 @@ fn publish(ctx: &Rc<AppCtx>) {
     if let Some(ui) = ctx.app.upgrade() {
         let nav = ui.global::<Nav>();
         let count = match (&saved, running) {
-            (_, n) if n > 0 => format!("{n} on"),
             (Some(saved), _) if !saved.rules.is_empty() => saved.rules.len().to_string(),
             (Some(_), _) => String::new(),
             (None, _) => nav.get_forwards_count().to_string(),
@@ -514,11 +518,15 @@ fn render_rows(bridge: &ForwardsBridge<'_>, saved: &Saved) {
             .map(|(id, f)| {
                 let run = page.runs.get(id);
                 let (status, tone) = status_cell(run, page.held.get(id));
+                let (listen, dest) = route_ends(f);
                 ForwardRow {
                     id: id.into(),
                     kind: kind_letter(f.kind).into(),
                     label: f.label.as_str().into(),
-                    route: route(f).into(),
+                    listen: listen.into(),
+                    dest: dest.into(),
+                    exposed: !forward::is_loopback(bind_of(&f.bind_addr)),
+                    auto: f.auto_start,
                     host: saved.host_label(f.host_id.as_deref()).into(),
                     status: status.into(),
                     tone,
@@ -924,7 +932,17 @@ fn confirm_delete_rule(ctx: &Rc<AppCtx>, id: &str, label: &str) {
                 if with_page(|page| page.editor.as_ref().and_then(|e| e.id.as_deref()) == Some(id.as_str())).unwrap_or(false) {
                     close_editor(&ctx);
                 }
-                ctx.notify_items_changed(std::slice::from_ref(&id));
+                // The row folds away first; then every page reads the vault without the rule (a running one stops).
+                if let Some(ui) = ctx.app.upgrade() {
+                    ui.global::<ForwardsBridge>().set_leaving(id.as_str().into());
+                }
+                let (ctx, id) = (ctx.clone(), id.clone());
+                Timer::single_shot(ROW_LEAVE, move || {
+                    if let Some(ui) = ctx.app.upgrade() {
+                        ui.global::<ForwardsBridge>().set_leaving("".into());
+                    }
+                    ctx.notify_items_changed(std::slice::from_ref(&id));
+                });
             }
             Err(e) => overlay::toast_error(&format!("Could not delete the rule: {e}")),
         }
@@ -982,5 +1000,12 @@ mod tests {
         assert_eq!(local_address(&rule(ForwardKind::Dynamic, "", 1080, "", 0)), format!("{DEFAULT_BIND}:1080"), "an empty bind address listens on the default");
         assert_eq!(local_address(&rule(ForwardKind::Remote, "0.0.0.0", 8080, "127.0.0.1", 3000)), "127.0.0.1:3000", "a remote rule lands on its destination here");
         assert_eq!(local_address(&rule(ForwardKind::Local, "::1", 8022, "db", 22)), "[::1]:8022");
+    }
+
+    #[test]
+    fn the_table_shows_where_a_rule_listens_and_where_it_forwards_and_a_socks_proxy_has_no_destination() {
+        assert_eq!(route_ends(&rule(ForwardKind::Local, "127.0.0.1", 5432, "localhost", 5432)), ("127.0.0.1:5432".to_owned(), "localhost:5432".to_owned()));
+        assert_eq!(route_ends(&rule(ForwardKind::Remote, "0.0.0.0", 8080, "localhost", 3000)), ("0.0.0.0:8080".to_owned(), "localhost:3000".to_owned()));
+        assert_eq!(route_ends(&rule(ForwardKind::Dynamic, "", 1080, "", 0)), (format!("{DEFAULT_BIND}:1080"), String::new()), "an empty bind address listens on the default");
     }
 }

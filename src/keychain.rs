@@ -11,12 +11,12 @@ use std::time::Duration;
 use altor_shell_core::keys::{self, GenKind, KeyParse, MAX_KEY_FILE_BYTES};
 use altor_shell_core::ssh::HostId;
 use altor_shell_core::vault::{Item, ItemData, Key, UnlockedVault};
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
 use crate::overlay::{Anchor, Item as MenuItem};
-use crate::{Icons, KeyRow, KeysBridge, Nav, Ov, Page, hosts, overlay};
+use crate::{Icons, KeyHostChip, KeyRow, KeysBridge, Nav, Ov, Page, hosts, overlay};
 
 pub type KeyId = String;
 
@@ -55,12 +55,16 @@ struct Decrypting {
     saved_passphrase: Zeroizing<String>,
 }
 
-/// Order of the list, picked from the sort menu; not kept across launches.
+/// How long a deleted key's card plays its exit (fade and shrink) before the list drops it: `Theme.d-overlay`.
+const CARD_LEAVE: Duration = Duration::from_millis(200);
+
+/// Order of the list, picked from the sort menu; not kept across launches. The page opens with the keys most hosts
+/// use first.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum Sort {
-    #[default]
     Name,
     /// Keys that most hosts sign in with first.
+    #[default]
     MostUsed,
     /// By key type, then name.
     Type,
@@ -207,7 +211,8 @@ pub fn refresh(ctx: &Rc<AppCtx>, _ids: &[String]) {
                 b.set_sel_title("".into());
                 b.set_sel_label("".into());
                 b.set_sel_public("".into());
-                b.set_sel_used(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
+                b.set_sel_fingerprint("".into());
+                b.set_sel_used(ModelRc::new(VecModel::from(Vec::<KeyHostChip>::new())));
                 Vec::new()
             }
         },
@@ -270,7 +275,13 @@ fn show_list(ctx: &Rc<AppCtx>) {
             .iter()
             .map(|&i| {
                 let e = &s.entries[i];
-                KeyRow { label: e.label.as_str().into(), sub: sub_line(e).into(), fingerprint: short_fingerprint(&e.fingerprint).into(), index: i as i32 }
+                KeyRow {
+                    label: e.label.as_str().into(),
+                    sub: sub_line(e).into(),
+                    fingerprint: short_fingerprint(&e.fingerprint).into(),
+                    index: i as i32,
+                    used: !e.used_by.is_empty(),
+                }
             })
             .collect();
         let empty = if !rows.is_empty() {
@@ -438,9 +449,12 @@ fn show_detail(ctx: &Rc<AppCtx>) {
             Some((i, e)) => {
                 b.set_selected(i as i32);
                 b.set_sel_title(e.label.as_str().into());
+                b.set_sel_sub(e.kind.as_str().into());
                 b.set_sel_label(e.label.as_str().into());
                 b.set_sel_public(e.public.as_str().into());
-                let used: Vec<SharedString> = e.used_by.iter().map(|(_, label)| label.as_str().into()).collect();
+                b.set_sel_fingerprint(short_fingerprint(&e.fingerprint).into());
+                let used: Vec<KeyHostChip> =
+                    e.used_by.iter().map(|(_, label)| KeyHostChip { name: label.as_str().into(), ..Default::default() }).collect();
                 b.set_sel_used(ModelRc::new(VecModel::from(used)));
             }
             // Closing only clears the selection: the drawer slides out still showing the key's details, which the
@@ -511,14 +525,26 @@ fn ask_delete(ctx: &Rc<AppCtx>, id: &str) {
             };
             match outcome {
                 DeleteOutcome::Deleted => {
-                    STATE.with(|s| {
+                    let index = STATE.with(|s| {
                         let mut s = s.borrow_mut();
                         if s.selected.as_ref() == Some(&id) {
                             s.selected = None;
                         }
+                        s.entries.iter().position(|e| e.id == id)
                     });
-                    ctx.notify_items_changed(&[id.clone()]);
+                    show_detail(&ctx);
                     overlay::toast("Key deleted", None);
+                    // The card fades and shrinks away first; then every page reads the vault without the key.
+                    if let (Some(ui), Some(index)) = (ctx.app.upgrade(), index) {
+                        ui.global::<KeysBridge>().set_leaving(index as i32);
+                    }
+                    let (ctx, id) = (ctx.clone(), id.clone());
+                    Timer::single_shot(CARD_LEAVE, move || {
+                        if let Some(ui) = ctx.app.upgrade() {
+                            ui.global::<KeysBridge>().set_leaving(-1);
+                        }
+                        ctx.notify_items_changed(&[id]);
+                    });
                 }
                 DeleteOutcome::InUse(hosts) => overlay::toast_error(&format!("Still used by {}", hosts.join(", "))),
                 DeleteOutcome::Failed(e) => overlay::toast_error(&format!("Could not delete the key: {e}")),
@@ -568,7 +594,7 @@ fn key_menu(ctx: &Rc<AppCtx>, index: &str, x: f32, y: f32) {
         MenuItem::new(KEY_COPY_FINGERPRINT, "Copy fingerprint").icon(icons.get_fingerprint()),
         MenuItem::new(KEY_SAVE_PUBLIC, "Save public key as…").icon(icons.get_export()),
         MenuItem::separator(),
-        MenuItem::new(KEY_RENAME, "Rename").icon(icons.get_rename()),
+        MenuItem::new(KEY_RENAME, "Rename").icon(icons.get_edit()),
         hosts_row,
         MenuItem::separator(),
         match delete_blocker(used_by.len()) {
