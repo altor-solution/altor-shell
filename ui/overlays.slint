@@ -65,13 +65,15 @@ export component MenuItemRow inherits Rectangle {
                     overflow: elide;
                 }
             }
-            // Key cap, 12 px after what comes before it: 11 px text, 3 / 6 px padding.
-            if r.kbd != "": Rectangle {
+            // Key cap, 12 px after what comes before it: 11 px text, 3 / 6 px padding; on whole pixels as the browser snaps
+            // it: its right end on the window's pixel grid and its top rounded; its width rounded down, as Slint measures the
+            // text a little wider than the browser.
+            if r.kbd != "": kb := Rectangle {
                 width: 12px + km.preferred-width + 12px;
                 Rectangle {
-                    x: 12px;
-                    y: (parent.height - self.height) / 2;
-                    width: parent.width - 12px;
+                    width: floor((km.preferred-width + 12px) / 1phx) * 1phx;
+                    x: round((kb.absolute-position.x + kb.width) / 1phx) * 1phx - kb.absolute-position.x - self.width;
+                    y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
                     height: 17px;
                     border-radius: Theme.radius-kbd;
                     background: Theme.keycap;
@@ -152,8 +154,9 @@ export component PopHost inherits Rectangle {
     property <float> scale: Ov.pop-open ? 0.98 + 0.02 * root.enter : 1 - 0.01 * root.leave;
     property <length> bw: Ov.pop-context ? root.context-w : Ov.pop-w;
     property <length> bh: col.preferred-height;
-    // A context menu is as wide as its longest row, within these bounds.
-    property <length> context-w: clamp(col.preferred-width, 216px, 280px);
+    // A context menu is as wide as its longest row, within these bounds, on whole pixels: Slint measures the text a
+    // little wider than the browser, which draws the menu at the whole pixel below.
+    property <length> context-w: clamp(floor(col.preferred-width / 1phx) * 1phx, 216px, 280px);
     property <MenuPlace> at: Ov.place-at-pointer(Ov.pop-right ? Ov.pop-x - bw : Ov.pop-x, Ov.pop-y, bw, bh, root.width, root.height);
     // Top of the parent row of the open child menu, and the row the pointer rests on before its child menu opens.
     property <length> sub-row-y;
@@ -284,7 +287,7 @@ export component PopHost inherits Rectangle {
     // its longest row.
     if Ov.sub-parent >= 0: sub := Rectangle {
         property <length> sh: subcol.preferred-height;
-        property <length> sw: clamp(subcol.preferred-width, 216px, 280px);
+        property <length> sw: clamp(floor(subcol.preferred-width / 1phx) * 1phx, 216px, 280px);
         property <MenuPlace> place: Ov.place-submenu(box.x, box.x + bw, root.sub-row-y - 5px, self.sw, self.sh, root.width, root.height);
         x: self.place.x;
         y: self.place.y + (Ov.pop-open ? (root.sub-enter - 1) * 4px : root.lift);
