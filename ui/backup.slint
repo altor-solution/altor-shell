@@ -1,6 +1,8 @@
-import { Theme } from "theme.slint";
-import { Btn, DialogFooter } from "controls.slint";
+import { Theme, Ease } from "theme.slint";
+import { Icon, Icons, Collapse } from "primitives.slint";
+import { Btn, Field, Sw, CheckRow, RadioCard, DialogFooter, LinkText } from "controls.slint";
 import { Ov } from "state.slint";
+import { FieldLabel } from "vault-unlock.slint";
 
 // Which kinds of items an export writes.
 export struct BackupIncludes { hosts: bool, keys: bool, known-hosts: bool, forwards: bool, groups: bool, appearance: bool }
@@ -32,6 +34,8 @@ export global BackupBridge {
     in property <BackupFile> restore-file;
     in property <[BackupKindRow]> restore-rows;
     in-out property <RestoreMode> restore-mode: RestoreMode.merge;
+    // A file is dragged over the window while the Restore dialog waits for one: the drop zone lights up.
+    in property <bool> drop-over;
 
     // locked
     callback open-export(bool);
@@ -46,39 +50,642 @@ export global BackupBridge {
     callback restore-apply(RestoreMode);
     callback refresh-old-vaults();
     callback delete-old-vault(string);
+    // How strong a typed password looks, 0 (empty) to 4: the strength meter's lit cells.
+    pure callback password-score(string) -> int;
 }
 
-// Settings → Backup.
-export component BackupSection inherits Rectangle {
+// Settings → Backup: the page's content (the children) under a hook that lists the old vault files when it shows.
+export component BackupSection inherits VerticalLayout {
     init => { BackupBridge.refresh-old-vaults(); }
 }
 
-component BackupDialogShell inherits FocusScope {
+// The board's 1.5 px dashed edge (3 px dashes 5 px apart) along the straight sides of a box.
+component DropDashes inherits Rectangle {
+    in property <color> stroke;
+    in property <length> radius: 9px;
+    property <int> nx: max(0, floor((root.width - 2 * root.radius) / 5px));
+    property <int> ny: max(0, floor((root.height - 2 * root.radius) / 5px));
+    for i in root.nx: Rectangle { x: root.radius + i * 5px; y: 0px; width: 3px; height: 1px; background: root.stroke; }
+    for i in root.nx: Rectangle { x: root.radius + i * 5px; y: root.height - 1px; width: 3px; height: 1px; background: root.stroke; }
+    for i in root.ny: Rectangle { x: 0px; y: root.radius - 2px + i * 5px; width: 1px; height: 3px; background: root.stroke; }
+    for i in root.ny: Rectangle { x: root.width - 1px; y: root.radius - 2px + i * 5px; width: 1px; height: 3px; background: root.stroke; }
+}
+
+// The board's `.fpick`: a dashed box naming the picked file (or what to pick), its border turning accent on hover.
+export component BackupFilePick inherits Rectangle {
+    in property <string> name;
+    in property <string> placeholder;
+    callback browse();
+    height: 42px;
+    border-radius: Theme.radius-control;
+    background: ta.has-hover ? Theme.radio-card-on : Theme.inset;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.accent : root.name != "" ? Theme.placeholder-border : transparent;
+    animate background, border-color { duration: Theme.d-press; easing: Ease.css; }
+    if root.name == "": DropDashes { stroke: ta.has-hover ? Theme.accent : Theme.placeholder-border; radius: Theme.radius-control; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        spacing: 10px;
+        VerticalLayout { alignment: center; Icon { source: Icons.archive; width: 16px; height: 16px; tint: Theme.warn; } }
+        Text {
+            horizontal-stretch: 1;
+            text: root.name != "" ? root.name : root.placeholder;
+            color: root.name != "" ? Theme.text : Theme.faint;
+            font-size: Theme.font-md;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout { alignment: center; Btn { small: true; label: "Browse…"; clicked => { root.browse(); } } }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.browse(); }
+    }
+}
+
+// The strength meter: four cells lit with the password's score, in the colour of that score.
+component BackupMeter inherits HorizontalLayout {
+    in property <int> score;
+    property <color> ink: root.score <= 1 ? Theme.danger : root.score == 2 ? Theme.warn : root.score == 3 ? Theme.accent : Theme.ok;
+    spacing: 4px;
+    height: 3px;
+    for i in 4: Rectangle {
+        property <color> fill: i < root.score ? root.ink : Theme.card-border;
+        border-radius: 2px;
+        background: self.fill;
+        animate fill { duration: Theme.d-drawer; easing: Ease.css; }
+    }
+}
+
+// A dialog's heading: the title and the line under it. `line` is the description's height on whole pixels, so what
+// follows starts where the board's does.
+component DialogHead inherits VerticalLayout {
     in property <string> title;
+    in property <string> text;
+    in property <length> line: 20px;
+    spacing: 4px;
+    Text { height: 24px; text: root.title; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+    Text { height: root.line; text: root.text; color: Theme.text-secondary; font-size: 13.5px; vertical-alignment: center; }
+}
+
+// The red line under a form that a refused step leaves.
+component FormError inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 8px;
+    VerticalLayout { alignment: center; Icon { source: Icons.triangle-alert; width: 14px; height: 14px; tint: Theme.danger; } }
+    Text { text: root.text; color: Theme.danger; font-size: 12.5px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+}
+
+// One include box of the export: its kind, how many items it holds, ticked or not.
+component IncludeRow inherits Rectangle {
+    in-out property <bool> checked <=> box.checked;
+    in property <string> text;
+    in property <string> count;
+    box := CheckRow {
+        // On the whole pixel the board's 33.6 px rows land their box on.
+        y: floor((parent.height - self.height) / 2 / 1px) * 1px;
+        height: 32px;
+        text: root.text;
+        count: root.count;
+    }
+}
+
+export component BackupExportDialog inherits FocusScope {
+    property <bool> busy: BackupBridge.export-status.busy;
+    property <bool> locked: BackupBridge.export-locked;
+    property <bool> same;
+    property <string> master-password;
+    property <BackupIncludes> include: {
+        hosts: hosts.checked,
+        keys: keys.checked,
+        known-hosts: known.checked,
+        forwards: forwards.checked,
+        groups: groups.checked,
+        appearance: look.checked,
+    };
+    property <bool> any: hosts.checked || keys.checked || known.checked || forwards.checked || groups.checked || look.checked;
+    function submit() {
+        if root.any && !root.busy {
+            BackupBridge.export(root.include, pw.text, pw2.text, root.same, root.master-password);
+        }
+    }
     preferred-height: body.preferred-height;
     min-height: body.min-height;
     capture-key-pressed(e) => {
-        if e.text == Key.Escape {
+        if e.text == Key.Escape && !root.busy {
             Ov.modal = "";
             return accept;
         }
         return reject;
     }
     body := VerticalLayout {
-        HorizontalLayout {
-            padding: 24px;
-            Text { text: root.title; color: Theme.text; font-size: 20px; font-weight: 600; }
+        VerticalLayout {
+            padding-left: 25px;
+            padding-right: 25px;
+            padding-top: 23px;
+            padding-bottom: 22px;
+            spacing: 16px;
+            DialogHead {
+                title: "Export backup";
+                text: "An encrypted file you can restore into any Altor Shell vault: Local, Self-hosted or Altor Cloud.";
+                line: 19px;
+            }
+            if root.locked: FieldLabel {
+                text: "Master password of the current vault";
+                Field {
+                    password: true;
+                    text <=> root.master-password;
+                    revealable: true;
+                    placeholder: "Opens the vault to read it";
+                    enabled: !root.busy;
+                    edited => { BackupBridge.export-status = { busy: false, error: "" }; }
+                    accepted => { pw.focus-input(); }
+                    init => { self.focus-input(); }
+                }
+            }
+            VerticalLayout {
+                spacing: 7px;
+                Text { height: 19px; text: "Include"; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+                Rectangle {
+                    height: grid.preferred-height;
+                    border-radius: Theme.radius-card-sm;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    background: Theme.inset;
+                    grid := HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
+                        spacing: 18px;
+                        VerticalLayout {
+                            hosts := IncludeRow { height: 34px; text: "Hosts"; count: BackupBridge.counts.hosts; checked: true; }
+                            known := IncludeRow { height: 33px; text: "Known hosts"; count: BackupBridge.counts.known-hosts; checked: true; }
+                            groups := IncludeRow { height: 34px; text: "Groups"; count: BackupBridge.counts.groups; checked: true; }
+                        }
+                        VerticalLayout {
+                            keys := IncludeRow { height: 34px; text: "SSH keys"; count: BackupBridge.counts.keys; checked: true; }
+                            forwards := IncludeRow { height: 33px; text: "Port forwards"; count: BackupBridge.counts.forwards; checked: true; }
+                            look := IncludeRow { height: 34px; text: "Appearance settings"; }
+                        }
+                    }
+                }
+                Text { height: 17px; text: "Saved passwords and private keys go in the file. Secret Key, sessions and sync tokens never do."; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
+            }
+            VerticalLayout {
+                spacing: 7px;
+                Text { height: 19px; text: "Backup password"; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+                HorizontalLayout {
+                    height: 20px;
+                    spacing: 10px;
+                    alignment: start;
+                    Sw { on <=> root.same; enabled: !root.busy; }
+                    Text { text: "Use my master password"; color: Theme.text-secondary; font-size: Theme.font-md; vertical-alignment: center; }
+                }
+                Collapse {
+                    open: !root.same;
+                    VerticalLayout {
+                        padding-top: 2px;
+                        spacing: 8px;
+                        pw := Field {
+                            password: true;
+                            revealable: true;
+                            placeholder: "At least 10 characters";
+                            enabled: !root.busy;
+                            init => { if !root.locked { self.focus-input(); } }
+                            edited => { BackupBridge.export-status = { busy: false, error: "" }; }
+                            accepted => { pw2.focus-input(); }
+                        }
+                        BackupMeter { score: BackupBridge.password-score(pw.text); }
+                        pw2 := Field {
+                            password: true;
+                            revealable: true;
+                            placeholder: "Type it again";
+                            enabled: !root.busy;
+                            edited => { BackupBridge.export-status = { busy: false, error: "" }; }
+                            accepted => { root.submit(); }
+                        }
+                    }
+                }
+            }
+            // The synced-folder warning.
+            Rectangle {
+                height: 59px;
+                border-radius: 7px;
+                background: Theme.warn-tint;
+                Rectangle { border-radius: parent.border-radius; border-width: 1px; border-color: Theme.callout-warn-ring; }
+                HorizontalLayout {
+                    padding-left: 13px;
+                    padding-right: 13px;
+                    padding-top: 11px;
+                    padding-bottom: 11px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        padding-top: 1px;
+                        alignment: start;
+                        Icon { source: Icons.triangle-alert; width: 15px; height: 15px; tint: Theme.callout-warn-text; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Anyone with this file and its password gets your SSH keys. Keep it out of synced folders such as OneDrive, Dropbox or Google Drive.";
+                        color: Theme.callout-warn-text;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                        line-height-factor: 1.13;
+                    }
+                }
+            }
+            if BackupBridge.export-status.error != "": FormError { text: BackupBridge.export-status.error; }
         }
         DialogFooter {
-            Btn { label: "Cancel"; kind: 4; clicked => { Ov.modal = ""; } }
+            Btn { label: "Cancel"; kind: 4; enabled: !root.busy; clicked => { Ov.modal = ""; } }
+            Btn {
+                label: root.busy ? "Encrypting…" : "Export…";
+                kind: 1;
+                icon: Icons.download;
+                icon-size: 14px;
+                busy: root.busy;
+                enabled: root.any;
+                clicked => { root.submit(); }
+            }
         }
     }
 }
 
-export component BackupExportDialog inherits BackupDialogShell {
-    title: "Export backup";
+// The three steps of a restore over its body: a number per step (a check once passed), lines between them.
+component RestoreSteps inherits HorizontalLayout {
+    in property <int> step;
+    // Where the 1 px line between the steps sits: 8 or 9 px down, the whole pixel the board's lands on.
+    in property <length> line-y: 8px;
+    height: 18px;
+    spacing: 8px;
+    for name[i] in ["File", "Password", "Review"]: HorizontalLayout {
+        horizontal-stretch: i < 2 ? 1 : 0;
+        spacing: 8px;
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 6px;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: i == root.step ? Theme.accent : i < root.step ? Theme.ok-tint : Theme.card-border;
+                if i >= root.step: Text {
+                    text: i + 1;
+                    color: i == root.step ? Theme.on-accent : Theme.muted;
+                    font-size: Theme.font-xs;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if i < root.step: Path {
+                    x: 3.5px;
+                    y: 3.5px;
+                    width: 11px;
+                    height: 11px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: "M 20 6 L 9 17 L 4 12";
+                    stroke: Theme.ok;
+                    stroke-width: 1.375px;
+                    stroke-line-cap: round;
+                }
+            }
+            Text {
+                text: name;
+                color: i == root.step ? Theme.text : Theme.dim;
+                font-size: Theme.font-sm;
+                font-weight: i == root.step ? 600 : 400;
+                vertical-alignment: center;
+            }
+        }
+        if i < 2: Rectangle {
+            horizontal-stretch: 1;
+            Rectangle { y: root.line-y; height: 1px; background: Theme.line; }
+        }
+    }
 }
 
-export component BackupRestoreDialog inherits BackupDialogShell {
-    title: "Restore backup";
+// The picked file: its tile (a lock for an old vault, an archive for a backup), name, what is known of it, and
+// "Change" back to the first step.
+component RestoreFileCard inherits Rectangle {
+    in property <BackupFile> file;
+    callback change();
+    height: 59px;
+    border-radius: Theme.radius-card-sm;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    background: Theme.card;
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: Theme.radius-card-sm;
+                background: Theme.warn-tint;
+                Icon { source: root.file.is-vault ? Icons.lock : Icons.archive; width: 16px; height: 16px; tint: Theme.warn; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { height: 20px; text: root.file.name; color: Theme.text; font-size: 13.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            Text { height: 17px; text: root.file.meta; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; overflow: elide; }
+        }
+        VerticalLayout { alignment: center; LinkText { text: "Change"; clicked => { root.change(); } } }
+    }
+}
+
+// An old vault file to restore from: its name, when it was replaced and its size; lighter on hover.
+component BackupOldVaultRow inherits Rectangle {
+    in property <OldVault> vault;
+    callback picked();
+    height: 58px;
+    border-radius: Theme.radius-card-sm;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.drop-zone-border : Theme.card-border;
+    background: ta.has-hover ? Theme.btn-secondary : Theme.card;
+    animate background, border-color { duration: Theme.d-hover; easing: Ease.css; }
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: Theme.radius-card-sm;
+                background: Theme.warn-tint;
+                Icon { source: Icons.lock; width: 16px; height: 16px; tint: Theme.warn; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { height: 19px; text: root.vault.name; color: Theme.text; font-size: Theme.font-md; font-weight: 600; font-family: Theme.mono; vertical-alignment: center; }
+            Text { height: 17px; text: root.vault.desc; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+        }
+        VerticalLayout { alignment: center; Icon { source: Icons.chevron-right; width: 15px; height: 15px; tint: Theme.muted; } }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+// One row of the review table: the kind, then items, new, already here, kept as a copy (right-aligned, "—" for none).
+component ReviewRow inherits Rectangle {
+    in property <BackupKindRow> kind-row;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text { horizontal-stretch: 1; text: root.kind-row.kind; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; }
+        Text { width: 60px; text: root.kind-row.in-file; color: Theme.text; font-size: Theme.font-md; horizontal-alignment: right; vertical-alignment: center; }
+        Text {
+            width: 60px;
+            text: root.kind-row.new > 0 ? "+" + root.kind-row.new : "—";
+            color: root.kind-row.new > 0 ? Theme.ok : Theme.faint;
+            font-size: Theme.font-md;
+            font-weight: root.kind-row.new > 0 ? 600 : 400;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 100px;
+            text: root.kind-row.already > 0 ? root.kind-row.already : "—";
+            color: root.kind-row.already > 0 ? Theme.text : Theme.faint;
+            font-size: Theme.font-md;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 100px;
+            text: root.kind-row.copies > 0 ? root.kind-row.copies : "—";
+            color: root.kind-row.copies > 0 ? Theme.warn : Theme.faint;
+            font-size: Theme.font-md;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component BackupRestoreDialog inherits FocusScope {
+    property <int> step: BackupBridge.restore-step;
+    property <bool> busy: BackupBridge.restore-status.busy;
+    property <BackupFile> file: BackupBridge.restore-file;
+    property <bool> merge: BackupBridge.restore-mode == RestoreMode.merge;
+    property <string> password;
+    // Totals of the review: items the merge adds (new ones and copies), and items in the file.
+    property <int> adding: root.count-of(1);
+    property <int> in-file: root.count-of(0);
+    pure function count-of(what: int) -> int {
+        let r = BackupBridge.restore-rows;
+        return r.length < 5 ? 0 : what == 0 ? r[0].in-file + r[1].in-file + r[2].in-file + r[3].in-file + r[4].in-file
+            : r[0].new + r[0].copies + r[1].new + r[1].copies + r[2].new + r[2].copies + r[3].new + r[3].copies + r[4].new + r[4].copies;
+    }
+    // Each step's body comes in from 4 px lower as it shows.
+    property <float> step-enter: 1;
+    property <bool> rising;
+    animate step-enter { duration: root.rising ? Theme.d-drawer : 0ms; easing: Ease.out; }
+    changed step => {
+        root.password = "";
+        root.rising = false;
+        root.step-enter = 0;
+        enter-timer.running = true;
+    }
+    // A frame later, so the body starts from nothing rather than from where it was.
+    enter-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.rising = true;
+            root.step-enter = 1;
+        }
+    }
+    function to(n: int) {
+        if !root.busy {
+            BackupBridge.restore-status = { busy: false, error: "" };
+            BackupBridge.restore-step = n;
+        }
+    }
+    function open() {
+        if !root.busy { BackupBridge.restore-open(root.password); }
+    }
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape && !root.busy {
+            Ov.modal = "";
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        Rectangle {
+            height: content.preferred-height;
+            opacity: root.step-enter;
+            content := VerticalLayout {
+                y: (1 - root.step-enter) * 4px;
+                padding-left: 25px;
+                padding-right: 25px;
+                padding-top: 23px;
+                padding-bottom: 22px;
+                spacing: 16px;
+                DialogHead {
+                    title: "Restore backup";
+                    text: "Bring the items of a backup file into this vault.";
+                    line: root.step == 2 ? 19px : 20px;
+                }
+                RestoreSteps { step: root.step; line-y: root.step == 2 ? 9px : 8px; }
+                if root.step == 0: Rectangle {
+                    height: 78px;
+                    border-radius: Theme.radius-card;
+                    background: BackupBridge.drop-over ? Theme.accent-tint : transparent;
+                    animate background { duration: Theme.d-track; easing: Ease.css; }
+                    DropDashes { stroke: BackupBridge.drop-over ? Theme.accent : Theme.drop-zone-border; }
+                    HorizontalLayout {
+                        padding-left: 21px;
+                        padding-right: 21px;
+                        spacing: 14px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 36px;
+                                height: 36px;
+                                // Lifts 3 px while a file is dragged over.
+                                Rectangle {
+                                    y: BackupBridge.drop-over ? -3px : 0px;
+                                    animate y { duration: Theme.d-drawer; easing: Ease.out; }
+                                    border-radius: Theme.radius-card-sm;
+                                    background: BackupBridge.drop-over ? Theme.accent.with-alpha(0.18) : Theme.placeholder-fill;
+                                    Icon { source: Icons.upload; width: 18px; height: 18px; tint: BackupBridge.drop-over ? Theme.accent : Theme.text-secondary; }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { height: 20px; text: "Drop a backup file here"; color: Theme.text-body; font-size: 13.5px; font-weight: 600; vertical-alignment: center; }
+                            Text { height: 17px; text: ".altorbackup, or an old vault file such as altor.db.bak"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                        }
+                        VerticalLayout { alignment: center; Btn { small: true; label: "Browse…"; clicked => { BackupBridge.restore-browse(); } } }
+                    }
+                }
+                if root.step == 0 && BackupBridge.old-vaults.length > 0: VerticalLayout {
+                    padding-top: 4px;
+                    spacing: 16px;
+                    Text { height: 19px; text: "Old vaults kept on this device"; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+                    for v in BackupBridge.old-vaults: BackupOldVaultRow {
+                        vault: v;
+                        picked => { BackupBridge.restore-pick-old(v.name); }
+                    }
+                }
+                if root.step >= 1: RestoreFileCard {
+                    file: root.file;
+                    change => { root.to(0); }
+                }
+                if root.step == 1: VerticalLayout {
+                    spacing: 7px;
+                    Text { height: 19px; text: root.file.is-vault ? "Master password of that vault" : "Backup password"; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+                    Field {
+                        password: true;
+                        revealable: true;
+                        text <=> root.password;
+                        placeholder: root.file.is-vault ? "The password it had when it was replaced" : "Set when the backup was exported";
+                        enabled: !root.busy;
+                        invalid: BackupBridge.restore-status.error != "";
+                        edited => { BackupBridge.restore-status = { busy: false, error: "" }; }
+                        accepted => { root.open(); }
+                        init => { self.focus-input(); }
+                    }
+                    if root.file.is-vault: Text { text: "An Altor Cloud vault also needs its Secret Key; it is read from this device when found."; color: Theme.dim; font-size: Theme.font-sm; wrap: word-wrap; }
+                }
+                if root.step == 1 && BackupBridge.restore-status.error != "": FormError { text: BackupBridge.restore-status.error; }
+                if root.step == 2: Rectangle {
+                    height: table.preferred-height;
+                    border-radius: Theme.radius-card-sm;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    clip: true;
+                    table := VerticalLayout {
+                        padding: 1px;
+                        Rectangle {
+                            height: 33px;
+                            background: Theme.table-head;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 8px;
+                                Text { horizontal-stretch: 1; text: "In the file"; color: Theme.muted; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
+                                Text { width: 60px; text: "Items"; color: Theme.muted; font-size: 11.5px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 60px; text: "New"; color: Theme.muted; font-size: 11.5px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 100px; text: "Already here"; color: Theme.muted; font-size: 11.5px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 100px; text: "Kept as copy"; color: Theme.muted; font-size: 11.5px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                            }
+                        }
+                        // The board's 35.8 px rows, on the whole pixels their lines land on.
+                        for r[i] in BackupBridge.restore-rows: Rectangle {
+                            height: i == 2 ? 35px : 36px;
+                            Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
+                            ReviewRow { y: 1px; height: parent.height - 1px; kind-row: r; }
+                        }
+                    }
+                }
+                if root.step == 2: VerticalLayout {
+                    spacing: 8px;
+                    RadioCard {
+                        height: 83px;
+                        title: "Merge into this vault";
+                        chip: "Recommended";
+                        text: "Adds what is missing; nothing here is deleted. An item that exists with different details is kept as a copy named \"… (backup)\".";
+                        checked: root.merge;
+                        picked => { BackupBridge.restore-mode = RestoreMode.merge; }
+                    }
+                    RadioCard {
+                        height: 82px;
+                        title: "Replace this vault";
+                        danger: true;
+                        text: "This vault becomes exactly the backup (" + root.in-file + " items). Its current content is kept as altor.db.bak. Synced devices get the change too.";
+                        checked: !root.merge;
+                        picked => { BackupBridge.restore-mode = RestoreMode.replace; }
+                    }
+                }
+                if root.step == 2 && BackupBridge.restore-status.error != "": FormError { text: BackupBridge.restore-status.error; }
+            }
+        }
+        DialogFooter {
+            if root.step >= 1: HorizontalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+                Btn {
+                    label: "Back";
+                    kind: 4;
+                    icon: Icons.arrow-left;
+                    enabled: !root.busy;
+                    clicked => { root.to(root.step - 1); }
+                }
+            }
+            Btn { label: "Cancel"; kind: 4; enabled: !root.busy; clicked => { Ov.modal = ""; } }
+            if root.step == 1: Btn {
+                label: root.busy ? "Decrypting…" : "Continue";
+                kind: 1;
+                busy: root.busy;
+                clicked => { root.open(); }
+            }
+            if root.step == 2: Btn {
+                label: root.busy ? (root.merge ? "Restoring…" : "Replacing…") : root.merge ? "Restore " + root.adding + " items" : "Replace with " + root.in-file + " items";
+                kind: root.merge ? 1 : 5;
+                busy: root.busy;
+                clicked => { BackupBridge.restore-apply(BackupBridge.restore-mode); }
+            }
+        }
+    }
 }

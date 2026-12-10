@@ -1,10 +1,11 @@
 import { AboutSlint } from "std-widgets.slint";
 import { Theme, Ease } from "theme.slint";
 import { Ov } from "state.slint";
-import { Icon, Icons, ScrollThumb, Collapse } from "primitives.slint";
+import { Icon, Icons, IconButton, ScrollThumb, Collapse } from "primitives.slint";
 import { Btn, Field, Sw, Seg, Tone, ToneColor, PageHeader } from "controls.slint";
 import { VaultUi, FieldLabel } from "vault-unlock.slint";
 import { Nav } from "vault.slint";
+import { BackupBridge, BackupSection } from "backup.slint";
 
 // A terminal theme the settings page offers: its name, its background (the swatch) and text colour, and the colours
 // its sample draws a prompt, a path, a script and a comment in.
@@ -283,6 +284,8 @@ export component SetSection inherits Rectangle {
     in property <string> title;
     // The heading's line: 20 or 21 px, so the card under it starts on the whole pixel the board's does.
     in property <length> title-height: 20px;
+    // A note under the card, after an info icon.
+    in property <string> hint;
     in property <int> step: 1;
     property <float> enter;
     animate enter { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-rise-step * root.step; }
@@ -310,6 +313,12 @@ export component SetSection inherits Rectangle {
                 padding: 1px;
                 @children
             }
+        }
+        if root.hint != "": HorizontalLayout {
+            padding-top: 4px;
+            spacing: 6px;
+            VerticalLayout { alignment: center; Icon { source: Icons.info; width: 13px; height: 13px; tint: Theme.dim; } }
+            Text { height: 17px; text: root.hint; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; horizontal-stretch: 1; }
         }
     }
 }
@@ -832,6 +841,59 @@ export component SettingsPage inherits Rectangle {
                     padding-top: 16px;
                     alignment: start;
                     AboutSlint { width: 160px; }
+                }
+            }
+            if root.section == 5: BackupSection {
+                SetHead { title: root.names[5]; sub: root.subs[5]; }
+                SetSection {
+                    title: "Backup file";
+                    SetRow {
+                        label: "Export backup";
+                        tip: "An encrypted .altorbackup file with your hosts, keys, known hosts and forwards";
+                        Btn { label: "Export…"; icon: Icons.download; icon-size: 14px; clicked => { BackupBridge.open-export(false); } }
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Restore backup";
+                        tip: "Add the items of a backup to this vault, or replace this vault with it";
+                        Btn { label: "Restore…"; icon: Icons.upload; icon-size: 14px; clicked => { BackupBridge.open-restore(); } }
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Last export";
+                        tip: BackupBridge.last-export != "" ? BackupBridge.last-export : "Never exported from this device";
+                    }
+                }
+                Rectangle { height: 26px; }
+                SetSection {
+                    step: 2;
+                    title: "Old vaults kept on this device";
+                    hint: "These files still hold your keys, encrypted with their old password. Delete them once you no longer need them.";
+                    for v[i] in BackupBridge.old-vaults: SetRow {
+                        rule: i > 0;
+                        mono: true;
+                        label: v.name;
+                        tip: v.desc + " · opens with its old master password";
+                        Btn {
+                            label: "Restore from it…";
+                            clicked => {
+                                BackupBridge.open-restore();
+                                BackupBridge.restore-pick-old(v.name);
+                            }
+                        }
+                        IconButton {
+                            icon: Icons.trash;
+                            icon-size: 14px;
+                            tint: Theme.danger;
+                            accessible-role: button;
+                            accessible-label: "Delete " + v.name;
+                            clicked => { BackupBridge.delete-old-vault(v.name); }
+                        }
+                    }
+                    if BackupBridge.old-vaults.length == 0: SetRow {
+                        label: "None";
+                        tip: "When this device switches to another vault, the old one is kept here";
+                    }
                 }
             }
         }
