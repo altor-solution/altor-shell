@@ -121,6 +121,8 @@ export component Sel inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => {
+            // The open list leaves its trigger uncovered, so a second press lands here and closes it.
+            if root.opened { Ov.sel-open = false; return; }
             root.open();
             Ov.sel-x = root.absolute-position.x;
             Ov.sel-y = root.absolute-position.y;
