@@ -108,9 +108,16 @@ export component IconButton inherits Rectangle {
     in property <length> radius: size <= Theme.icon-btn-sm ? Theme.radius-btn - 1px : Theme.radius-btn;
     // Icon colour at rest; hover shows it in the text colour.
     in property <brush> tint: Theme.muted;
+    // Top of the glyph in the button: centred, or where the board draws it (the browser paints a half-pixel glyph
+    // one pixel higher than Slint does).
+    in property <length> icon-y: (root.size - root.icon-size) / 2;
     callback clicked;
     width: size;
     height: size;
+    // A placed child adds nothing to the button's layout info, so the glyph (an image, which never stretches) no
+    // longer holds the stretch at 0: without these the button would stretch, and with it a column it sits in.
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
     border-radius: radius;
     // Flat ghost button: a fill only while hovered or pressed.
     background: ta.pressed ? Theme.btn-ghost-pressed : ta.has-hover || pressed-look ? Theme.btn-ghost-hover : transparent;
@@ -119,6 +126,7 @@ export component IconButton inherits Rectangle {
         source: icon;
         width: icon-size;
         height: icon-size;
+        y: root.icon-y;
         tint: ta.has-hover || root.pressed-look ? Theme.text : root.tint;
         animate tint { duration: Theme.d-hover; easing: Ease.css; }
     }

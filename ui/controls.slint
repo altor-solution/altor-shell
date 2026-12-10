@@ -86,18 +86,48 @@ export component Btn inherits Rectangle {
     border-color: kind == 1 ? Theme.btn-primary-border : kind == 0 ? Theme.btn-border : transparent;
     opacity: live ? 1.0 : 0.38;
     animate opacity { duration: Theme.d-press; easing: Ease.css; }
-    // The primary's darker bottom line, the secondary's lighter top line, drawn over the edge.
-    if root.kind == 0 || root.kind == 1: Rectangle {
+    // The secondary's lighter top line, drawn over the edge.
+    if root.kind == 0: Rectangle {
         clip: true;
         border-top-left-radius: root.border-top-left-radius;
         border-bottom-left-radius: root.border-bottom-left-radius;
         border-top-right-radius: root.border-top-right-radius;
         border-bottom-right-radius: root.border-bottom-right-radius;
         Rectangle {
-            y: root.kind == 1 ? parent.height - 1px : 0px;
+            y: 0px;
             height: 1px;
-            background: root.kind == 1 ? Theme.btn-primary-edge : Theme.btn-secondary-top;
+            background: Theme.btn-secondary-top;
         }
+    }
+    // The primary's darker bottom edge, drawn over the edge. The browser parts two border colours on the diagonal
+    // through each corner, so the dark edge runs up each rounded bottom corner to its 45° point.
+    if root.kind == 1: Path {
+        property <float> w: root.width / 1px;
+        property <float> h: root.height / 1px;
+        property <float> rl: root.border-bottom-left-radius / 1px;
+        property <float> rr: root.border-bottom-right-radius / 1px;
+        // Inner radii (inside the 1 px edge) and the 45° offset.
+        property <float> il: max(0, self.rl - 1);
+        property <float> ir: max(0, self.rr - 1);
+        property <float> k: 0.70710678;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: self.w;
+        viewbox-height: self.h;
+        fill: Theme.btn-primary-edge;
+        commands: "M " + (self.rl - self.rl * self.k) + " " + (self.h - self.rl + self.rl * self.k)
+            + " A " + self.rl + " " + self.rl + " 0 0 0 " + self.rl + " " + self.h
+            + " L " + (self.w - self.rr) + " " + self.h
+            + " A " + self.rr + " " + self.rr + " 0 0 0 " + (self.w - self.rr + self.rr * self.k) + " " + (self.h - self.rr + self.rr * self.k)
+            + " L " + (self.w - max(1, self.rr) + self.ir * self.k) + " " + (self.h - max(1, self.rr) + self.ir * self.k)
+            + " A " + self.ir + " " + self.ir + " 0 0 1 " + (self.w - max(1, self.rr)) + " " + (self.h - 1)
+            + " L " + max(1, self.rl) + " " + (self.h - 1)
+            + " A " + self.il + " " + self.il + " 0 0 1 " + (max(1, self.rl) - self.il * self.k) + " " + (self.h - max(1, self.rl) + self.il * self.k)
+            + " Z";
     }
     // The ring shows as CSS :focus-visible shows it: for focus reached with Tab, and for focus a dialog gives its
     // default button while the keyboard, not the pointer, was last used.
@@ -760,12 +790,17 @@ export component Seg inherits Rectangle {
         border-width: 1px;
         border-color: Theme.seg-on-ring;
         animate x { duration: Theme.d-sidebar; easing: Ease.out; }
+        // The thumb's sides can sit at a fraction of a pixel: the side strips stop at the whole pixel outside each, or
+        // their anti-aliased clip would let the opaque copy darken the thumb's own edge pixels.
+        property <length> abs-l: root.ax + self.x;
+        property <length> gap-l: self.abs-l - floor(self.abs-l / 1phx) * 1phx;
+        property <length> gap-r: ceil((self.abs-l + self.width) / 1phx) * 1phx - (self.abs-l + self.width);
         // The shadow (0 1 2): Slint shapes a drop shadow by its element's alpha, so the see-through fill would cast
         // almost none. An opaque copy of the thumb casts it instead, seen only through strips beside and under the
         // thumb (its fill falls outside them), as CSS draws a box shadow only outside its box.
         for strip in [
-            { x: -4px, y: 0px, w: 4px, h: thumb.height },
-            { x: thumb.width, y: 0px, w: 4px, h: thumb.height },
+            { x: -4px, y: 0px, w: 4px - thumb.gap-l, h: thumb.height },
+            { x: thumb.width + thumb.gap-r, y: 0px, w: 4px, h: thumb.height },
             { x: -4px, y: thumb.height, w: thumb.width + 8px, h: 4px },
         ]: Rectangle {
             x: strip.x;
@@ -1047,7 +1082,10 @@ export component Avatar inherits Rectangle {
         border-radius: root.radius;
         background: root.placeholder ? Theme.placeholder-fill : root.fill;
         if root.placeholder: DashedFrame { radius: root.radius; stroke: Theme.placeholder-border; }
+        // Centred on the unsnapped tile: the board's glyph follows the layout box, not the painted one.
         if root.icon.width > 0: Icon {
+            x: (root.size - self.width) / 2 - parent.x;
+            y: (root.size - self.height) / 2 - parent.y;
             source: root.icon;
             width: root.icon-size;
             height: root.icon-size;
@@ -1236,15 +1274,21 @@ export component SectionTitle inherits HorizontalLayout {
     Text { text: root.text; color: Theme.text; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
     Rectangle {
         horizontal-stretch: 1;
-        Rectangle { y: parent.height / 2; height: 1px; background: Theme.line; }
+        // Centred, on the window pixel the browser snaps the board's 1 px line to.
+        property <length> ay: self.absolute-position.y;
+        Rectangle {
+            y: round((parent.ay + (parent.height - 1px) / 2) / 1phx) * 1phx - parent.ay;
+            height: 1px;
+            background: Theme.line;
+        }
     }
 }
 
 // The slot of a page's side drawer, a column beside the content: it pushes the content rather than covering it. The
 // slot widens from nothing to `drawer-width` while the drawer (the children, which the page mounts under
 // `if slot.shown`) is laid out at full width from the slot's left edge, so the drawer slides in, and out on close.
-// The slide starts a frame after `open` changes: that frame builds the drawer's content, and a slide timed from the
-// click would have lost its first and fastest part before anything was drawn. The slot moves by whole device pixels,
+// The slide is timed from the click, as the board's: the frame that builds the drawer's content shows its start, and
+// the next ones catch up with the clock. The slot moves by whole device pixels,
 // so the drawer's text keeps the sub-pixel offsets it rests at instead of being drawn at new ones on every frame. The
 // drawer has no shadow: a hairline on its left edge parts it from the content. While it is open, a new `item` (or
 // `play-swap()`) brings the drawer in again from 10 px to the right at 20 %.
@@ -1254,10 +1298,11 @@ export component DrawerSlot inherits Rectangle {
     // What the drawer shows (an id): another one while the drawer is open plays the swap.
     in property <string> item;
     // Slide progress, 0 closed to 1 open, for the content beside the drawer to ease along with it.
-    out property <float> p: (Theme.reduced-motion ? root.open : root.slide-open) ? 1.0 : 0.0;
+    out property <float> p: root.open ? 1.0 : 0.0;
     animate p { duration: Theme.d-drawer; easing: Ease.drawer; }
     // The drawer is asked for or still sliding out: its content is built.
     out property <bool> shown: root.open || root.p > 0.001;
+    // `open` as it was a frame ago: an `item` that changes with the opening itself plays no swap.
     property <bool> slide-open;
     Timer {
         interval: 16ms;
@@ -1420,7 +1465,8 @@ export component CheckRow inherits Rectangle {
                     width: 18px;
                     height: 18px;
                     border-radius: 4px;
-                    border-width: 1.5px;
+                    // The board's 1.5 px border, as the browser draws it: floored to a whole pixel.
+                    border-width: 1px;
                     border-color: root.checked ? Theme.accent : fs.has-focus ? Theme.accent.with-alpha(0.5) : Theme.check-border;
                     background: root.checked ? Theme.accent : transparent;
                     animate background, border-color { duration: Theme.d-press; easing: Ease.css; }
@@ -1462,12 +1508,13 @@ export component CheckRow inherits Rectangle {
 // Accent text that acts as a button, underlined on hover or keyboard focus; Enter or Space presses it while focused.
 export component LinkText inherits Rectangle {
     in property <string> text;
+    in property <length> font-size: 12.5px;
     callback clicked;
     width: label.preferred-width;
     height: max(20px, label.preferred-height);
     accessible-role: button;
     accessible-label: root.text;
-    label := Text { y: (parent.height - self.height) / 2; text: root.text; color: Theme.accent; font-size: 12.5px; }
+    label := Text { y: (parent.height - self.height) / 2; text: root.text; color: Theme.accent; font-size: root.font-size; }
     if fs.has-focus || ta.has-hover: Rectangle { y: label.y + label.height; width: label.width; height: 1px; background: Theme.accent; }
     fs := FocusScope {
         key-pressed(e) => {

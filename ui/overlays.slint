@@ -595,10 +595,11 @@ export component OverlayFrame inherits Rectangle {
     animate leave { duration: open ? 0ms : Theme.d-exit; easing: Ease.css; }
     // Read whole (no short cut), so every progress value is current before the next change starts from it.
     visible: max(root.scrim, max(root.enter, 1 - root.leave)) > 0.001;
-    Rectangle { background: Theme.scrim; opacity: root.scrim; }
-    TouchArea { enabled: root.open; clicked => { root.dismiss(); } }
     // A dialog is outside the window's shortcut scope: the keys of one of its menus or lists are passed on from here.
+    // The scrim's fade applies to the card over it too, as the board's card sits inside its scrim: both fade as one
+    // layer, so the card's own fade covers the scrim's colour, not the page under it.
     FocusScope {
+        opacity: root.scrim;
         focus-on-click: false;
         focus-on-tab-navigation: false;
         capture-key-pressed(e) => {
@@ -612,6 +613,8 @@ export component OverlayFrame inherits Rectangle {
             }
             return reject;
         }
+        Rectangle { background: Theme.scrim; }
+        TouchArea { enabled: root.open; clicked => { root.dismiss(); } }
         // The deep shadow (0 28 70) on the card, the near one (0 2 8) on the plate under its content.
         card := Rectangle {
             width: min(card-w, root.width - 32px);
