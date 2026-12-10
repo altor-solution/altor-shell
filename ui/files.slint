@@ -146,7 +146,7 @@ export global FilesBridge {
     callback conflict-answer(int, bool);
     callback edit-answer(int);
 
-    // Dialogs: "rename", "mkdir", "perms", "conflict" or "edit-conflict".
+    // Dialogs: "rename", "perms", "conflict" or "edit-conflict".
     in property <string> dlg-kind;
     in property <string> dlg-title;
     in property <string> dlg-label;
@@ -1265,7 +1265,7 @@ component PermBox inherits Rectangle {
     }
 }
 
-// Rename, new folder and permissions of the Files view; mounted while Ov.modal is "files". Deleting asks through the
+// Rename and permissions of the Files view; mounted while Ov.modal is "files". Deleting asks through the
 // text confirm.
 export component FilesDialogs inherits FocusScope {
     preferred-height: body.preferred-height;
@@ -1302,7 +1302,7 @@ export component FilesDialogs inherits FocusScope {
                     toggled => { FilesBridge.cf-apply = !FilesBridge.cf-apply; }
                 }
             }
-            if FilesBridge.dlg-kind == "rename" || FilesBridge.dlg-kind == "mkdir": VerticalLayout {
+            if FilesBridge.dlg-kind == "rename": VerticalLayout {
                 spacing: 5px;
                 DialogInput {
                     label: FilesBridge.dlg-label;
