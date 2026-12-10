@@ -113,9 +113,10 @@ export component Btn inherits Rectangle {
         border-width: 2px;
         border-color: Theme.focus-stroke;
     }
+    // The 1 px edge, then 14 px (11 small) of padding inside it, as the board's `.btn` counts its border.
     row := HorizontalLayout {
-        padding-left: label == "" ? 0px : small ? 11px : 14px;
-        padding-right: label == "" && hint == "" ? 0px : small ? 11px : 14px;
+        padding-left: label == "" ? 0px : small ? 1px + 11px : 1px + 14px;
+        padding-right: label == "" && hint == "" ? 0px : small ? 1px + 11px : 1px + 14px;
         spacing: 7px;
         alignment: center;
         // Busy: the refresh glyph turning once every 800 ms in place of the icon.
@@ -289,6 +290,59 @@ export component Hr inherits Rectangle {
     background: Theme.line;
 }
 
+// The `.inp` bottom stroke, laid over an input box of the same size: what lies inside the box but outside the same
+// shape raised by 1 px, kept to the bottom two rows, so it curves up the corners as the browser's bottom border does.
+// `lit` (accent, or red when `refused`) adds a second line inside the edge, curving up the corners as the inner edge
+// does. Drawn outside the box's clip, which would cut it away inside the edge.
+component InputStroke inherits Rectangle {
+    in property <bool> lit;
+    in property <bool> refused;
+    Rectangle {
+        border-radius: Theme.radius-input;
+        clip: true;
+        Rectangle {
+            y: parent.height - 2px;
+            height: 2px;
+            clip: true;
+            Rectangle {
+                x: -20px;
+                y: -21px - (root.height - 2px);
+                width: parent.width + 40px;
+                height: root.height + 40px;
+                border-radius: Theme.radius-input + 20px;
+                border-width: 20px;
+                border-color: root.refused ? Theme.danger : root.lit ? Theme.accent : Theme.input-stroke-line;
+                animate border-color { duration: Theme.d-hover; easing: Ease.css; }
+            }
+        }
+    }
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: Theme.radius-input - 1px;
+        clip: true;
+        Rectangle {
+            x: -20px;
+            y: -21px;
+            width: parent.width + 40px;
+            height: parent.height + 40px;
+            border-radius: parent.border-radius + 20px;
+            border-width: 20px;
+            border-color: root.refused ? Theme.danger : root.lit ? Theme.accent : transparent;
+            animate border-color { duration: Theme.d-hover; easing: Ease.css; }
+        }
+    }
+}
+
+// Which Field holds the focus. A still capture (screenshot harness) draws that field focused whether or not the OS has
+// the window active, as the boards draw their focused field.
+global FieldFocus {
+    in-out property <int> next: 1;
+    in-out property <int> owner;
+}
+
 // Labelled text field. `text` is the value; `edited` fires on every user change. Flat Fluent look: soft fill (lighter
 // on hover, dark while focused), a bottom stroke that turns accent and 2 px while focused.
 export component Field inherits VerticalLayout {
@@ -311,77 +365,91 @@ export component Field inherits VerticalLayout {
     callback accepted(string);
     public function focus-input() {
         input.focus();
+        FieldFocus.owner = root.id;
     }
+    property <int> id;
+    init => { root.id = FieldFocus.next; FieldFocus.next += 1; }
+    property <bool> has-focus: input.has-focus;
+    changed has-focus => { if root.has-focus { FieldFocus.owner = root.id; } }
     property <bool> shown;
-    property <length> trail: root.password && root.revealable ? 30px : 0px;
-    property <bool> focused: input.has-focus;
+    // Room kept at the right end for the eye button (28 px at 3 px from the edge, as the board's `.iw .ibtn`).
+    property <length> trail: root.password && root.revealable ? 25px : 0px;
+    property <bool> focused: Theme.still ? FieldFocus.owner == root.id : input.has-focus;
+    property <length> caret-x;
     spacing: 7px;
     // Takes its own height in a panel; the panel's spacer takes the rest.
     vertical-stretch: 0;
     if label != "": Text { text: root.label; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; }
-    Rectangle {
+    edge := Rectangle {
         height: root.tall ? 32px : Theme.input-height;
-        border-radius: Theme.radius-input;
-        background: root.focused ? Theme.input-focus : box-ta.has-hover && root.enabled ? Theme.input-hover : Theme.input;
-        animate background { duration: Theme.d-hover; easing: Ease.css; }
-        border-width: 1px;
-        border-color: root.invalid ? Theme.danger-tint-border : Theme.input-border;
-        animate border-color { duration: Theme.d-hover; easing: Ease.css; }
         opacity: root.enabled ? 1.0 : 0.45;
-        clip: true;
-        // The bottom stroke, and the accent (or red) line inside it while focused (or refused).
+        // The fill and the 1 px edge; the text is clipped inside it.
         Rectangle {
-            y: parent.height - self.height;
-            height: 1px;
-            background: root.invalid ? Theme.danger : root.focused ? Theme.accent : Theme.input-stroke-line;
+            border-radius: Theme.radius-input;
+            background: root.focused ? Theme.input-focus : box-ta.has-hover && root.enabled ? Theme.input-hover : Theme.input;
             animate background { duration: Theme.d-hover; easing: Ease.css; }
-        }
-        Rectangle {
-            y: parent.height - 2px;
-            height: 1px;
-            background: root.invalid ? Theme.danger : root.focused ? Theme.accent : transparent;
-            animate background { duration: Theme.d-hover; easing: Ease.css; }
-        }
-        // The whole box shows the hover fill; a press beside the text focuses it.
-        box-ta := TouchArea {
-            enabled: root.enabled;
-            mouse-cursor: MouseCursor.text;
-            clicked => { input.focus(); }
-            input := TextInput {
-                x: 11px;
-                width: parent.width - 22px - root.trail;
-                height: parent.height;
-                vertical-alignment: center;
-                single-line: true;
+            border-width: 1px;
+            border-color: root.invalid ? Theme.danger-tint-border : Theme.input-border;
+            animate border-color { duration: Theme.d-hover; easing: Ease.css; }
+            clip: true;
+            // The whole box shows the hover fill; a press beside the text focuses it.
+            box-ta := TouchArea {
                 enabled: root.enabled;
-                input-type: root.password && !root.shown ? InputType.password : InputType.text;
-                color: Theme.text;
-                font-size: root.mono ? Theme.font-md : Theme.font-base;
-                font-family: root.mono ? Theme.mono : Theme.sans;
-                selection-background-color: Theme.selection;
-                accessible-label: root.label;
-                edited => { root.edited(self.text); }
-                accepted => { root.accepted(self.text); }
+                mouse-cursor: MouseCursor.text;
+                clicked => { input.focus(); }
+                // Text starts after the 1 px edge and 11 px of padding.
+                input := TextInput {
+                    x: 12px;
+                    width: parent.width - 24px - root.trail;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    single-line: true;
+                    enabled: root.enabled;
+                    input-type: root.password && !root.shown ? InputType.password : InputType.text;
+                    color: Theme.text;
+                    font-size: root.mono ? Theme.font-md : Theme.font-base;
+                    font-family: root.mono ? Theme.mono : Theme.sans;
+                    selection-background-color: Theme.selection;
+                    // A still capture shows the caret steady (drawn below), as the boards draw it.
+                    text-cursor-width: Theme.still ? 0px : 1px;
+                    accessible-label: root.label;
+                    cursor-position-changed(p) => { root.caret-x = p.x; }
+                    edited => { root.edited(self.text); }
+                    accepted => { root.accepted(self.text); }
+                }
+                if input.text == "": Text {
+                    x: 12px;
+                    width: parent.width - 24px - root.trail;
+                    text: root.placeholder;
+                    color: Theme.faint;
+                    font-size: root.mono ? Theme.font-md : Theme.font-base;
+                    font-family: root.mono ? Theme.mono : Theme.sans;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                // Half a pixel up: the button centres its 15 px glyph 6.5 px in, which the browser draws at 6 and
+                // Slint at 7.
+                if root.password && root.revealable: IconButton {
+                    x: parent.width - self.width - 3px;
+                    y: (parent.height - self.height) / 2 - 0.5px;
+                    size: 28px;
+                    icon-size: 15px;
+                    icon: root.shown ? Icons.eye-off : Icons.eye;
+                    tint: Theme.muted;
+                    clicked => { root.shown = !root.shown; }
+                }
             }
-            if input.text == "": Text {
-                x: 11px;
-                width: parent.width - 22px - root.trail;
-                text: root.placeholder;
-                color: Theme.faint;
-                font-size: root.mono ? Theme.font-md : Theme.font-base;
-                font-family: root.mono ? Theme.mono : Theme.sans;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            if root.password && root.revealable: IconButton {
-                x: parent.width - self.width - 4px;
-                y: (parent.height - self.height) / 2;
-                size: 24px;
-                icon-size: 15px;
-                icon: root.shown ? Icons.eye-off : Icons.eye;
-                tint: Theme.dim;
-                clicked => { root.shown = !root.shown; }
-            }
+        }
+        // The bottom stroke over the edge; accent and 2 px while focused, red while refused.
+        InputStroke { lit: root.focused; refused: root.invalid; }
+        // The browser's caret in a still capture: 19 px for 14 px text (8 px under the top of the 34 px box), 15 px
+        // for 13 px mono.
+        if Theme.still && root.focused: Rectangle {
+            x: 12px + root.caret-x;
+            y: (root.mono ? 11px : 8px) - (Theme.input-height - edge.height) / 2;
+            width: 1px;
+            height: root.mono ? 15px : 19px;
+            background: Theme.text;
         }
     }
     if root.hint != "": Text { text: root.hint; color: Theme.faint; font-size: 11.5px; wrap: word-wrap; }
@@ -601,29 +669,6 @@ export component BucketHead inherits Rectangle {
     }
 }
 
-// Sidebar section title with a right-aligned summary and an optional add button.
-export component SectionHead inherits Rectangle {
-    in property <string> title;
-    in property <string> summary;
-    in property <bool> show-add;
-    in property <image> icon;
-    in property <color> icon-tint: Theme.accent;
-    callback add;
-    // 20px above a 16px line of text, 8px under it; the add button sits on the text line.
-    height: 20px + 16px + 8px;
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 4px;
-        padding-top: 17px;
-        padding-bottom: 5px;
-        spacing: 6px;
-        if root.icon.width > 0: IconSlot { source: root.icon; size: 14px; tint: root.icon-tint; }
-        Text { text: root.title; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-        Text { text: root.summary; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; }
-        if show-add: IconButton { size: 22px; icon-size: 13px; icon: Icons.plus; radius: 5px; clicked => { root.add(); } }
-    }
-}
-
 export component StatCard inherits Rectangle {
     in property <string> label;
     in property <string> value;
@@ -685,11 +730,15 @@ export component Seg inherits Rectangle {
             }
         }
     }
+    // Left edge of item `i` on whole pixels, as the browser snaps a box: an item spans snap(i) to snap(i + 1).
+    pure function snap(i: int) -> length {
+        return round((root.inset + i * root.cell) / 1phx) * 1phx;
+    }
     // The thumb: a raised fill with a faint inner ring and a small shadow under it.
     Rectangle {
-        x: root.inset + root.current * root.cell;
+        x: root.snap(root.current);
         y: root.inset;
-        width: root.cell;
+        width: root.snap(root.current + 1) - root.snap(root.current);
         height: root.height - 2 * root.inset;
         border-radius: 5px;
         background: Theme.seg-on;
@@ -701,9 +750,9 @@ export component Seg inherits Rectangle {
         animate x { duration: Theme.d-sidebar; easing: Ease.out; }
     }
     for item[i] in root.items: Rectangle {
-        x: root.inset + i * root.cell;
+        x: root.snap(i);
         y: root.inset;
-        width: root.cell;
+        width: root.snap(i + 1) - root.snap(i);
         height: root.height - 2 * root.inset;
         property <bool> lit: i == root.current || ta.has-hover;
         HorizontalLayout {
@@ -804,21 +853,110 @@ export component Banner inherits Rectangle {
     }
 }
 
-// A 1 px dashed outline (Slint borders are solid): 3 px dashes, 3 px gaps, straight runs between the rounded corners.
+// A 1 px dashed outline (Slint borders are solid), drawn as the browser draws a rounded 1 px `dashed` border: 3 px
+// dashes along the rounded outline's centre line, from the left end of the top side clockwise, the 2 px gap stretched
+// so the closed outline holds a whole number of dashes (Blink's dash 3 / gap 2, best gap for a closed path). Straight
+// runs are rectangles; the parts of dashes that fall on the corners are arcs of one path.
 export component DashedFrame inherits Rectangle {
     in property <color> stroke;
     in property <length> radius: 10px;
-    property <int> nx: max(0, floor((root.width - 2 * radius) / 6px));
-    property <int> ny: max(0, floor((root.height - 2 * radius) / 6px));
-    for i in nx: Rectangle { x: root.radius + i * 6px + 1.5px; y: 0px; width: 3px; height: 1px; background: root.stroke; }
-    for i in nx: Rectangle { x: root.radius + i * 6px + 1.5px; y: root.height - 1px; width: 3px; height: 1px; background: root.stroke; }
-    for i in ny: Rectangle { x: 0px; y: root.radius + i * 6px + 1.5px; width: 1px; height: 3px; background: root.stroke; }
-    for i in ny: Rectangle { x: root.width - 1px; y: root.radius + i * 6px + 1.5px; width: 1px; height: 3px; background: root.stroke; }
-    // Corners: a solid quarter ring each.
-    Rectangle { clip: true; width: root.radius; height: root.radius; Rectangle { width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
-    Rectangle { clip: true; x: root.width - root.radius; width: root.radius; height: root.radius; Rectangle { x: -root.radius; width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
-    Rectangle { clip: true; y: root.height - root.radius; width: root.radius; height: root.radius; Rectangle { y: -root.radius; width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
-    Rectangle { clip: true; x: root.width - root.radius; y: root.height - root.radius; width: root.radius; height: root.radius; Rectangle { x: -root.radius; y: -root.radius; width: root.radius * 2; height: root.radius * 2; border-radius: root.radius; border-width: 1px; border-color: root.stroke; } }
+    // The centre line in px: corner radius, straight runs, quarter-arc length, and where each run starts along it.
+    property <float> r: root.radius / 1px;
+    property <float> rc: max(0, root.r - 0.5);
+    property <float> lh: max(0, root.width / 1px - 2 * root.r);
+    property <float> lv: max(0, root.height / 1px - 2 * root.r);
+    property <float> arc: 3.14159265 / 2 * root.rc;
+    property <float> s-right: root.lh + root.arc;
+    property <float> s-bottom: root.s-right + root.lv + root.arc;
+    property <float> s-left: root.s-bottom + root.lh + root.arc;
+    // Blink sizes the dashes on the outline's whole-pixel length: as many dashes as gaps, the gap nearest to 2 px.
+    property <int> total: floor(2 * root.lh + 2 * root.lv + 4 * root.arc);
+    property <int> fewer: max(1, floor(root.total / 5));
+    property <float> gap-fewer: (root.total - 3 * root.fewer) / root.fewer;
+    property <float> gap-more: (root.total - 3 * (root.fewer + 1)) / (root.fewer + 1);
+    property <float> per: 3 + (root.gap-more <= 0 || abs(root.gap-fewer - 2) < abs(root.gap-more - 2) ? root.gap-fewer : root.gap-more);
+    // How many dashes can touch a run `len` long, counted from the one before it.
+    pure function reach(len: float) -> int { return ceil(len / root.per) + 2; }
+    // Start and end along the outline of the part of dash `first + j` inside the run [from, from + len].
+    pure function cut-a(j: int, from: float) -> float { return max((floor(from / root.per) - 1 + j) * root.per, from); }
+    pure function cut-b(j: int, from: float, len: float) -> float { return min((floor(from / root.per) - 1 + j) * root.per + 3, from + len); }
+    for j in root.reach(root.lh): Rectangle {
+        property <float> a: root.cut-a(j, 0);
+        property <float> b: root.cut-b(j, 0, root.lh);
+        visible: self.b > self.a;
+        x: (root.r + self.a) * 1px;
+        y: 0px;
+        width: max(0, self.b - self.a) * 1px;
+        height: 1px;
+        background: root.stroke;
+    }
+    for j in root.reach(root.lv): Rectangle {
+        property <float> a: root.cut-a(j, root.s-right);
+        property <float> b: root.cut-b(j, root.s-right, root.lv);
+        visible: self.b > self.a;
+        x: root.width - 1px;
+        y: (root.r + self.a - root.s-right) * 1px;
+        width: 1px;
+        height: max(0, self.b - self.a) * 1px;
+        background: root.stroke;
+    }
+    for j in root.reach(root.lh): Rectangle {
+        property <float> a: root.cut-a(j, root.s-bottom);
+        property <float> b: root.cut-b(j, root.s-bottom, root.lh);
+        visible: self.b > self.a;
+        x: root.width - (root.r + self.b - root.s-bottom) * 1px;
+        y: root.height - 1px;
+        width: max(0, self.b - self.a) * 1px;
+        height: 1px;
+        background: root.stroke;
+    }
+    for j in root.reach(root.lv): Rectangle {
+        property <float> a: root.cut-a(j, root.s-left);
+        property <float> b: root.cut-b(j, root.s-left, root.lv);
+        visible: self.b > self.a;
+        x: 0px;
+        y: root.height - (root.r + self.b - root.s-left) * 1px;
+        width: 1px;
+        height: max(0, self.b - self.a) * 1px;
+        background: root.stroke;
+    }
+    // The point `s` along the outline on the corner arc that starts at `from`, centred at (cx, cy), from angle `start`.
+    pure function arc-x(s: float, from: float, cx: float, start: float) -> float {
+        return cx + root.rc * cos((start + (s - from) / root.rc * 180 / 3.14159265) * 1deg);
+    }
+    pure function arc-y(s: float, from: float, cy: float, start: float) -> float {
+        return cy + root.rc * sin((start + (s - from) / root.rc * 180 / 3.14159265) * 1deg);
+    }
+    // The arc of dash `first + j` inside the corner arc starting at `from`, as path commands ("" when none).
+    pure function piece(j: int, from: float, cx: float, cy: float, start: float) -> string {
+        if root.rc <= 0 {
+            return "";
+        }
+        if root.cut-b(j, from, root.arc) <= root.cut-a(j, from) {
+            return "";
+        }
+        return "M " + root.arc-x(root.cut-a(j, from), from, cx, start) + " " + root.arc-y(root.cut-a(j, from), from, cy, start)
+            + " A " + root.rc + " " + root.rc + " 0 0 1 " + root.arc-x(root.cut-b(j, from, root.arc), from, cx, start) + " "
+            + root.arc-y(root.cut-b(j, from, root.arc), from, cy, start) + " ";
+    }
+    pure function corner(from: float, cx: float, cy: float, start: float) -> string {
+        return root.piece(0, from, cx, cy, start) + root.piece(1, from, cx, cy, start) + root.piece(2, from, cx, cy, start)
+            + root.piece(3, from, cx, cy, start) + root.piece(4, from, cx, cy, start) + root.piece(5, from, cx, cy, start);
+    }
+    // Commands in the frame's own px, not fitted (fitting insets the path by the stroke and rescales it).
+    Path {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        fit: preserve;
+        stroke: root.stroke;
+        stroke-width: 1px;
+        commands: "M 0 0 " + root.corner(root.lh, root.width / 1px - root.r, root.r, -90)
+            + root.corner(root.s-right + root.lv, root.width / 1px - root.r, root.height / 1px - root.r, 0)
+            + root.corner(root.s-bottom + root.lh, root.r, root.height / 1px - root.r, 90)
+            + root.corner(root.s-left + root.lv, root.r, root.r, 180);
+    }
 }
 
 // A host's (or a terminal's) tile: its monogram, or an icon, on the tint. With `dot` a status dot sits on its corner in
@@ -991,19 +1129,30 @@ export component PickBox inherits Rectangle {
     in property <image> icon;
     in property <color> icon-tint: Theme.dim;
     callback open(length, length, length);
-    property <length> lead: root.icon.width > 0 ? 24px : 0px;
-    height: Theme.control-height;
+    // The board's `.dd`: 34 px, a raised fill with a lighter top line and no bottom stroke; inside the 1 px edge 11 px
+    // of padding on the left and 10 px on the right; the icon, value and chevron 8 px apart.
+    height: Theme.input-height;
     border-radius: Theme.radius-input;
-    background: Theme.input;
+    background: ta.has-hover && root.enabled ? Theme.select-hover : Theme.select-bg;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
     border-width: 1px;
-    border-color: Theme.input-border;
+    border-color: Theme.select-border;
     opacity: root.enabled ? 1.0 : 0.45;
-    clip: true;
-    Rectangle { y: parent.height - self.height; height: 1px; background: Theme.input-stroke; }
-    if root.icon.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2; source: root.icon; width: 14px; height: 14px; tint: root.icon-tint; }
-    Text { x: 10px + root.lead; width: parent.width - 36px - root.lead; text: root.value != "" ? root.value : root.placeholder; color: root.value != "" ? Theme.text : Theme.faint; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
-    Icon { x: parent.width - 24px; y: (parent.height - self.height) / 2; source: Icons.chevron-down; width: 12px; height: 12px; tint: Theme.muted; }
-    TouchArea {
+    // The lighter top edge, drawn over the border.
+    Rectangle {
+        clip: true;
+        border-radius: root.border-radius;
+        Rectangle { y: 0px; height: 1px; background: Theme.select-top; }
+    }
+    HorizontalLayout {
+        padding-left: 1px + 11px;
+        padding-right: 1px + 10px;
+        spacing: 8px;
+        if root.icon.width > 0: VerticalLayout { alignment: center; Icon { source: root.icon; width: 14px; height: 14px; tint: root.icon-tint; } }
+        Text { horizontal-stretch: 1; text: root.value != "" ? root.value : root.placeholder; color: root.value != "" ? Theme.text : Theme.faint; font-size: Theme.font-base; vertical-alignment: center; overflow: elide; }
+        VerticalLayout { alignment: center; Icon { source: Icons.chevron-down; width: 14px; height: 14px; tint: Theme.muted; } }
+    }
+    ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.open(root.absolute-position.x, root.absolute-position.y + root.height, root.width); }
@@ -1099,33 +1248,39 @@ export component ListFilter inherits Rectangle {
     in property <string> placeholder;
     in property <string> accessible-name;
     callback edited(string);
-    width: 240px;
+    // The board's `.tbar .iw`: 280 x 32, the `.inp` look, a 14 px glyph 10 px in and the text 33 px in.
+    width: 280px;
     height: Theme.control-height;
-    border-radius: Theme.radius-input;
-    background: filter.has-focus ? Theme.input-focus : Theme.input;
-    border-width: 1px;
-    border-color: Theme.input-border;
-    clip: true;
+    // The fill and the 1 px edge; the text is clipped inside it.
     Rectangle {
-        y: parent.height - self.height;
-        height: filter.has-focus ? 2px : 1px;
-        background: filter.has-focus ? Theme.accent : Theme.input-stroke;
+        border-radius: Theme.radius-input;
+        background: filter.has-focus ? Theme.input-focus : ta.has-hover ? Theme.input-hover : Theme.input;
+        animate background { duration: Theme.d-hover; easing: Ease.css; }
+        border-width: 1px;
+        border-color: Theme.input-border;
+        clip: true;
+        ta := TouchArea {
+            mouse-cursor: MouseCursor.text;
+            clicked => { filter.focus(); }
+        }
+        filter := TextInput {
+            x: 33px;
+            width: parent.width - 33px - 12px;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            color: Theme.text;
+            font-size: Theme.font-base;
+            selection-background-color: Theme.selection;
+            accessible-label: root.accessible-name;
+            text <=> root.text;
+            edited => { root.edited(self.text); }
+        }
+        if filter.text == "": Text { x: 33px; text: root.placeholder; color: Theme.faint; font-size: Theme.font-base; vertical-alignment: center; }
     }
-    Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 13px; height: 13px; tint: Theme.muted; }
-    filter := TextInput {
-        x: 31px;
-        width: parent.width - 41px;
-        height: parent.height;
-        vertical-alignment: center;
-        single-line: true;
-        color: Theme.text;
-        font-size: 12.5px;
-        selection-background-color: Theme.selection;
-        accessible-label: root.accessible-name;
-        text <=> root.text;
-        edited => { root.edited(self.text); }
-    }
-    if filter.text == "": Text { x: 31px; text: root.placeholder; color: Theme.faint; font-size: 12.5px; vertical-alignment: center; }
+    // The bottom stroke over the edge; accent and 2 px while focused.
+    InputStroke { lit: filter.has-focus; }
+    Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 14px; height: 14px; tint: Theme.dim; }
 }
 
 // The list header's sort button: the chosen order and a chevron; `open` gets the window point under its right edge for
@@ -1134,16 +1289,26 @@ export component ListSort inherits Rectangle {
     in property <string> label;
     in property <string> accessible-name;
     callback open(length, length);
-    width: sort-row.preferred-width + 20px;
-    height: Theme.control-height;
-    border-radius: Theme.radius-btn;
-    background: sort-ta.pressed ? Theme.btn-ghost-pressed : sort-ta.has-hover ? Theme.btn-ghost-hover : transparent;
+    // The board's `.dd.sm`: 30 px, the select's raised fill and lighter top line, 13 px text; inside the 1 px edge 11 px
+    // of padding on the left and 10 px on the right, the chevron 8 px after the text.
+    width: sort-row.preferred-width;
+    height: Theme.select-height-sm;
+    border-radius: Theme.radius-input;
+    background: sort-ta.has-hover ? Theme.select-hover : Theme.select-bg;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
+    border-width: 1px;
+    border-color: Theme.select-border;
+    Rectangle {
+        clip: true;
+        border-radius: root.border-radius;
+        Rectangle { y: 0px; height: 1px; background: Theme.select-top; }
+    }
     sort-row := HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 6px;
-        Text { text: root.label; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
-        VerticalLayout { alignment: center; Icon { source: Icons.chevron-down; width: 12px; height: 12px; tint: Theme.muted; } }
+        padding-left: 1px + 11px;
+        padding-right: 1px + 10px;
+        spacing: 8px;
+        Text { text: root.label; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; }
+        VerticalLayout { alignment: center; Icon { source: Icons.chevron-down; width: 14px; height: 14px; tint: Theme.muted; } }
     }
     sort-ta := TouchArea {
         mouse-cursor: pointer;
@@ -1286,11 +1451,12 @@ export component DragGhost inherits Rectangle {
         drop-shadow-blur: root.side ? 6px : 8px;
         drop-shadow-offset-y: 2px;
     }
+    // The host ghost keeps its 8 16 8 8 padding inside the 1 px edge.
     row := HorizontalLayout {
-        padding-top: root.side ? 0px : 8px;
-        padding-bottom: root.side ? 0px : 8px;
-        padding-left: root.side ? 10px : 8px;
-        padding-right: root.side ? 10px : 16px;
+        padding-top: root.side ? 0px : 1px + 8px;
+        padding-bottom: root.side ? 0px : 1px + 8px;
+        padding-left: root.side ? 10px : 1px + 8px;
+        padding-right: root.side ? 10px : 1px + 16px;
         spacing: 10px;
         alignment: start;
         @children
@@ -1328,11 +1494,12 @@ export component RadioCard inherits Rectangle {
         border-width: 2px;
         border-color: Theme.focus-stroke;
     }
+    // 12 / 14 px of padding inside the 1 px edge.
     row := HorizontalLayout {
-        padding-top: 12px;
-        padding-bottom: 12px;
-        padding-left: 14px;
-        padding-right: 14px;
+        padding-top: 1px + 12px;
+        padding-bottom: 1px + 12px;
+        padding-left: 1px + 14px;
+        padding-right: 1px + 14px;
         spacing: 12px;
         VerticalLayout {
             padding-top: 2px;
@@ -1341,13 +1508,15 @@ export component RadioCard inherits Rectangle {
                 width: 16px;
                 height: 16px;
                 border-radius: 8px;
-                border-width: 1.5px;
+                // The board's 1.5 px ring is drawn at 1 px (the browser floors border widths to whole pixels), and
+                // its dot fills the ring 3 px in: 8 px.
+                border-width: 1px;
                 border-color: root.checked ? root.on-color : Theme.check-border;
                 animate border-color { duration: Theme.d-press; easing: Ease.css; }
                 Rectangle {
-                    width: 7px;
-                    height: 7px;
-                    border-radius: 3.5px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
                     background: root.on-color;
                     transform-scale-x: root.checked ? 1.0 : 0.0;
                     transform-scale-y: self.transform-scale-x;
@@ -1405,16 +1574,30 @@ export component PageHeader inherits HorizontalLayout {
             height: 28px;
             alignment: start;
             spacing: 10px;
-            Text { text: root.title; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; overflow: elide; }
-            if root.chip != "": VerticalLayout {
-                alignment: center;
-                Badge { text: root.chip; tone: root.chip-tone; dot: root.chip-dot; }
+            title-text := Text { text: root.title; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            // The chip on whole pixels, as the browser snaps its box: left edge and right edge each rounded.
+            if root.chip != "": Rectangle {
+                // Where the row puts the chip, and its edges rounded there.
+                property <length> at: title-text.preferred-width + 10px;
+                property <length> left: round(self.at / 1phx) * 1phx;
+                property <length> right: round((self.at + natural.width) / 1phx) * 1phx;
+                width: self.right - self.at;
+                natural := Badge { visible: false; text: root.chip; tone: root.chip-tone; dot: root.chip-dot; }
+                Badge {
+                    x: parent.left - parent.at;
+                    width: parent.right - parent.left;
+                    text: root.chip;
+                    tone: root.chip-tone;
+                    dot: root.chip-dot;
+                }
             }
         }
         if root.sub != "": Text { text: root.sub; color: Theme.muted; font-size: Theme.font-md; overflow: elide; }
     }
+    // The actions sit at the right end, as wide as they are (the board's `.ph-a`, margin-left auto).
     HorizontalLayout {
-        alignment: start;
+        horizontal-stretch: 0;
+        alignment: end;
         spacing: 8px;
         @children
     }
