@@ -5,16 +5,25 @@
 //! (`PREVIEW`), release builds answer that they are not available. Seams report back through `done` on the event loop.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use slint::ComponentHandle;
+use altor_shell_core::vault::{KIND_HOST, KIND_KEY};
+use slint::{ComponentHandle, Timer, TimerMode};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
 use crate::backup_ui::{NOT_BUILT, PREVIEW, file_name_of, finish, not_built};
-use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Prefs, ProbeKind, VaultUi, backup_ui, overlay};
+use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Prefs, ProbeKind, Theme, VaultUi, backup_ui, overlay, vault_ui};
+
+/// How long after a tab or view slid in its first field takes the focus (the slide has settled by then).
+const AUTH_FOCUS_AFTER: Duration = Duration::from_millis(460);
+/// How long typing in the server address must pause before the address is checked.
+const PROBE_DEBOUNCE: Duration = Duration::from_millis(650);
+/// How long the lock screen's leave plays once the vault opened, before the screen is removed.
+const AUTH_LEAVE: Duration = Duration::from_millis(450);
 
 /// What the lock screen knows about the vault on this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +84,42 @@ thread_local! {
     static RESTORE_FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// Number of the latest server check; an older check's answer is dropped.
     static PROBE_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Puts the focus in the view shown once a slide has settled; a newer slide restarts it.
+    static FOCUS_TIMER: Timer = Timer::default();
+    /// Checks the server address once typing has paused; a newer keystroke restarts it.
+    static PROBE_TIMER: Timer = Timer::default();
+}
+
+/// `d` stretched as the theme stretches every transition (the screenshot harness slows them down).
+fn scaled(ui: &App, d: Duration) -> Duration {
+    d.mul_f32(ui.global::<Theme>().get_motion_scale().max(0.0))
+}
+
+/// Has the view shown take the focus once the slide that brought it in has settled.
+fn focus_after_slide(ui: &App) {
+    let weak = ui.as_weak();
+    let after = scaled(ui, AUTH_FOCUS_AFTER);
+    FOCUS_TIMER.with(|t| {
+        t.start(TimerMode::SingleShot, after, move || {
+            if let Some(ui) = weak.upgrade() {
+                let b = ui.global::<AuthBridge>();
+                b.set_focus_tick(b.get_focus_tick().wrapping_add(1));
+            }
+        });
+    });
+}
+
+/// Plays the lock screen's leave (it fades out growing a little), then runs `then`, which removes the screen.
+#[allow(dead_code, reason = "called by the vault gate once it lets the lock screen play its leave before removing it")]
+pub(crate) fn leave(ui: &App, then: impl FnOnce(&App) + 'static) {
+    ui.global::<AuthBridge>().set_leaving(true);
+    let weak = ui.as_weak();
+    Timer::single_shot(scaled(ui, AUTH_LEAVE), move || {
+        if let Some(ui) = weak.upgrade() {
+            then(&ui);
+            ui.global::<AuthBridge>().set_leaving(false);
+        }
+    });
 }
 
 /// The links the lock screen opens, by id.
@@ -169,17 +214,28 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
             }
             b.set_probe(ProbeKind::Checking);
             b.set_probe_text("Checking…".into());
-            probe_server(&ui, url, move |ui, probe| {
-                if PROBE_SEQ.with(Cell::get) != seq {
-                    return;
-                }
-                let b = ui.global::<AuthBridge>();
-                let (kind, text) = match probe {
-                    Probe::Reachable(text) => (ProbeKind::Ok, text),
-                    Probe::Unreachable(text) => (ProbeKind::Bad, text),
-                };
-                b.set_probe(kind);
-                b.set_probe_text(text.into());
+            // The address is checked once typing has paused.
+            let weak = ui.as_weak();
+            let after = scaled(&ui, PROBE_DEBOUNCE);
+            PROBE_TIMER.with(|t| {
+                t.start(TimerMode::SingleShot, after, move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    if PROBE_SEQ.with(Cell::get) != seq {
+                        return;
+                    }
+                    probe_server(&ui, url.clone(), move |ui, probe| {
+                        if PROBE_SEQ.with(Cell::get) != seq {
+                            return;
+                        }
+                        let b = ui.global::<AuthBridge>();
+                        let (kind, text) = match probe {
+                            Probe::Reachable(text) => (ProbeKind::Ok, text),
+                            Probe::Unreachable(text) => (ProbeKind::Bad, text),
+                        };
+                        b.set_probe(kind);
+                        b.set_probe_text(text.into());
+                    });
+                });
             });
         }
     });
@@ -187,6 +243,10 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move |email, password, secret_key, server, remember| {
             let Some(ui) = ctx.app.upgrade() else { return };
+            if let Err(why) = check_sign_in(&email, &password, &secret_key) {
+                ui.global::<AuthBridge>().set_cloud_status(status(false, why));
+                return;
+            }
             ui.global::<AuthBridge>().set_cloud_status(status(true, ""));
             let req = CloudSignIn {
                 email: email.trim().to_lowercase(),
@@ -285,6 +345,17 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
         }
     });
     b.on_format_secret_key(|raw| format_secret_key(&raw).into());
+    b.on_password_score(|password| password_score(&password));
+    b.on_code_digits(|text| code_digits(&text).into());
+    b.on_code_digit(|digits, i| code_digit(&digits, i).into());
+    b.on_slid({
+        let ctx = ctx.clone();
+        move || {
+            if let Some(ui) = ctx.app.upgrade() {
+                focus_after_slide(&ui);
+            }
+        }
+    });
 }
 
 /// Puts what this device holds on the lock screen: identity card, the tab shown and each tab's view.
@@ -297,12 +368,79 @@ fn refresh_device(ui: &App) {
     b.set_device_mode(to_slint(id.mode));
     b.set_device_title(id.title.as_str().into());
     b.set_device_sub(id.sub.as_str().into());
+    b.set_device_counts(vault_ui::live_counts().map(|c| counts_text(&c)).unwrap_or_default().into());
     b.set_secret_key_found(PREVIEW);
     b.set_mode(to_slint(id.mode));
     b.set_local_view(view(AuthModeRs::Local));
     b.set_self_view(view(AuthModeRs::SelfHosted));
     b.set_cloud_view(view(AuthModeRs::Cloud));
     b.set_totp_open(false);
+    // "Remember on this device for 7 days" starts on, as the lock screen offers it.
+    ui.global::<VaultUi>().set_remember(true);
+    // Over a vault, the unlock field takes the focus once the screen has come in.
+    if id.has_vault {
+        focus_after_slide(ui);
+    }
+}
+
+/// "6 hosts, 3 keys": what a vault holds, as the switch warning names it.
+fn counts_text(counts: &BTreeMap<String, usize>) -> String {
+    let n = |kind: &str| counts.get(kind).copied().unwrap_or(0);
+    let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    format!("{}, {}", plural(n(KIND_HOST), "host"), plural(n(KIND_KEY), "key"))
+}
+
+/// What is missing from an Altor Cloud sign-in before it is sent, as the form says it.
+fn check_sign_in(email: &str, password: &str, secret_key: &str) -> Result<(), &'static str> {
+    let email = email.trim().to_lowercase();
+    let plausible = email.split_once('@').is_some_and(|(user, domain)| {
+        let tld = domain.rsplit_once('.').map_or("", |(_, tld)| tld);
+        !user.is_empty()
+            && user.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+            && domain.contains('.')
+            && domain.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+            && tld.len() >= 2
+            && tld.chars().all(|c| c.is_ascii_lowercase())
+    });
+    if !plausible {
+        return Err("Enter the email of your Altor account.");
+    }
+    if password.is_empty() {
+        return Err("Enter your master password.");
+    }
+    if secret_key.chars().filter(|c| *c != '-').count() < 20 {
+        return Err("Enter the whole Secret Key, it starts with A1.");
+    }
+    Ok(())
+}
+
+/// The digits of a typed or pasted two-step code, at most 6.
+fn code_digits(text: &str) -> String {
+    text.chars().filter(char::is_ascii_digit).take(6).collect()
+}
+
+/// Digit `i` of `digits` (`-1`: the last one), "" when there is none.
+fn code_digit(digits: &str, i: i32) -> String {
+    let n = digits.chars().count();
+    let at = if i < 0 { n.checked_sub(1) } else { usize::try_from(i).ok().filter(|i| *i < n) };
+    at.and_then(|at| digits.chars().nth(at)).map(String::from).unwrap_or_default()
+}
+
+/// Strength of a new master password, 0 (empty) to 4: one point each for 8+ characters, 12+ characters, upper and
+/// lower case letters, and a digit with a symbol; anything typed scores at least 1.
+pub(crate) fn password_score(password: &str) -> i32 {
+    if password.is_empty() {
+        return 0;
+    }
+    let len = password.chars().count();
+    let has = |f: fn(&char) -> bool| password.chars().any(|c| f(&c));
+    let points = [
+        len >= 8,
+        len >= 12,
+        has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase),
+        has(char::is_ascii_digit) && password.chars().any(|c| !c.is_ascii_alphanumeric() && c != '_'),
+    ];
+    points.iter().filter(|p| **p).count().max(1) as i32
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -367,7 +505,7 @@ fn create_local_over_existing_with(preview: bool) -> Result<(), String> {
 
 /// Checks that `url` answers as an altor-server.
 pub(crate) fn probe_server(ui: &App, url: String, done: impl FnOnce(&App, Probe) + 'static) {
-    finish(ui, PREVIEW, Duration::from_millis(650), probe_server_with(PREVIEW, &url), done);
+    finish(ui, PREVIEW, Duration::from_millis(38), probe_server_with(PREVIEW, &url), done);
 }
 
 fn probe_server_with(preview: bool, url: &str) -> Probe {
@@ -464,6 +602,80 @@ pub(crate) fn format_secret_key(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_has_no_vault_and_opens_on_local() {
+        let id = device_identity(false, "https://sync.example.net");
+        assert!(!id.has_vault);
+        assert_eq!(id.mode, AuthModeRs::Local);
+    }
+
+    #[test]
+    fn a_vault_without_a_sync_server_is_a_local_vault() {
+        let id = device_identity(true, "  ");
+        assert_eq!(id.mode, AuthModeRs::Local);
+        assert_eq!(id.title, "Vault on this device");
+        assert_eq!(id.sub, "Local only · not synced");
+    }
+
+    #[test]
+    fn a_synced_vault_is_self_hosted_and_named_by_its_server_host() {
+        let id = device_identity(true, "https://sync.example.net/altor/v1");
+        assert_eq!(id.mode, AuthModeRs::SelfHosted);
+        assert_eq!(id.title, "sync.example.net");
+        assert_eq!(id.sub, "Self-hosted sync · token saved on this device");
+        assert_eq!(device_identity(true, "http://10.0.0.5:8443").title, "10.0.0.5:8443");
+    }
+
+    #[test]
+    fn switch_warning_names_the_hosts_and_keys_left_behind() {
+        let counts = BTreeMap::from([(KIND_HOST.to_owned(), 6), (KIND_KEY.to_owned(), 3), ("forward".to_owned(), 4)]);
+        assert_eq!(counts_text(&counts), "6 hosts, 3 keys");
+        let counts = BTreeMap::from([(KIND_HOST.to_owned(), 1)]);
+        assert_eq!(counts_text(&counts), "1 host, 0 keys");
+    }
+
+    #[test]
+    fn a_pasted_secret_key_is_grouped_as_displayed() {
+        assert_eq!(format_secret_key("a1 7kq2mx 4hv9t pj2wd 8rnxz c3f6q hkmtbw 7"), "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7");
+        assert_eq!(format_secret_key("a17kq"), "A1-7KQ");
+    }
+
+    #[test]
+    fn a_secret_key_is_cut_at_35_characters_and_keeps_only_letters_and_digits() {
+        let long = "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7R2XYZ";
+        assert_eq!(format_secret_key(long), "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7");
+        assert_eq!(format_secret_key("a1_7k!q@2"), "A1-7KQ2");
+    }
+
+    #[test]
+    fn a_sign_in_is_refused_before_sending_until_the_form_is_complete() {
+        let sk = "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7";
+        assert_eq!(check_sign_in("tu@altor", "pw", sk), Err("Enter the email of your Altor account."));
+        assert_eq!(check_sign_in(" Tu@Altor.dev ", "", sk), Err("Enter your master password."));
+        assert_eq!(check_sign_in("tu@altor.dev", "pw", "A1-7KQ2MX"), Err("Enter the whole Secret Key, it starts with A1."));
+        assert_eq!(check_sign_in("tu@altor.dev", "pw", sk), Ok(()));
+    }
+
+    #[test]
+    fn a_two_step_code_keeps_six_digits() {
+        assert_eq!(code_digits("123 456 789"), "123456");
+        assert_eq!(code_digit("12", -1), "2");
+        assert_eq!(code_digit("12", 5), "");
+        assert_eq!(code_digit("", -1), "");
+    }
+
+    #[test]
+    fn new_master_password_strength() {
+        assert_eq!(password_score(""), 0);
+        assert_eq!(password_score("abc"), 1);
+        assert_eq!(password_score("abcdefgh"), 1);
+        assert_eq!(password_score("abcdefghijkl"), 2);
+        assert_eq!(password_score("Abcdefghijkl"), 3);
+        assert_eq!(password_score("Abcdefghijk1!"), 4);
+        // An underscore is a word character, so it does not count as the symbol.
+        assert_eq!(password_score("abcdefg_1"), 1);
+    }
 
     #[test]
     fn release_builds_refuse_every_seam_that_is_not_built() {
