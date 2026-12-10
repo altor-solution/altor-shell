@@ -198,6 +198,27 @@ test('two-leg motion: enter 100 % and exit 0 % are distinct frames on both sides
   assert.ok(ms.includes(160) && ms.includes(160 + LEG_GAP_MS));
 });
 
+test('zeroBeforeFire: only the named legs grab their 0 % frame before the fire, and a bad flag is refused', () => {
+  const scene = { name: 'm', kind: 'motion', owner: 'o', route: 'hosts', page: 'motion-scheme', trigger: { enter: 'a()', exit: 'b()' }, frames: { enter: 260, exit: 260 } };
+  const before = (s) => {
+    const args = captureArgs(s, { dataRoot: 'd', out: 'o' });
+    return args.includes('-BeforeFire') ? args[args.indexOf('-BeforeFire') + 1].split(',').map(Number) : [];
+  };
+  assert.deepEqual(before(scene), []);
+  assert.deepEqual(before({ ...scene, zeroBeforeFire: true }), [0, 260 + LEG_GAP_MS]);
+  assert.deepEqual(before({ ...scene, zeroBeforeFire: ['enter'] }), [0]);
+  assert.deepEqual(before({ ...scene, zeroBeforeFire: ['exit'] }), [260 + LEG_GAP_MS]);
+  const dir = tmpdir();
+  const real = JSON.parse(fs.readFileSync(path.join(DIR, 'visual-gate.scenes.json'), 'utf8'));
+  for (const [flag, kind] of [[['exit'], 'one-leg'], ['yes', 'motion'], [[], 'motion'], [true, 'static']]) {
+    const s = kind === 'one-leg' ? { ...scene, trigger: { enter: 'a()' }, frames: { enter: 260 } } : { ...scene, kind };
+    const file = path.join(dir, 'm.json');
+    fs.writeFileSync(file, JSON.stringify({ ...real, scenes: [{ ...s, zeroBeforeFire: flag }] }));
+    assert.throws(() => loadManifest(file), /zeroBeforeFire/, `${JSON.stringify(flag)} on ${kind}`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('the screenshot harness fires the exit leg after the same gap as the gate', () => {
   const rust = fs.readFileSync(path.join(DIR, '..', 'src', 'screenshot_harness.rs'), 'utf8');
   const m = rust.match(/const LEG_GAP_MS: u64 = (\d+);/);

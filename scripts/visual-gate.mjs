@@ -90,6 +90,13 @@ export function loadManifest(file = MANIFEST) {
     if (!KINDS.includes(s.kind)) throw new Error(`${where}: unknown kind ${s.kind}`);
     if (s.kind === 'hover' && !s.pointer) throw new Error(`${where}: a hover scene needs "pointer"`);
     if (s.kind === 'motion' && !motionFrames(s).length) throw new Error(`${where}: a motion scene needs "trigger.enter" and "frames.enter"`);
+    if (s.zeroBeforeFire !== undefined) {
+      const legs = s.kind === 'motion' ? motionFrames(s).map((l) => l.leg) : [];
+      const named = s.zeroBeforeFire === true ? legs : s.zeroBeforeFire;
+      if (!Array.isArray(named) || !named.length || named.some((l) => !legs.includes(l))) {
+        throw new Error(`${where}: "zeroBeforeFire" must be true or a list of this motion scene's legs (${legs.join(', ') || 'none'})`);
+      }
+    }
     for (const mk of s.masks || []) if (!Array.isArray(mk.rect) || mk.rect.length !== 4) throw new Error(`${where}: mask needs "rect": [x, y, w, h]`);
     for (const a of s.aa || []) if (!Array.isArray(a.rect) || a.rect.length !== 4) throw new Error(`${where}: aa entry needs "rect": [x, y, w, h]`);
     for (const ov of s.overrides || []) if (typeof ov.js !== 'string') throw new Error(`${where}: override needs "js"`);
@@ -247,14 +254,31 @@ function unreasoned(scene) {
   return out;
 }
 
+/**
+ * Mockup ms of the 0 % frames the app grabs just before their leg fires: the legs `zeroBeforeFire` names (`true` =
+ * every leg). A grab at the fire collides with the transition's first frame (PrintWindow is served on the app's UI
+ * thread, which is busy building that frame) and returns a frame 64-73 ms after the fire; a leg whose state before the
+ * fire is its 0 % state is grabbed while the app is idle instead. A leg whose trigger swaps the content in its first
+ * frame must not be named: its pre-fire state is the old content.
+ */
+export function zeroBeforeFireMs(scene) {
+  if (!scene.zeroBeforeFire) return [];
+  return motionFrames(scene)
+    .filter((l) => scene.zeroBeforeFire === true || scene.zeroBeforeFire.includes(l.leg))
+    .flatMap((l) => l.frames.filter((f) => f.pct === 0).map((f) => f.ms));
+}
+
 /** capture-harness.ps1 arguments for one scene: its page in the dark theme, the client area, the scene's pointer, and
- * for a motion scene every frame's mockup ms with the app slowed as much as the mockup. */
+ * for a motion scene every frame's mockup ms with the app slowed as much as the mockup (and the 0 % frames to grab
+ * before their leg fires). */
 export function captureArgs(scene, { dataRoot, out }) {
   const args = ['-Pages', scene.page, '-Themes', 'dark', '-ClientOnly', '-DataRoot', dataRoot, '-Out', out];
   if (scene.pointer) args.push('-Pointer', [scene.pointer.x, scene.pointer.y, ...(scene.pointer.down ? ['down'] : [])].join(','));
   if (scene.kind === 'motion') {
     const ms = [...new Set(motionFrames(scene).flatMap((l) => l.frames.map((f) => f.ms)))];
     args.push('-Frames', ms.join(','), '-MotionScale', String(SLOW));
+    const early = zeroBeforeFireMs(scene);
+    if (early.length) args.push('-BeforeFire', early.join(','));
   }
   return args;
 }
@@ -275,6 +299,9 @@ async function captureApp(scene, appDir) {
     fs.mkdirSync(appDir, { recursive: true });
     // The harness's own lines (window, and for a motion page each frame's lateness) kept beside the captures.
     fs.writeFileSync(path.join(appDir, `${scene.name}.capture.txt`), output);
+    // An app window that is not the foreground one has no keyboard focus: its focus rings and focused fields are not
+    // drawn, while the board's page always has focus.
+    if (/ inactive( |$)/m.test(output)) console.warn(`visual-gate: warning: ${scene.name}: the app window was not the foreground window when captured; focus rings and focused fields can differ from the board`);
     const stem = `${scene.page}-dark`;
     for (const f of fs.readdirSync(out)) {
       if (f === `${stem}.png`) fs.copyFileSync(path.join(out, f), path.join(appDir, `${scene.name}.png`));

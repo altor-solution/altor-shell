@@ -3,7 +3,8 @@ Captures the debug build's screenshot-harness pages (see src/screenshot_harness.
 so they can be compared with the design boards. Windows only: it grabs the app's own window with PrintWindow (no
 desktop capture, no synthetic input).
 
-Runs the already built target\debug\altor-shell.exe (cargo build first). Every launch sets ALTOR_DATA_DIR to a scratch
+Runs the already built altor-shell.exe (cargo build first): -Exe, else debug\altor-shell.exe under $env:CARGO_TARGET_DIR
+when that is set (where cargo builds then), else target\debug of this checkout. Every launch sets ALTOR_DATA_DIR to a scratch
 directory under $env:TEMP\altor-shell-captures (or -DataRoot), which is what keeps the harness off the real config and
 keyring.
 
@@ -22,6 +23,10 @@ keyring.
                each multiplied by -MotionScale, as <page>-<theme>-f<ms>.png (ALTOR_MOTION_MARK); -Wait is not used;
                each frame's output line gives how late its grab began and how long the grab took (wall ms)
   -MotionScale every transition of the app runs this many times slower (ALTOR_MOTION_SCALE)
+  -BeforeFire  comma-separated ms out of -Frames (a leg's 0 % frame): grabbed $BeforeFireMs wall ms before their time,
+               while the app is idle; a grab at the fire is served on the app's UI thread behind the transition's
+               first frame and returns a frame 64-73 ms after the fire
+  -Exe         the altor-shell.exe to run
 
 A page that a scene of scripts/visual-gate.scenes.json marks "fresh" launches as a first run: with ALTOR_NO_SEED=1
 (no demo vault) from its own data directory (fresh-<theme>), emptied before every launch.
@@ -40,7 +45,9 @@ param(
     [string]$DataRoot = '',
     [string]$Pointer = '',
     [string]$Frames = '',
-    [double]$MotionScale = 1
+    [double]$MotionScale = 1,
+    [string]$BeforeFire = '',
+    [string]$Exe = ''
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -55,6 +62,7 @@ public class W {
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   public struct RECT { public int L, T, R, B; }
   public struct POINT { public int X, Y; }
 }
@@ -62,7 +70,7 @@ public class W {
 [void][W]::SetProcessDpiAwarenessContext([IntPtr](-4))
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$exe = Join-Path $repo 'target\debug\altor-shell.exe'
+$exe = if ($Exe) { $Exe } elseif ($env:CARGO_TARGET_DIR) { Join-Path $env:CARGO_TARGET_DIR 'debug\altor-shell.exe' } else { Join-Path $repo 'target\debug\altor-shell.exe' }
 if (-not (Test-Path $exe)) { Write-Error "missing $exe (run cargo build first)"; exit 1 }
 
 # -File hands a comma list over as one string with the commas turned into spaces.
@@ -75,6 +83,8 @@ if ($Pages) {
 }
 $freshPages = @($manifest.scenes | Where-Object { $_.fresh } | ForEach-Object { $_.page } | Select-Object -Unique)
 $frameList = @(& $split $Frames | ForEach-Object { [int]$_ })
+$beforeList = @(& $split $BeforeFire | ForEach-Object { [int]$_ })
+$BeforeFireMs = 150
 $pointerEnv = (& $split $Pointer) -join ','
 $FrameLateMs = 80
 
@@ -125,6 +135,7 @@ function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label) {
     $shots = @()
     foreach ($ms in $frameList) {
         $due = $fireAt + [long][math]::Round($ms * $MotionScale)
+        if ($beforeList -contains $ms) { $due -= $BeforeFireMs }
         $left = $due - (NowMs)
         if ($left -gt 20) { Start-Sleep -Milliseconds ($left - 15) }
         while ((NowMs) -lt $due) { }
@@ -204,16 +215,23 @@ function Capture([string]$page, [string]$theme, [string]$png) {
         }
         if ($crop.W -le 0 -or $crop.H -le 0) { throw "window client area still $($crop.W)x$($crop.H) after 5 s" }
         $where = "at $($crop.Window.L),$($crop.Window.T) dpi $([W]::GetDpiForWindow($h))"
+        # Whether the window was the foreground one when grabbed: an inactive window has no keyboard focus, so focus
+        # rings and focused fields differ from an active one's.
+        $active = { if ([W]::GetForegroundWindow() -eq $h) { 'active' } else { 'inactive' } }
         if ($frameList.Count) {
             # Frames are grabbed first and encoded afterwards, so encoding never delays the next frame.
             $shots = GrabFrames $p $h $crop $mark "$page-$theme"
+            $where += " $(& $active)"
             foreach ($s in $shots) {
                 $file = $png -replace '\.png$', "-f$($s[0]).png"
                 Save $s[1] $crop $file
-                "$file $($crop.W)x$($crop.H) $where late $($s[2]) ms grab $($s[3]) ms"
+                $early = if ($beforeList -contains $s[0]) { " ($BeforeFireMs ms before the fire)" } else { '' }
+                "$file $($crop.W)x$($crop.H) $where late $($s[2]) ms grab $($s[3]) ms$early"
             }
         } else {
-            Save (Grab $h $crop.Window) $crop $png
+            $bmp = Grab $h $crop.Window
+            $where += " $(& $active)"
+            Save $bmp $crop $png
             "$png $($crop.W)x$($crop.H) $where"
         }
         if ($p.HasExited) { throw "app exited with code $($p.ExitCode) while it was captured" }
