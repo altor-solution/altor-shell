@@ -42,7 +42,20 @@ function areaMask(w, h, region, masks) {
   return mask;
 }
 
-/** Background (per-channel median of the box outline) and ink stats of one side inside box `r`. */
+/** A box's ink cut is at most this share of its peak contrast, so thin text in a dimmed layer (Chrome draws it in
+ * grayscale and lighter) still counts its strokes. */
+export const INK_PEAK_SHARE = 0.35;
+/** The share of a box's ink, most contrasted first, whose mean is its colour: the fully covered stroke pixels. Chrome
+ * tints the rest of an 11-20 px glyph with subpixel colour (calibrate-text: the more-contrasted half still differs by
+ * up to 11 levels per channel, the most-contrasted tenth by up to 4), which would hide an 8-level colour change. */
+export const INK_CORE = 0.1;
+
+/**
+ * Background (per-channel median of the box outline) and ink stats of one side inside box `r`. Ink is every pixel whose
+ * luminance differs from the background by more than min(`INK_CONTRAST`, `INK_PEAK_SHARE` x the box's peak contrast);
+ * its colour is the mean of the glyph core (`INK_CORE`): Chrome's subpixel fringe and the anti-aliased edges are left
+ * out. `centre` is the box's contrast-weighted centre over every pixel: it stays put however the edges anti-alias.
+ */
 function inkOf(img, r) {
   const { width: w, data } = img;
   const ring = [[], [], []];
@@ -52,17 +65,32 @@ function inkOf(img, r) {
   const median = (v) => { v.sort((p, q) => p - q); return v[v.length >> 1]; };
   const bg = ring.map(median);
   const bgLum = lum(bg[0], bg[1], bg[2]);
-  let n = 0, sr = 0, sg = 0, sb = 0, x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
+  const contrast = (i) => Math.abs(lum(data[i], data[i + 1], data[i + 2]) - bgLum);
+  let peak = 0, mass = 0, mx = 0, my = 0;
+  for (let y = r.y0; y < r.y1; y++) {
+    for (let x = r.x0; x < r.x1; x++) {
+      const c = contrast((y * w + x) * 4);
+      peak = Math.max(peak, c); mass += c; mx += c * x; my += c * y;
+    }
+  }
+  const cut = Math.min(INK_CONTRAST, INK_PEAK_SHARE * peak);
+  const ink = [];
+  let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
   for (let y = r.y0; y < r.y1; y++) {
     for (let x = r.x0; x < r.x1; x++) {
       const i = (y * w + x) * 4;
-      if (Math.abs(lum(data[i], data[i + 1], data[i + 2]) - bgLum) <= INK_CONTRAST) continue;
-      n++; sr += data[i]; sg += data[i + 1]; sb += data[i + 2];
+      const c = contrast(i);
+      if (c <= cut) continue;
+      ink.push([c, i]);
       if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
     }
   }
-  if (!n) return { bg, ink: 0 };
-  return { bg, ink: n, box: [x0, y0, x1 + 1, y1 + 1], colour: [sr / n, sg / n, sb / n].map((v) => Math.round(v)) };
+  if (!ink.length) return { bg, ink: 0 };
+  ink.sort((p, q) => q[0] - p[0]);
+  const core = ink.slice(0, Math.ceil(ink.length * INK_CORE));
+  const sum = [0, 0, 0];
+  for (const [, i] of core) for (let k = 0; k < 3; k++) sum[k] += data[i + k];
+  return { bg, ink: ink.length, box: [x0, y0, x1 + 1, y1 + 1], centre: [mx / mass, my / mass], colour: sum.map((v) => Math.round(v / core.length)) };
 }
 
 /** 8-connected clusters of set pixels in `diff`: `{count, box: [x0, y0, x1, y1]}` each, largest first. */
@@ -113,20 +141,29 @@ function outline(img, r, rgb) {
   for (let y = r.y0; y < r.y1; y++) { put(r.x0, y); put(r.x1 - 1, y); }
 }
 
-/** The text boxes (widened by `TEXT_INFLATE`) whose centre lies in the compared `area`: `{t, r}` each. */
-function textBoxesIn(textBoxes, area, w, h) {
+/**
+ * The boxes judged by ink whose centre lies in the compared `area`, `{t, r}` each: the mockup's text and icon boxes
+ * (widened by `TEXT_INFLATE`) and the scene's `aa` rects (as given, `kind: 'aa'`).
+ */
+function textBoxesIn(textBoxes, area, w, h, aa) {
   const boxes = [];
-  for (const t of textBoxes || []) {
-    const r = clipRect(t, w, h, TEXT_INFLATE);
-    if (!r) continue;
+  const add = (t, r) => {
+    if (!r) return;
     const cx = Math.min(w - 1, (r.x0 + r.x1) >> 1), cy = Math.min(h - 1, (r.y0 + r.y1) >> 1);
     if (area[cy * w + cx]) boxes.push({ t, r });
-  }
+  };
+  for (const t of textBoxes || []) add(t, clipRect(t, w, h, TEXT_INFLATE));
+  for (const a of aa || []) add({ kind: 'aa', text: 'aa' }, clipRect(a.rect, w, h));
   return boxes;
 }
 
-/** Text boxes whose ink differs: missing on one side, its bounding box off by more than `inkBox`, or its colour. */
-function inkFails(mock, app, boxes, inkBox, inkColour) {
+/**
+ * Boxes whose ink differs: missing on one side, its bounding box off, or its colour. Text: an edge may be `inkBox` px
+ * off, a left or right edge `inkBoxPerPx` px more per px of ink width (text measures longer runs a little differently
+ * in Slint); colour within `inkColour`. Icons and `aa` rects are shapes: every edge within `iconInkBox`, the centre
+ * within `iconInkCentre`, colour within `iconInkColour`.
+ */
+function inkFails(mock, app, boxes, th) {
   const fails = [];
   for (const { t, r } of boxes) {
     const m = inkOf(mock, r), p = inkOf(app, r);
@@ -135,29 +172,36 @@ function inkFails(mock, app, boxes, inkBox, inkColour) {
     if (!m.ink || !p.ink) {
       reason = m.ink ? 'ink missing in the app' : 'ink in the app only';
     } else {
-      const shift = Math.max(...m.box.map((v, k) => Math.abs(v - p.box[k])));
+      const shape = t.kind === 'icon' || t.kind === 'aa';
+      const yTol = shape ? th.iconInkBox : th.inkBox;
+      const xTol = shape ? th.iconInkBox : th.inkBox + th.inkBoxPerPx * (m.box[2] - m.box[0]);
+      const dx = Math.max(Math.abs(m.box[0] - p.box[0]), Math.abs(m.box[2] - p.box[2]));
+      const dy = Math.max(Math.abs(m.box[1] - p.box[1]), Math.abs(m.box[3] - p.box[3]));
       const dc = Math.max(...m.colour.map((v, k) => Math.abs(v - p.colour[k])));
-      if (shift > inkBox) reason = `ink box off by ${shift}px`;
-      else if (dc > inkColour) reason = `ink colour off by ${dc}`;
+      const dm = Math.max(Math.abs(m.centre[0] - p.centre[0]), Math.abs(m.centre[1] - p.centre[1]));
+      if (dx > xTol || dy > yTol) reason = `ink box off by ${Math.max(dx, dy)}px`;
+      else if (shape && dm > th.iconInkCentre) reason = `ink centre off by ${dm.toFixed(2)}px`;
+      else if (dc > (shape ? th.iconInkColour : th.inkColour)) reason = `ink colour off by ${dc}`;
     }
-    if (reason) fails.push({ text: String(t.text ?? '').slice(0, 80), box: [r.x0, r.y0, r.x1, r.y1], reason, mockInk: m.box ?? null, appInk: p.box ?? null, mockColour: m.colour ?? null, appColour: p.colour ?? null });
+    if (reason) fails.push({ text: String(t.text ?? '').slice(0, 80), kind: t.kind ?? 'text', box: [r.x0, r.y0, r.x1, r.y1], reason, mockInk: m.box ?? null, appInk: p.box ?? null, mockColour: m.colour ?? null, appColour: p.colour ?? null });
   }
   return fails;
 }
 
 /**
- * Compares a static scene. `opts`: `textBoxes` (mockup DOM boxes `{x, y, w, h, text}`), `masks` (`{rect}`), `region`
- * (list of rects; none = whole image), `tolerance`, `clusterMin`, `totalMax` (percent of compared pixels),
- * `inkBox` (px), `inkColour` (per channel). Returns the verdict, the failures and a diff image.
+ * Compares a static scene. `opts`: `textBoxes` (mockup DOM boxes `{x, y, w, h, text, kind?}`), `masks` (`{rect}`),
+ * `aa` (`{rect}` judged as an icon box), `region` (list of rects; none = whole image), `tolerance`, `clusterMin`,
+ * `totalMax` (percent of compared pixels), `inkBox` (px), `inkBoxPerPx`, `inkColour` (per channel), `iconInkBox`,
+ * `iconInkCentre`, `iconInkColour`. Returns the verdict, the failures and a diff image.
  */
 export function compareStatic(mock, app, opts) {
   checkSizes(mock, app);
   const { width: w, height: h } = mock;
-  const { tolerance, clusterMin, totalMax, inkBox, inkColour } = opts;
+  const { tolerance, clusterMin, totalMax } = opts;
   const area = areaMask(w, h, opts.region, opts.masks);
 
   // Text boxes whose centre lies in the compared area are judged by ink; their pixels leave the pixel compare.
-  const boxes = textBoxesIn(opts.textBoxes, area, w, h);
+  const boxes = textBoxesIn(opts.textBoxes, area, w, h, opts.aa);
   const pix = new Uint8Array(area);
   for (const { r } of boxes) fillMask(pix, w, r, 0);
 
@@ -176,7 +220,7 @@ export function compareStatic(mock, app, opts) {
   const failing = all.filter((c) => c.count >= clusterMin);
   const totalPct = compared ? (diffPixels / compared) * 100 : 0;
 
-  const textFails = inkFails(mock, app, boxes, inkBox, inkColour);
+  const textFails = inkFails(mock, app, boxes, opts);
 
   const reasons = [];
   if (failing.length) reasons.push(`${failing.length} pixel cluster(s) of >= ${clusterMin}px`);
@@ -216,14 +260,15 @@ export function compareStatic(mock, app, opts) {
 /**
  * Compares one motion frame by 8x8 cell means. `opts`: `region`, `masks`, `motionTolerance` (per channel mean),
  * `motionThreshold` (percent of compared cells allowed to differ), and as for a static scene `textBoxes` (the
- * frame's mockup DOM boxes), `inkBox` and `inkColour`: text pixels leave the cell means and are judged by ink.
+ * frame's mockup DOM boxes), `aa` and the ink thresholds: text, icon and `aa` pixels leave the cell means and are
+ * judged by ink.
  */
 export function compareCells(mock, app, opts) {
   checkSizes(mock, app);
   const { width: w, height: h } = mock;
   const area = areaMask(w, h, opts.region, opts.masks);
-  const boxes = textBoxesIn(opts.textBoxes, area, w, h);
-  const textFails = boxes.length ? inkFails(mock, app, boxes, opts.inkBox, opts.inkColour) : [];
+  const boxes = textBoxesIn(opts.textBoxes, area, w, h, opts.aa);
+  const textFails = boxes.length ? inkFails(mock, app, boxes, opts) : [];
   for (const { r } of boxes) fillMask(area, w, r, 0);
   const image = shade(mock, area);
   const cells = [];

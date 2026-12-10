@@ -16,13 +16,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { cloneImage, decodePng, encodePng } from './visual-gate-png.mjs';
-import { TEXT_INFLATE, compareCells, compareStatic, sideBySide } from './visual-gate-compare.mjs';
+import { INK_CONTRAST, TEXT_INFLATE, compareCells, compareStatic, sideBySide } from './visual-gate-compare.mjs';
 import { HEIGHT, SLOW, WIDTH, captureMotion, captureStatic, launchChrome, motionFrames } from './visual-gate-cdp.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const MANIFEST = path.join(SCRIPT_DIR, 'visual-gate.scenes.json');
 const KINDS = ['static', 'hover', 'motion'];
-const THRESHOLDS = ['tolerance', 'clusterMin', 'totalMax', 'inkBox', 'inkColour', 'motionTolerance', 'motionThreshold'];
+const THRESHOLDS = ['tolerance', 'clusterMin', 'totalMax', 'inkBox', 'inkBoxPerPx', 'inkColour', 'iconInkBox', 'iconInkCentre', 'iconInkColour', 'motionTolerance', 'motionThreshold'];
 const INVENTORY_SECTIONS = ['## Root-cause groups', '## Token table', '## Manual motion checks'];
 const CAPTURE_SCRIPT = path.join(SCRIPT_DIR, 'capture-harness.ps1');
 /** Longest one scene's app capture may take (launch, seed, settle, slowed frames). */
@@ -91,6 +91,7 @@ export function loadManifest(file = MANIFEST) {
     if (s.kind === 'hover' && !s.pointer) throw new Error(`${where}: a hover scene needs "pointer"`);
     if (s.kind === 'motion' && !motionFrames(s).length) throw new Error(`${where}: a motion scene needs "trigger.enter" and "frames.enter"`);
     for (const mk of s.masks || []) if (!Array.isArray(mk.rect) || mk.rect.length !== 4) throw new Error(`${where}: mask needs "rect": [x, y, w, h]`);
+    for (const a of s.aa || []) if (!Array.isArray(a.rect) || a.rect.length !== 4) throw new Error(`${where}: aa entry needs "rect": [x, y, w, h]`);
     for (const ov of s.overrides || []) if (typeof ov.js !== 'string') throw new Error(`${where}: override needs "js"`);
   }
   return m;
@@ -242,6 +243,7 @@ function unreasoned(scene) {
   const out = [];
   (scene.masks || []).forEach((m, i) => { if (!String(m.reason ?? '').trim()) out.push(`mask ${i + 1} has no reason`); });
   (scene.overrides || []).forEach((m, i) => { if (!String(m.reason ?? '').trim()) out.push(`override ${i + 1} has no reason`); });
+  (scene.aa || []).forEach((m, i) => { if (!String(m.reason ?? '').trim()) out.push(`aa ${i + 1} has no reason`); });
   return out;
 }
 
@@ -286,7 +288,7 @@ async function runScene(browser, mockup, scene, defaults, o, outDir) {
   const dir = path.join(outDir, scene.name);
   fs.mkdirSync(dir, { recursive: true });
   const res = { name: scene.name, kind: scene.kind, owner: scene.owner, dir, warnings: unreasoned(scene) };
-  const opts = { ...defaults, masks: scene.masks };
+  const opts = { ...defaults, masks: scene.masks, aa: scene.aa };
   if (scene.kind === 'motion') {
     const cap = await captureMotion(browser, mockup, scene);
     res.frames = [];
@@ -348,7 +350,7 @@ function reportMd(meta, results, regs, inventoryProblems) {
     out.push('');
   }
   const warned = results.filter((r) => r.warnings?.length);
-  if (warned.length) { out.push('## Masks / overrides without a reason', ''); for (const r of warned) out.push(`- ${r.name}: ${r.warnings.join('; ')}`); out.push(''); }
+  if (warned.length) { out.push('## Masks / overrides / aa entries without a reason', ''); for (const r of warned) out.push(`- ${r.name}: ${r.warnings.join('; ')}`); out.push(''); }
   if (regs.length) { out.push('## Baseline regressions', '', ...regs.map((x) => `- ${x}`), ''); }
   if (inventoryProblems.length) { out.push('## Inventory problems', '', ...inventoryProblems.map((x) => `- ${x}`), ''); }
   return out.join('\n');
@@ -388,6 +390,22 @@ export function shiftBlock(img, textBoxes, size = 20, levels = 8) {
   throw new Error('self-test: no 20x20 block clear of text');
 }
 
+/** The glyph pixels of the first text box in the content card (wider than 40 px) moved by 8 levels: a text colour change. */
+export function tintText(img, textBoxes, levels = 8) {
+  const t = textBoxes.find((b) => !b.kind && b.x >= 400 && b.y >= 150 && b.w > 40);
+  if (!t) throw new Error('self-test: no text box in the content card');
+  const out = cloneImage(img);
+  const at = (x, y) => (y * img.width + x) * 4;
+  const l = (i) => 0.2126 * img.data[i] + 0.7152 * img.data[i + 1] + 0.0722 * img.data[i + 2];
+  const bg = l(at(t.x - TEXT_INFLATE, t.y - TEXT_INFLATE));
+  for (let y = t.y; y < t.y + t.h; y++) for (let x = t.x; x < t.x + t.w; x++) {
+    const i = at(x, y);
+    if (Math.abs(l(i) - bg) <= INK_CONTRAST) continue;
+    for (let k = 0; k < 3; k++) out.data[i + k] = out.data[i + k] + levels <= 255 ? out.data[i + k] + levels : out.data[i + k] - levels;
+  }
+  return { image: out, text: t.text };
+}
+
 async function selfTest(o, manifest) {
   const outDir = path.resolve(o.out ?? defaultOut());
   const mockup = requireFile(path.resolve(mainCheckout(), o.mockup ?? manifest.mockup), 'mockup');
@@ -399,23 +417,28 @@ async function selfTest(o, manifest) {
     const again = await captureStatic(browser, mockup, scene);
     const margin = await captureStatic(browser, mockup, scene, injectCss('.card-main{margin-right:9px}'));
     const border = await captureStatic(browser, mockup, scene, injectCss('.nav{border:1px solid transparent}'));
+    const icons = await captureStatic(browser, mockup, scene, injectCss('svg.i{position:relative;left:2px}'));
     const block = shiftBlock(again.image, base.textBoxes);
+    const tint = tintText(again.image, base.textBoxes);
+    // name, app image, expected verdict, and for a failure the text / icon failure that must be among the reasons.
     const cases = [
       ['identical', again.image, true],
       ['card-margin-1px', margin.image, false],
       ['nav-border-1px', border.image, false],
       [`block-8-levels@${block.at.join(',')}`, block.image, false],
+      ['icons-2px', icons.image, false, (f) => f.kind === 'icon' && /ink box/.test(f.reason)],
+      [`text-colour-8-levels "${tint.text}"`, tint.image, false, (f) => f.kind === 'text' && /ink colour/.test(f.reason)],
     ];
-    for (const [name, img, expectPass] of cases) {
+    for (const [name, img, expectPass, why] of cases) {
       const c = compareStatic(base.image, img, { ...manifest.defaults, textBoxes: base.textBoxes });
       const dir = path.join(outDir, 'self-test', name.replace(/[^\w.-]/g, '_'));
       fs.mkdirSync(dir, { recursive: true });
       writePng(path.join(dir, 'diff.png'), c.image);
       writePng(path.join(dir, 'side.png'), sideBySide(base.image, img));
-      const ok = c.pass === expectPass;
+      const ok = c.pass === expectPass && (!why || c.textFails.some(why));
       results.push({ name, kind: 'static', owner: 'self-test', dir, status: ok ? 'pass' : 'fail', diffPixels: c.diffPixels, failCount: c.failCount, clusters: c.clusters, textFails: c.textFails,
-        reasons: ok ? [] : [`expected ${expectPass ? 'pass' : 'fail'}, got ${c.pass ? 'pass' : 'fail'}${c.reasons.length ? ` (${c.reasons.join('; ')})` : ''}`] });
-      console.log(`${ok ? 'ok  ' : 'BAD '} ${name}: ${c.pass ? 'pass' : `fail (${c.reasons.join('; ')})`}, expected ${expectPass ? 'pass' : 'fail'}`);
+        reasons: ok ? [] : [`expected ${expectPass ? 'pass' : 'fail'}${why ? ' on its ink' : ''}, got ${c.pass ? 'pass' : 'fail'}${c.reasons.length ? ` (${c.reasons.join('; ')})` : ''}`] });
+      console.log(`${ok ? 'ok  ' : 'BAD '} ${name}: ${c.pass ? 'pass' : `fail (${c.reasons.join('; ')})`}, expected ${expectPass ? 'pass' : 'fail'}${why ? ' on its ink' : ''}`);
     }
     const textOk = base.textBoxes.length > 0;
     results.push({ name: 'text-boxes-found', kind: 'static', owner: 'self-test', dir: outDir, status: textOk ? 'pass' : 'fail', diffPixels: 0, failCount: textOk ? 0 : 1, reasons: textOk ? [] : ['no text boxes collected'] });

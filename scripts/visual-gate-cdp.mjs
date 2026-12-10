@@ -29,9 +29,13 @@ export function timerWrapperSource(factor) {
 })();`;
 }
 
-// Visible text as client rects: text nodes through Range.getClientRects, inputs through their content box, each
-// clipped to the viewport and to every overflow-clipping ancestor.
-const TEXT_BOXES_JS = `(() => {
+// Visible text as client rects: text nodes through Range.getClientRects, inputs through their content box, the board's
+// icons (`svg.i`, kind "icon") through their box, each clipped to the viewport and to every overflow-clipping ancestor.
+// A box is dropped when, hit-testing its centre and its corners (1 px in) with pointer-events forced on, a visible
+// opaque element (a solid background or an image) that is neither its element nor a descendant or ancestor of it lies
+// above each point: text under the lock screen, a menu, a dialog card or the drag ghost is not on screen. A box only
+// partly covered is kept, and see-through layers (a scrim, a ring, an empty container) are looked through.
+export const TEXT_BOXES_JS = `(() => {
   const vw = innerWidth, vh = innerHeight, out = [];
   const clipOf = (el) => {
     const c = { l: 0, t: 0, r: vw, b: vh };
@@ -47,11 +51,13 @@ const TEXT_BOXES_JS = `(() => {
     return c;
   };
   const visible = (el) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-  const add = (r, c, text) => {
+  const els = [];
+  const add = (r, c, text, el, kind) => {
     const l = Math.max(r.left, c.l), t = Math.max(r.top, c.t), rr = Math.min(r.right, c.r), b = Math.min(r.bottom, c.b);
     if (rr - l < 1 || b - t < 1) return;
     const x = Math.floor(l), y = Math.floor(t);
-    out.push({ x, y, w: Math.ceil(rr) - x, h: Math.ceil(b) - y, text });
+    out.push(kind ? { x, y, w: Math.ceil(rr) - x, h: Math.ceil(b) - y, text, kind } : { x, y, w: Math.ceil(rr) - x, h: Math.ceil(b) - y, text });
+    els.push({ el, l, t, r: rr, b });
   };
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
@@ -61,7 +67,10 @@ const TEXT_BOXES_JS = `(() => {
     const range = document.createRange();
     range.selectNodeContents(n);
     const c = clipOf(el);
-    for (const r of range.getClientRects()) add(r, c, text);
+    for (const r of range.getClientRects()) add(r, c, text, el);
+  }
+  for (const el of document.querySelectorAll('svg.i')) {
+    if (visible(el)) add(el.getBoundingClientRect(), clipOf(el), 'icon', el, 'icon');
   }
   for (const el of document.querySelectorAll('input, textarea')) {
     if (/^(checkbox|radio|hidden|range|color|file)$/.test(el.type) || !visible(el)) continue;
@@ -73,9 +82,27 @@ const TEXT_BOXES_JS = `(() => {
       left: r.left + px(cs.borderLeftWidth) + px(cs.paddingLeft), top: r.top + px(cs.borderTopWidth) + px(cs.paddingTop),
       right: r.right - px(cs.borderRightWidth) - px(cs.paddingRight), bottom: r.bottom - px(cs.borderBottomWidth) - px(cs.paddingBottom),
     };
-    add(box, clipOf(el), text);
+    add(box, clipOf(el), text, el);
   }
-  return out;
+  const probe = document.createElement('style');
+  probe.textContent = '*{pointer-events:auto!important}';
+  document.head.appendChild(probe);
+  const opaque = (e) => /^rgb\\(/.test(getComputedStyle(e).backgroundColor) || /^(IMG|CANVAS|VIDEO)$/.test(e.tagName);
+  const covered = (el, x, y) => {
+    for (const top of document.elementsFromPoint(x, y)) {
+      if (!visible(top)) continue;
+      if (top === el || el.contains(top) || top.contains(el)) return false;
+      if (opaque(top)) return true;
+    }
+    return false;
+  };
+  const keep = els.map(({ el, l, t, r, b }) => {
+    const dx = Math.min(1, (r - l) / 4), dy = Math.min(1, (b - t) / 4);
+    const points = [[(l + r) / 2, (t + b) / 2], [l + dx, t + dy], [r - dx, t + dy], [l + dx, b - dy], [r - dx, b - dy]];
+    return !points.every(([x, y]) => covered(el, x, y));
+  });
+  probe.remove();
+  return out.filter((_, i) => keep[i]);
 })()`;
 
 const FINISH_ANIMATIONS_JS = `(() => {
@@ -325,8 +352,15 @@ export async function captureStatic(browser, mockup, scene, extraJs) {
 }
 
 /**
+ * Mockup ms between the end of the enter leg and the exit trigger, so enter 100 % and exit 0 % are two frames of two
+ * states. The screenshot harness fires its exit leg after the same gap (`LEG_GAP_MS`, src/screenshot_harness.rs).
+ */
+export const LEG_GAP_MS = 50;
+
+/**
  * Leg plan of a motion scene: `trigger: {enter, exit?}` scripts, `frames: {enter, exit?, at?}` leg durations in
- * mockup ms and the percent offsets. Frame `ms` = mockup time since the enter trigger (exit leg follows the enter leg).
+ * mockup ms and the percent offsets. Frame `ms` = mockup time since the enter trigger; a leg's `start` = when it
+ * fires (the exit leg `LEG_GAP_MS` after the enter leg ends).
  */
 export function motionFrames(scene) {
   const at = scene.frames?.at || DEFAULT_FRAMES;
@@ -336,11 +370,41 @@ export function motionFrames(scene) {
     const js = scene.trigger?.[leg];
     const dur = scene.frames?.[leg];
     if (!js || !(dur > 0)) continue;
-    legs.push({ leg, js, dur, frames: at.map((pct) => ({ pct, ms: Math.round(start + (dur * pct) / 100) })) });
+    if (legs.length) start += LEG_GAP_MS;
+    legs.push({ leg, js, dur, start, frames: at.map((pct) => ({ pct, ms: Math.round(start + (dur * pct) / 100) })) });
     start += dur;
   }
   return legs;
 }
+
+// Leg bookkeeping in the page: the animations running before a leg's trigger are not the leg's; each of the leg's
+// animations keeps the timeline time it was first seen started (or created, while still pending).
+const LEG_MARK_JS = '(() => { window.__vgPre = new Set(document.getAnimations()); window.__vgStart = new Map(); return true; })()';
+
+/**
+ * Pauses the animations the leg started and sets each to the frame's time `t` (mockup ms into the leg), so the
+ * screenshot shows the CSS state at exactly that time however late it lands. Animations started with the trigger are set
+ * to `t`, any started later (by a page timer) to `t` less their delay after the first.
+ */
+const seekLegJs = (t) => `(() => {
+  const now = document.timeline.currentTime, start = window.__vgStart;
+  const leg = document.getAnimations().filter((a) => !window.__vgPre.has(a));
+  for (const a of leg) if (!start.has(a)) start.set(a, a.startTime ?? now);
+  const first = Math.min(...leg.map((a) => start.get(a)));
+  for (const a of leg) { a.pause(); a.currentTime = Math.max(0, ${Number(t)} - (start.get(a) - first)); }
+  window.__vgPaused = leg;
+  return leg.length;
+})()`;
+
+/** Lets the paused animations run on: one at or past its end finishes (its end handlers run), the rest play. */
+const RESUME_LEG_JS = `(() => {
+  for (const a of window.__vgPaused || []) {
+    const end = a.effect ? a.effect.getComputedTiming().endTime : 0;
+    if (end !== Infinity && a.currentTime >= end) a.finish(); else a.play();
+  }
+  window.__vgPaused = [];
+  return true;
+})()`;
 
 /** Captures a motion scene slowed down: `{frames: [{leg, pct, ms, image, textBoxes}], region}`. */
 export async function captureMotion(browser, mockup, scene) {
@@ -352,7 +416,11 @@ export async function captureMotion(browser, mockup, scene) {
     await evaluate(cdp, sid, FINISH_ANIMATIONS_JS, 'finish entry animations');
     const region = await resolveRegion(cdp, sid, scene.region);
     const frames = [];
+    const tEnter = performance.now();
     for (const leg of legs) {
+      const fireAt = tEnter + leg.start * SLOW;
+      if (fireAt > performance.now()) await sleep(fireAt - performance.now());
+      await evaluate(cdp, sid, LEG_MARK_JS, `${scene.name} ${leg.leg} mark`);
       const t0 = performance.now();
       await evaluate(cdp, sid, `(() => { ${leg.js}; return true; })()`, `scene ${scene.name} ${leg.leg} trigger`);
       for (const f of leg.frames) {
@@ -361,8 +429,10 @@ export async function captureMotion(browser, mockup, scene) {
         if (wait > 0) await sleep(wait);
         const late = performance.now() - due;
         if (late > FRAME_LATE_MS) throw new Error(`frame late: ${scene.name} ${leg.leg} ${f.pct}% captured ${Math.round(late)} ms after its time`);
+        await evaluate(cdp, sid, seekLegJs((leg.dur * f.pct) / 100), `${scene.name} ${leg.leg} ${f.pct}% seek`);
         const image = await screenshot(cdp, sid);
         frames.push({ leg: leg.leg, pct: f.pct, ms: f.ms, image, textBoxes: await evaluate(cdp, sid, TEXT_BOXES_JS, `${scene.name} ${leg.leg} ${f.pct}% text boxes`) });
+        await evaluate(cdp, sid, RESUME_LEG_JS, `${scene.name} ${leg.leg} ${f.pct}% resume`);
       }
     }
     return { frames, region };

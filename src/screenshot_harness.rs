@@ -105,9 +105,9 @@ const MENU_KEY_AT: (f32, f32) = (460.0, 200.0);
 const MENU_KNOWN_AT: (f32, f32) = (700.0, 248.0);
 const MENU_RULE_AT: (f32, f32) = (600.0, 206.0);
 /// Where the boards' drag of raspberry ends: the middle of Production's row in the group column, and of its heading
-/// in the list.
-const DROP_ON_COLUMN: (f32, f32) = (365.0, 169.0);
-const DROP_ON_HEADING: (f32, f32) = (579.0, 198.5);
+/// in the list, measured on the board with its groups in the app's order (Home lab, then Production).
+const DROP_ON_COLUMN: (f32, f32) = (365.0, 203.0);
+const DROP_ON_HEADING: (f32, f32) = (579.0, 368.0);
 /// The boards' durations (ms) of the first leg of the two-leg motion pages.
 const MENU_IN_MS: u64 = 160;
 const DIALOG_IN_MS: u64 = 260;
@@ -125,10 +125,12 @@ const MOVED_AFTER: Duration = Duration::from_millis(2500);
 /// Between writing the motion marker and firing the transition: time for the capture to read the marker before its
 /// first frame is due.
 const MOTION_LEAD: Duration = Duration::from_millis(1000);
-/// How long before its first frame is due each leg of a motion page fires. The boards' first frame of a leg is taken
-/// just after the leg is triggered and shows it some 30 ms in; fired on time, the app's first frame would show the
-/// moment before it.
-const LEG_LEAD: Duration = Duration::from_millis(40);
+/// How long before its first frame is due each leg of a motion page fires. None: the gate sets the boards' animations
+/// to each frame's time from their start, so both sides fire on time.
+const LEG_LEAD: Duration = Duration::from_millis(0);
+/// Mockup ms between the end of a motion page's first leg and its second, so the first leg's last frame and the second
+/// leg's first are two states (`LEG_GAP_MS` in scripts/visual-gate-cdp.mjs; a gate test keeps them equal).
+const LEG_GAP_MS: u64 = 50;
 /// Top-left corner of the Settings font trigger, for the select start page.
 const SELECT_AT: (f32, f32) = (1022.0, 311.0);
 /// Where the boards open a server row's context menu, and the folders menu of the server's "srv" crumb (under its ›).
@@ -481,13 +483,14 @@ fn put_pointer(ui: &App, x: f32, y: f32, down: bool) {
     }
 }
 
-/// A motion page with two legs: `enter` fires as `fire_motion` fires a transition, `exit` once the boards' first leg
-/// (`enter_ms`, slowed as the app is) has ended. The exit is timed from the time written into the marker, not from
-/// when `enter` ran, and `LEG_LEAD` early, as the enter is: the capture takes the exit leg's first frame at that time.
+/// A motion page with two legs: `enter` fires as `fire_motion` fires a transition, `exit` `LEG_GAP_MS` after the
+/// boards' first leg (`enter_ms`) has ended, both slowed as the app is. The exit is timed from the time written into
+/// the marker, not from when `enter` ran, and `LEG_LEAD` early, as the enter is: the capture takes the exit leg's first
+/// frame at that time.
 fn fire_motion_legs(ui: &App, scale: f32, enter_ms: u64, enter: impl FnOnce(&App) + 'static, exit: impl FnOnce(&App) + 'static) {
     fire_motion_at(ui, scale, move |ui, fired_at| {
         enter(ui);
-        let due = fired_at + Duration::from_millis((enter_ms as f32 * scale) as u64);
+        let due = fired_at + Duration::from_millis(((enter_ms + LEG_GAP_MS) as f32 * scale) as u64);
         later(ui, due.saturating_duration_since(Instant::now() + LEG_LEAD), exit);
     });
 }

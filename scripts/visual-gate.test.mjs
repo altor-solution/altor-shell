@@ -6,14 +6,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cloneImage, decodePng, encodePng, makeImage } from './visual-gate-png.mjs';
 import { compareCells, compareStatic } from './visual-gate-compare.mjs';
 import { runMotionCheck } from './motion-check.mjs';
-import { applyRequests, checkInventory, exitCode, parseRequests, regressions } from './visual-gate.mjs';
+import { LEG_GAP_MS, TEXT_BOXES_JS, launchChrome, motionFrames } from './visual-gate-cdp.mjs';
+import { applyRequests, captureArgs, checkInventory, exitCode, loadManifest, parseRequests, regressions } from './visual-gate.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULTS = { tolerance: 6, clusterMin: 6, totalMax: 0.02, inkBox: 1, inkColour: 10, motionTolerance: 10, motionThreshold: 0.5 };
+const DEFAULTS = { tolerance: 6, clusterMin: 6, totalMax: 0.02, inkBox: 1, inkBoxPerPx: 0, inkColour: 10, iconInkBox: 0, iconInkCentre: 0.5, iconInkColour: 10, motionTolerance: 10, motionThreshold: 0.5 };
+/** The thresholds the gate ships with. */
+const SHIPPED = loadManifest().defaults;
 const BG = [36, 41, 48, 255];
 
 function rect(img, x, y, w, h, rgb) {
@@ -119,6 +122,117 @@ test('motion frames treat text as static scenes do: other glyphs in a box pass, 
   const r3 = compareCells(mock, shiftedText, { ...DEFAULTS, textBoxes: [box] });
   assert.equal(r3.pass, false);
   assert.match(r3.textFails[0].reason, /ink box/);
+});
+
+/** An icon: a 1.75 px-like ring drawn as a 12x12 square outline with a fainter anti-aliased edge outside it. */
+function icon(img, x, y, edge = 70) {
+  rect(img, x - 1, y - 1, 14, 14, [edge, edge, edge + 5]);
+  rect(img, x, y, 12, 12, [200, 204, 210]);
+  rect(img, x + 2, y + 2, 8, 8, BG.slice(0, 3));
+}
+
+test('an icon is judged by its ink: other edge anti-aliasing passes, a 1 or 2 px shift fails', () => {
+  const box = { x: 300, y: 60, w: 12, h: 12, text: 'icon', kind: 'icon' };
+  const mock = page();
+  icon(mock, 300, 60);
+  const heavier = page();
+  icon(heavier, 300, 60, 62);
+  const r1 = compareStatic(mock, heavier, { ...SHIPPED, textBoxes: [box] });
+  assert.equal(r1.pass, true, r1.reasons.join('; '));
+  const moved = page();
+  icon(moved, 302, 60);
+  const r2 = compareStatic(mock, moved, { ...SHIPPED, textBoxes: [box] });
+  assert.equal(r2.pass, false);
+  assert.ok(r2.textFails.some((f) => f.kind === 'icon' && /ink box/.test(f.reason)), JSON.stringify(r2.textFails));
+  const nudged = page();
+  icon(nudged, 301, 60);
+  const r3 = compareStatic(mock, nudged, { ...SHIPPED, textBoxes: [box] });
+  assert.equal(r3.pass, false);
+  assert.ok(r3.textFails.some((f) => f.kind === 'icon'), JSON.stringify(r3.textFails));
+});
+
+test('text whose colour is 8 levels off fails', () => {
+  const box = { x: 100, y: 200, w: 44, h: 14, text: 'word' };
+  const mock = page();
+  word(mock, 100, 201, [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1]);
+  const app = page();
+  [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1].forEach((on, i) => { if (on) rect(app, 100 + i * 4, 201, 2, 12, [236, 238, 242]); });
+  const r = compareStatic(mock, app, { ...SHIPPED, textBoxes: [box] });
+  assert.equal(r.pass, false);
+  assert.match(r.textFails[0].reason, /ink colour/);
+});
+
+test('a long text line may end a little off in proportion to its length, not more', () => {
+  const W = 300;
+  const tol = SHIPPED.inkBox + SHIPPED.inkBoxPerPx * W;
+  const box = { x: 20, y: 250, w: W + Math.ceil(tol) + 4, h: 14, text: 'long line' };
+  const line = (w) => { const img = makeImage(400, 300, BG); rect(img, 20, 251, w, 12, [228, 230, 234]); return img; };
+  const mock = line(W);
+  const r1 = compareStatic(mock, line(W + Math.floor(tol)), { ...SHIPPED, textBoxes: [box] });
+  assert.equal(r1.pass, true, r1.reasons.join('; '));
+  const r2 = compareStatic(mock, line(W + Math.floor(tol) + 1), { ...SHIPPED, textBoxes: [box] });
+  assert.equal(r2.pass, false);
+  assert.match(r2.textFails[0].reason, /ink box/);
+});
+
+test('an aa rect is judged as a shape: other edge levels pass, a 2 px move fails', () => {
+  const dot = (img, x, edge) => { rect(img, x - 1, 100, 8, 6, [edge, edge, edge]); rect(img, x, 99, 6, 8, [edge, edge, edge]); rect(img, x, 100, 6, 6, [96, 205, 255]); };
+  const aa = [{ rect: [40, 90, 30, 26], reason: 'test' }];
+  const mock = page(); dot(mock, 50, 60);
+  const lighter = page(); dot(lighter, 50, 68);
+  assert.equal(compareStatic(mock, lighter, DEFAULTS).pass, false, 'outside an aa rect the edge difference fails');
+  const r1 = compareStatic(mock, lighter, { ...SHIPPED, aa });
+  assert.equal(r1.pass, true, r1.reasons.join('; '));
+  const moved = page(); dot(moved, 52, 60);
+  assert.equal(compareStatic(mock, moved, { ...SHIPPED, aa }).pass, false);
+});
+
+test('two-leg motion: enter 100 % and exit 0 % are distinct frames on both sides', () => {
+  const scene = { name: 'm', kind: 'motion', page: 'motion-menu', trigger: { enter: 'a()', exit: 'b()' }, frames: { enter: 160, exit: 120 } };
+  const [enter, exit] = motionFrames(scene);
+  assert.equal(enter.frames.at(-1).ms, 160);
+  assert.equal(exit.frames[0].ms, 160 + LEG_GAP_MS);
+  assert.ok(LEG_GAP_MS > 0);
+  const args = captureArgs(scene, { dataRoot: 'd', out: 'o' });
+  const ms = args[args.indexOf('-Frames') + 1].split(',').map(Number);
+  assert.ok(ms.includes(160) && ms.includes(160 + LEG_GAP_MS));
+});
+
+test('the screenshot harness fires the exit leg after the same gap as the gate', () => {
+  const rust = fs.readFileSync(path.join(DIR, '..', 'src', 'screenshot_harness.rs'), 'utf8');
+  const m = rust.match(/const LEG_GAP_MS: u64 = (\d+);/);
+  assert.ok(m, 'LEG_GAP_MS missing in src/screenshot_harness.rs');
+  assert.equal(Number(m[1]), LEG_GAP_MS);
+});
+
+test('text boxes: text under an opaque layer is dropped; text under a scrim or a ring and uncovered text stay', async () => {
+  const dir = tmpdir();
+  const file = path.join(dir, 'page.html');
+  fs.writeFileSync(file, `<!doctype html><body style="margin:0;background:#242930;color:#fff;font:14px sans-serif">
+<div id="under" style="position:absolute;left:20px;top:20px">under</div>
+<div style="position:fixed;left:0;top:0;width:200px;height:60px;background:#1b1f25;pointer-events:none"></div>
+<div style="position:absolute;left:20px;top:100px">free</div>
+<div style="position:absolute;left:20px;top:160px">ringed</div>
+<div style="position:absolute;left:10px;top:150px;width:120px;height:40px;border:2px solid #60cdff;pointer-events:none"></div>
+<div style="position:absolute;left:20px;top:220px">dimmed</div>
+<div style="position:fixed;left:0;top:210px;width:200px;height:40px;background:rgba(0,0,0,.55)"></div>
+<svg class="i" width="16" height="16" viewBox="0 0 24 24" style="position:absolute;left:300px;top:100px"><path d="M4 4h16v16H4z" stroke="#fff" fill="none"/></svg>
+</body>`);
+  const browser = await launchChrome();
+  try {
+    const { cdp } = browser;
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await cdp.send('Page.enable', {}, sessionId);
+    const loaded = cdp.once('Page.loadEventFired', sessionId);
+    await cdp.send('Page.navigate', { url: pathToFileURL(file).href }, sessionId);
+    await loaded;
+    const r = await cdp.send('Runtime.evaluate', { expression: TEXT_BOXES_JS, returnByValue: true }, sessionId);
+    const got = r.result.value.map((b) => `${b.kind ?? 'text'}:${b.text}`).sort();
+    assert.deepEqual(got, ['icon:icon', 'text:dimmed', 'text:free', 'text:ringed']);
+  } finally {
+    await browser.close();
+  }
 });
 
 test('PNG encode then decode keeps every pixel', () => {

@@ -1,0 +1,505 @@
+{
+ "version": 1,
+ "chrome": "Chrome/158.0.8127.108",
+ "written": "2026-12-10T06:46:17.852Z",
+ "scenes": {
+  "shell-hosts": {
+   "status": "fail",
+   "diffPixels": 4563,
+   "failCount": 63
+  },
+  "sidebar-group": {
+   "status": "fail",
+   "diffPixels": 1962,
+   "failCount": 40
+  },
+  "sidebar-custom": {
+   "status": "fail",
+   "diffPixels": 2421,
+   "failCount": 60
+  },
+  "sidebar-drag": {
+   "status": "fail",
+   "diffPixels": 3228,
+   "failCount": 48
+  },
+  "terminal": {
+   "status": "fail",
+   "diffPixels": 1407,
+   "failCount": 54
+  },
+  "hosts-list": {
+   "status": "fail",
+   "diffPixels": 10657,
+   "failCount": 145
+  },
+  "hosts-drawer": {
+   "status": "fail",
+   "diffPixels": 79630,
+   "failCount": 152
+  },
+  "menu-host": {
+   "status": "fail",
+   "diffPixels": 135,
+   "failCount": 8
+  },
+  "group-dialog": {
+   "status": "fail",
+   "diffPixels": 7582,
+   "failCount": 128
+  },
+  "keychain": {
+   "status": "fail",
+   "diffPixels": 2734,
+   "failCount": 99
+  },
+  "keygen": {
+   "status": "fail",
+   "diffPixels": 4187,
+   "failCount": 101
+  },
+  "known": {
+   "status": "fail",
+   "diffPixels": 355,
+   "failCount": 16
+  },
+  "forwards": {
+   "status": "fail",
+   "diffPixels": 1269,
+   "failCount": 44
+  },
+  "files": {
+   "status": "fail",
+   "diffPixels": 1975,
+   "failCount": 48
+  },
+  "files-menu": {
+   "status": "fail",
+   "diffPixels": 301,
+   "failCount": 15
+  },
+  "settings-appearance": {
+   "status": "fail",
+   "diffPixels": 69,
+   "failCount": 8
+  },
+  "select": {
+   "status": "fail",
+   "diffPixels": 44166,
+   "failCount": 74
+  },
+  "menu-tab": {
+   "status": "fail",
+   "diffPixels": 332,
+   "failCount": 14
+  },
+  "motion-page": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 4,
+   "diffCells": 0
+  },
+  "menu-term-group": {
+   "status": "fail",
+   "diffPixels": 77,
+   "failCount": 5
+  },
+  "motion-menu": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 423
+  },
+  "motion-dialog": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 648
+  },
+  "motion-toast": {
+   "status": "pass",
+   "diffPixels": 0,
+   "failCount": 0,
+   "diffCells": 0
+  },
+  "motion-seg": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 6,
+   "diffCells": 16
+  },
+  "settings-shell": {
+   "status": "fail",
+   "diffPixels": 1617,
+   "failCount": 49
+  },
+  "nav-hover": {
+   "status": "fail",
+   "diffPixels": 2031,
+   "failCount": 42
+  },
+  "term-row-hover": {
+   "status": "fail",
+   "diffPixels": 2112,
+   "failCount": 44
+  },
+  "group-head-hover": {
+   "status": "fail",
+   "diffPixels": 2031,
+   "failCount": 42
+  },
+  "motion-indicator": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 170
+  },
+  "motion-settings-slide": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 453
+  },
+  "motion-sidebar-collapse": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 830
+  },
+  "motion-fold": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 248
+  },
+  "motion-term-drag": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 484
+  },
+  "hosts-group": {
+   "status": "fail",
+   "diffPixels": 10844,
+   "failCount": 43
+  },
+  "hosts-drag-column": {
+   "status": "fail",
+   "diffPixels": 13281,
+   "failCount": 159
+  },
+  "hosts-drag-heading": {
+   "status": "fail",
+   "diffPixels": 13129,
+   "failCount": 155
+  },
+  "hosts-moved": {
+   "status": "fail",
+   "diffPixels": 15920,
+   "failCount": 181
+  },
+  "menu-group": {
+   "status": "fail",
+   "diffPixels": 341,
+   "failCount": 12
+  },
+  "host-row-hover": {
+   "status": "fail",
+   "diffPixels": 10929,
+   "failCount": 149
+  },
+  "group-row-hover": {
+   "status": "fail",
+   "diffPixels": 10657,
+   "failCount": 145
+  },
+  "motion-drawer": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 9769
+  },
+  "motion-host-rows": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 971
+  },
+  "motion-flash": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 5362
+  },
+  "motion-host-drop": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 10716
+  },
+  "menu-key": {
+   "status": "fail",
+   "diffPixels": 437,
+   "failCount": 8
+  },
+  "menu-known": {
+   "status": "fail",
+   "diffPixels": 395,
+   "failCount": 7
+  },
+  "known-details": {
+   "status": "fail",
+   "diffPixels": 2674,
+   "failCount": 62
+  },
+  "forwards-new": {
+   "status": "fail",
+   "diffPixels": 964,
+   "failCount": 42
+  },
+  "menu-rule": {
+   "status": "fail",
+   "diffPixels": 223,
+   "failCount": 10
+  },
+  "key-card-hover": {
+   "status": "fail",
+   "diffPixels": 2774,
+   "failCount": 101
+  },
+  "known-row-hover": {
+   "status": "fail",
+   "diffPixels": 374,
+   "failCount": 18
+  },
+  "forward-row-hover": {
+   "status": "fail",
+   "diffPixels": 1302,
+   "failCount": 46
+  },
+  "motion-key-cards": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 3,
+   "diffCells": 2
+  },
+  "calibrate-text": {
+   "status": "pass",
+   "diffPixels": 0,
+   "failCount": 0
+  },
+  "files-crumbs": {
+   "status": "fail",
+   "diffPixels": 7438,
+   "failCount": 9
+  },
+  "files-edit": {
+   "status": "fail",
+   "diffPixels": 1916,
+   "failCount": 47
+  },
+  "files-filter": {
+   "status": "fail",
+   "diffPixels": 1872,
+   "failCount": 46
+  },
+  "files-new-folder": {
+   "status": "fail",
+   "diffPixels": 8760,
+   "failCount": 51
+  },
+  "files-queue": {
+   "status": "fail",
+   "diffPixels": 2161,
+   "failCount": 52
+  },
+  "crumb-hover": {
+   "status": "fail",
+   "diffPixels": 2041,
+   "failCount": 50
+  },
+  "crumb-chevron-hover": {
+   "status": "fail",
+   "diffPixels": 2063,
+   "failCount": 50
+  },
+  "file-row-hover": {
+   "status": "fail",
+   "diffPixels": 1975,
+   "failCount": 48
+  },
+  "queue-row-hover": {
+   "status": "fail",
+   "diffPixels": 2161,
+   "failCount": 52
+  },
+  "motion-queue": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 181
+  },
+  "motion-file-rows": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 70
+  },
+  "settings-terminal": {
+   "status": "fail",
+   "diffPixels": 166,
+   "failCount": 4
+  },
+  "settings-sync": {
+   "status": "fail",
+   "diffPixels": 122515,
+   "failCount": 18
+  },
+  "settings-security": {
+   "status": "fail",
+   "diffPixels": 729,
+   "failCount": 8
+  },
+  "settings-about": {
+   "status": "fail",
+   "diffPixels": 8296,
+   "failCount": 21
+  },
+  "settings-backup": {
+   "status": "fail",
+   "diffPixels": 563,
+   "failCount": 13
+  },
+  "change-password": {
+   "status": "fail",
+   "diffPixels": 3417,
+   "failCount": 34
+  },
+  "export": {
+   "status": "fail",
+   "diffPixels": 2200,
+   "failCount": 52
+  },
+  "export-locked": {
+   "status": "fail",
+   "diffPixels": 3689,
+   "failCount": 44
+  },
+  "restore-file": {
+   "status": "fail",
+   "diffPixels": 1457,
+   "failCount": 44
+  },
+  "restore-password": {
+   "status": "fail",
+   "diffPixels": 2284,
+   "failCount": 57
+  },
+  "restore-review": {
+   "status": "fail",
+   "diffPixels": 2548,
+   "failCount": 66
+  },
+  "scheme-card-hover": {
+   "status": "fail",
+   "diffPixels": 69,
+   "failCount": 8
+  },
+  "radio-card-hover": {
+   "status": "fail",
+   "diffPixels": 2550,
+   "failCount": 66
+  },
+  "stepper-press": {
+   "status": "fail",
+   "diffPixels": 69,
+   "failCount": 8
+  },
+  "motion-restore-step": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 245
+  },
+  "motion-scheme": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 358
+  },
+  "auth-local": {
+   "status": "fail",
+   "diffPixels": 743,
+   "failCount": 22
+  },
+  "auth-local-restore": {
+   "status": "fail",
+   "diffPixels": 1333,
+   "failCount": 52
+  },
+  "auth-unlock": {
+   "status": "fail",
+   "diffPixels": 720,
+   "failCount": 21
+  },
+  "auth-self": {
+   "status": "fail",
+   "diffPixels": 966,
+   "failCount": 23
+  },
+  "auth-self-probe": {
+   "status": "fail",
+   "diffPixels": 977,
+   "failCount": 24
+  },
+  "auth-switch": {
+   "status": "fail",
+   "diffPixels": 1122,
+   "failCount": 32
+  },
+  "auth-cloud": {
+   "status": "fail",
+   "diffPixels": 801,
+   "failCount": 23
+  },
+  "auth-totp": {
+   "status": "fail",
+   "diffPixels": 670,
+   "failCount": 29
+  },
+  "mode-card-hover": {
+   "status": "fail",
+   "diffPixels": 742,
+   "failCount": 22
+  },
+  "auth-button-press": {
+   "status": "fail",
+   "diffPixels": 743,
+   "failCount": 22
+  },
+  "motion-auth-enter": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 2519
+  },
+  "motion-auth-mode": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 4,
+   "diffCells": 443
+  },
+  "motion-auth-view": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 5,
+   "diffCells": 183
+  },
+  "motion-view-swap": {
+   "status": "fail",
+   "diffPixels": 0,
+   "failCount": 10,
+   "diffCells": 1032
+  }
+ }
+}
