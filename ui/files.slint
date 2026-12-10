@@ -1,11 +1,12 @@
 import { ListView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, Ease } from "theme.slint";
 import { Icon, IconSlot, IconButton, Icons } from "primitives.slint";
 import { Btn, DialogFooter } from "controls.slint";
 import { Ov } from "state.slint";
 import { DialogInput } from "ssh-dialogs.slint";
 
-// One row of a file pane. kind: 0 the row that goes up, 1 a folder (or a link to one), 2 anything else. `name` is already
+// One row of a file pane. kind: 0 the row that goes up, 1 a folder (or a link to one), 2 anything else, 3 the "New
+// folder" row whose name is being typed. `name` is already
 // safe to draw (control and direction-changing characters replaced); `perms` is the server's `drwxr-xr-x`, empty locally.
 export struct FileRow {
     name: string,
@@ -70,6 +71,18 @@ export global FilesBridge {
     // A pane shows its "New folder" row, the name being typed.
     in-out property <bool> local-new-folder;
     in-out property <bool> server-new-folder;
+    // Each pane's listing count: a folder newly listed, or refreshed, plays its rows in.
+    in property <int> local-gen;
+    in property <int> server-gen;
+    // Counts the typed paths a pane refused: each one shakes its address bar.
+    in property <int> local-shake;
+    in property <int> server-shake;
+    // The crumb whose › menu is open, -1 when none.
+    in-out property <int> local-crumb-open: -1;
+    in-out property <int> server-crumb-open: -1;
+    // A folder just made, by name: its row flashes.
+    in property <string> local-flash;
+    in property <string> server-flash;
 
     callback navigate(int, int);
     // A path typed into a pane's address bar.
@@ -79,7 +92,10 @@ export global FilesBridge {
     // window point x, y (under the ›).
     callback crumb-menu(int, int, length, length);
     callback refresh(int);
+    // A pane's "New folder" row was asked for (its `*-new-folder` turned true); `new-folder-done` gets the name typed
+    // (Enter, or the row losing the focus), or "" when it was given up (Esc).
     callback new-folder(int);
+    callback new-folder-done(int, string);
     callback filter-edited(int, string);
     // Row index, Ctrl held, Shift held.
     callback row-pressed(int, int, bool, bool);
@@ -106,6 +122,12 @@ export global FilesBridge {
     // `xfer-job` is the file the bar names, -1 when none is running; its Cancel stops that file only.
     in property <bool> xfer-visible;
     in property <string> xfer-text;
+    // The bar's two lines (over and under its progress line) and the files still waiting after the one named.
+    in property <string> xfer-title;
+    in property <string> xfer-detail;
+    in property <string> xfer-queued;
+    // Which way the named file goes: 0 up, 1 down, 2 anything else.
+    in property <int> xfer-direction;
     in property <float> xfer-progress;
     in property <int> xfer-job: -1;
     in property <int> xfer-failed;
@@ -124,7 +146,7 @@ export global FilesBridge {
     callback conflict-answer(int, bool);
     callback edit-answer(int);
 
-    // Dialogs: "rename", "mkdir", "perms", "conflict" or "edit-conflict".
+    // Dialogs: "rename", "perms", "conflict" or "edit-conflict".
     in property <string> dlg-kind;
     in property <string> dlg-title;
     in property <string> dlg-label;
@@ -140,11 +162,16 @@ export global FilesBridge {
 
 component FileRowItem inherits Rectangle {
     in property <FileRow> data;
-    in property <bool> show-perms;
     // The pane holds the keys: its selection is drawn in the accent.
     in property <bool> active;
     // A folder row the drag would drop into.
     in property <bool> drop-target;
+    // The pane's listing count, whether its rows are still playing in, and this row's place among them.
+    in property <int> gen;
+    in property <bool> fresh;
+    in property <int> index;
+    // The folder this row names was just made.
+    in property <bool> made;
     callback pressed(bool, bool);
     callback opened();
     callback menu(length, length);
@@ -152,53 +179,46 @@ component FileRowItem inherits Rectangle {
     callback drag-start();
     callback drag-move(length, length);
     callback drag-end();
+    // The "New folder" row: the name typed, "" when it was given up.
+    callback named(string);
     property <bool> dragging;
     property <length> press-x;
     property <length> press-y;
+    // Rows play in from 8 px to the left, each a step after the one above; the row that goes up stays.
+    property <bool> shown: true;
+    property <bool> arm-in;
+    property <float> enter: root.shown ? 1.0 : 0.0;
+    animate enter { duration: root.shown ? Theme.d-row-in : 0ms; delay: root.shown ? Theme.d-file-step * root.index : 0ms; easing: Ease.out; }
+    // A folder just made lights up in the accent, then fades.
+    property <bool> lit;
+    property <bool> arm-flash;
+    property <float> flash: root.lit ? 1.0 : 0.0;
+    animate flash { duration: root.lit ? 0ms : Theme.d-flash; easing: Ease.out; }
+    function play-in() {
+        if root.data.kind != 0 {
+            root.shown = false;
+            root.arm-in = true;
+        }
+    }
+    function light() {
+        root.lit = true;
+        root.arm-flash = true;
+    }
+    init => {
+        if root.fresh { root.play-in(); }
+        if root.made { root.light(); }
+    }
+    changed gen => { root.play-in(); }
+    changed made => { if root.made { root.light(); } }
+    Timer { interval: 1ms; running: root.arm-in; triggered => { root.arm-in = false; root.shown = true; } }
+    Timer { interval: 1ms; running: root.arm-flash; triggered => { root.arm-flash = false; root.lit = false; } }
     height: 32px;
-    // The fill sits 4 px in from the pane's sides.
-    Rectangle {
-        x: 4px;
-        width: parent.width - 8px;
-        border-radius: 4px;
-        background: root.drop-target ? Theme.drop-zone-target-bg : data.selected ? (root.active ? Theme.accent-tint : Theme.selected) : ta.has-hover ? Theme.hover : transparent;
-        animate background { duration: Theme.d-hover; }
-        if (data.selected && root.active) || root.drop-target: Rectangle {
-            border-radius: parent.border-radius;
-            border-width: 1px;
-            border-color: root.drop-target ? Theme.accent : Theme.accent.with-alpha(0.35);
-        }
-    }
-    HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 20px;
-        spacing: 12px;
-        HorizontalLayout {
-            horizontal-stretch: 1;
-            spacing: 9px;
-            IconSlot {
-                source: data.kind == 2 ? Icons.file : Icons.folder;
-                size: 15px;
-                tint: data.kind == 2 ? Theme.muted : Theme.accent;
-            }
-            Text {
-                horizontal-stretch: 1;
-                text: data.name;
-                color: data.kind == 0 ? Theme.muted : data.selected ? Theme.text : Theme.text-body;
-                font-size: Theme.font-md;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            if data.link: IconSlot { source: Icons.link; size: 12px; tint: Theme.dim; }
-        }
-        Text { width: 64px; text: data.size; color: Theme.dim; font-size: Theme.font-sm; horizontal-alignment: right; vertical-alignment: center; }
-        Text { width: 92px; text: data.modified; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; overflow: elide; }
-        if root.show-perms: Text { width: 84px; text: data.perms; color: Theme.faint; font-size: 11.5px; font-family: Theme.mono; vertical-alignment: center; }
-    }
+    // Under the row's content, so the name field of the "New folder" row takes its own presses.
     ta := TouchArea {
         accessible-role: button;
         accessible-label: data.name;
         pointer-event(e) => {
+            if root.data.kind == 3 { return; }
             if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
                 root.pressed(e.modifiers.control, e.modifiers.shift);
                 root.dragging = false;
@@ -215,7 +235,7 @@ component FileRowItem inherits Rectangle {
         }
         // The pointer stays with this row while the button is down, so the drag follows it over the other pane.
         moved => {
-            if self.pressed && root.data.kind != 0 {
+            if self.pressed && root.data.kind != 0 && root.data.kind != 3 {
                 if !root.dragging && (abs(self.absolute-position.x + self.mouse-x - root.press-x) > 6px || abs(self.absolute-position.y + self.mouse-y - root.press-y) > 6px) {
                     root.dragging = true;
                     root.drag-start();
@@ -225,72 +245,193 @@ component FileRowItem inherits Rectangle {
                 }
             }
         }
-        double-clicked => { root.opened(); }
+        double-clicked => { if root.data.kind != 3 { root.opened(); } }
+    }
+    Rectangle {
+        x: (root.enter - 1) * 8px;
+        width: parent.width;
+        height: parent.height;
+        opacity: root.enter;
+        Rectangle {
+            border-radius: 5px;
+            background: root.drop-target ? Theme.drop-zone-target-bg : data.selected ? (root.active ? Theme.file-row-sel : Theme.selected) : ta.has-hover && data.kind != 3 ? Theme.hover : transparent;
+            animate background { duration: Theme.d-caption; easing: Ease.css; }
+            if (data.selected && root.active) || root.drop-target: Rectangle {
+                border-radius: parent.border-radius;
+                border-width: 1px;
+                border-color: root.drop-target ? Theme.accent : Theme.file-row-sel-ring;
+            }
+            if root.flash > 0: Rectangle {
+                border-radius: parent.border-radius;
+                opacity: root.flash;
+                background: Theme.flash;
+                border-width: 1px;
+                border-color: Theme.flash-ring;
+            }
+        }
+        // Name, size, modified and permissions over 1fr / 78 / 96 / 92, 10 apart, 8 in from the row's sides.
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 10px;
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 9px;
+                IconSlot {
+                    source: data.kind == 2 ? Icons.file : Icons.folder;
+                    size: 15px;
+                    tint: data.kind == 2 ? Theme.dim : Theme.folder-tint;
+                }
+                if data.kind != 3: Text {
+                    horizontal-stretch: 1;
+                    text: data.name;
+                    color: data.kind == 0 ? Theme.muted : data.selected ? Theme.text : Theme.text-body;
+                    font-size: Theme.font-md;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if data.kind == 3: Rectangle {
+                    horizontal-stretch: 1;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 24px;
+                        border-radius: 4px;
+                        background: Theme.input-focus.with-alpha(0.3);
+                        border-width: 1px;
+                        border-color: Theme.accent;
+                        TextInput {
+                            property <bool> done;
+                            x: 7px;
+                            width: parent.width - 14px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            single-line: true;
+                            color: Theme.text;
+                            font-size: Theme.font-md;
+                            selection-background-color: Theme.selection;
+                            selection-foreground-color: Theme.text;
+                            accessible-label: "Folder name";
+                            init => {
+                                self.text = root.data.name;
+                                self.focus();
+                                self.select-all();
+                            }
+                            accepted => {
+                                if !self.done {
+                                    self.done = true;
+                                    root.named(self.text);
+                                }
+                            }
+                            key-pressed(e) => {
+                                if e.text == Key.Escape {
+                                    if !self.done {
+                                        self.done = true;
+                                        root.named("");
+                                    }
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                            changed has-focus => {
+                                if !self.has-focus && !self.done {
+                                    self.done = true;
+                                    root.named(self.text);
+                                }
+                            }
+                        }
+                    }
+                }
+                if data.link: IconSlot { source: Icons.link; size: 12px; tint: Theme.dim; }
+            }
+            Text { width: 78px; text: data.size; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+            Text { width: 96px; text: data.modified; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; overflow: elide; }
+            Text { width: 92px; text: data.perms; color: Theme.dim; font-size: 11.5px; font-family: Theme.mono; vertical-alignment: center; }
+        }
     }
 }
 
+// The filter of a pane: its bottom edge turns to the accent while it holds text, and thickens while typing in it.
 component FilterField inherits Rectangle {
     in-out property <string> text <=> input.text;
     callback edited(string);
     callback focused();
     width: 150px;
     height: 28px;
-    border-radius: Theme.radius-input;
-    background: input.has-focus ? Theme.input-focus : Theme.input;
+    border-radius: 4px;
+    background: input.has-focus ? Theme.input-focus : ta.has-hover ? Theme.input-hover : Theme.input;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
     border-width: 1px;
     border-color: Theme.input-border;
-    clip: true;
+    // The bottom edge, over the border: clipped by a rounded box of its own, since a bordered one clips inside its border.
     Rectangle {
-        y: parent.height - self.height;
-        height: input.has-focus ? 2px : 1px;
-        background: input.has-focus ? Theme.accent : Theme.input-stroke;
+        border-radius: parent.border-radius;
+        clip: true;
+        Rectangle {
+            y: parent.height - self.height;
+            height: input.has-focus ? 2px : 1px;
+            background: input.has-focus || input.text != "" ? Theme.accent : Theme.input-stroke-line;
+        }
     }
-    Icon { x: 8px; y: (parent.height - self.height) / 2; source: Icons.search; width: 12px; height: 12px; tint: Theme.muted; }
-    input := TextInput {
-        x: 26px;
-        width: parent.width - 34px;
-        height: parent.height;
-        vertical-alignment: center;
-        single-line: true;
-        color: Theme.text;
-        font-size: Theme.font-sm;
-        selection-background-color: Theme.selection;
-        accessible-label: "Filter this folder";
-        edited => { root.edited(self.text); }
-        changed has-focus => { if self.has-focus { root.focused(); } }
-    }
+    Icon { x: 8px; y: 8px; source: Icons.search; width: 12px; height: 12px; tint: Theme.muted; }
     if input.text == "": Text {
-        x: 26px;
-        width: parent.width - 34px;
+        x: 27px;
+        width: parent.width - 35px;
         text: "Filter";
         color: Theme.faint;
         font-size: Theme.font-sm;
         vertical-alignment: center;
         overflow: elide;
     }
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.text;
+        input := TextInput {
+            x: 27px;
+            width: parent.width - 35px;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            color: Theme.text;
+            font-size: Theme.font-sm;
+            selection-background-color: Theme.selection;
+            accessible-label: "Filter this folder";
+            edited => { root.edited(self.text); }
+            changed has-focus => { if self.has-focus { root.focused(); } }
+        }
+    }
 }
 
-// The text field the address bar turns into: it holds the whole path, selected. Enter hands the text over; Esc, or the
-// focus going elsewhere, gives it up.
+// The text field the address bar turns into: it holds the whole path, selected. Enter hands the text over (the bar
+// stays a field until the path is taken); Esc, or the focus going elsewhere, gives it up.
 component AddressField inherits Rectangle {
     in property <string> text;
     callback accepted(string);
     callback cancelled();
+    // Until something is typed the field follows the path, which may arrive after it opened.
+    property <bool> typed;
     init => {
         input.text = root.text;
         input.focus();
         input.select-all();
     }
+    changed text => {
+        if !root.typed {
+            input.text = root.text;
+            input.select-all();
+        }
+    }
     input := TextInput {
-        x: 8px;
-        width: parent.width - 16px;
+        x: 9px;
+        width: parent.width - 18px;
         height: parent.height;
         vertical-alignment: center;
         single-line: true;
         color: Theme.text;
         font-size: Theme.font-md;
         selection-background-color: Theme.selection;
+        selection-foreground-color: Theme.text;
         accessible-label: "Address";
+        edited => { root.typed = true; }
         accepted => { root.accepted(self.text); }
         key-pressed(e) => {
             if e.text == Key.Escape {
@@ -303,66 +444,122 @@ component AddressField inherits Rectangle {
     }
 }
 
-// A pane's address bar, as in Windows 11: every folder of the path is a block that opens it, and the empty end of the bar
-// (or `edit()`) turns it into a text field with the whole path. A path too long for the bar slides under its left edge.
+// A pane's address bar, as in Windows 11: every folder of the path is a block that opens it, with a › after it that
+// lists the folders there; the empty end of the bar (or `edit()`) turns it into a text field with the whole path. A path
+// too long for the bar slides under its left edge.
 component AddressBar inherits Rectangle {
     in property <[string]> trail;
     in property <string> path;
+    in-out property <bool> editing;
+    // Counts the typed paths refused; each one shakes the bar.
+    in property <int> shakes;
+    // The crumb whose › menu is open, -1 when none.
+    in property <int> open-crumb: -1;
     callback navigate(int);
     callback go-to(string);
     // The bar was used: its pane holds the keys from now on.
     callback focused();
+    // The › after crumb `index`: its folders, as a menu opening at the window point x, y.
+    callback crumb-menu(int, length, length);
     public function edit() { root.editing = true; }
-    property <bool> editing;
+    // How far a shake has the bar from its place: -6, 6, -6, 6 px over its run.
+    property <bool> shaking: true;
+    property <bool> arm-shake;
+    property <float> shake: root.shaking ? 1.0 : 0.0;
+    animate shake { duration: root.shaking ? Theme.d-shake : 0ms; easing: Ease.css; }
+    out property <length> shift: root.shake < 0.2 ? -30px * root.shake
+        : root.shake < 0.4 ? -6px + 60px * (root.shake - 0.2)
+        : root.shake < 0.6 ? 6px - 60px * (root.shake - 0.4)
+        : root.shake < 0.8 ? -6px + 60px * (root.shake - 0.6)
+        : 6px - 30px * (root.shake - 0.8);
+    changed shakes => {
+        root.shaking = false;
+        root.arm-shake = true;
+    }
+    Timer { interval: 1ms; running: root.arm-shake; triggered => { root.arm-shake = false; root.shaking = true; } }
+    property <length> crumbs-x: min(0px, root.width - 2px - crumbs.preferred-width - 4px);
+    animate crumbs-x { duration: Theme.d-crumbs; easing: Ease.out; }
     height: 28px;
-    border-radius: Theme.radius-input;
-    background: root.editing ? Theme.input-focus : Theme.input;
+    border-radius: 4px;
+    background: root.editing ? Theme.input-focus.with-alpha(0.26) : bar.has-hover ? Theme.input-hover : Theme.input;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
     border-width: 1px;
     border-color: Theme.input-border;
     clip: true;
-    if !root.editing: TouchArea {
+    bar := TouchArea {
+        visible: !root.editing;
         mouse-cursor: text;
         accessible-role: button;
         accessible-label: "Type a path";
-        clicked => { root.focused(); root.editing = true; }
-    }
-    if !root.editing: HorizontalLayout {
-        x: min(0px, root.width - self.preferred-width);
-        width: self.preferred-width;
-        padding-left: 3px;
-        padding-right: 3px;
-        for part[i] in root.trail: HorizontalLayout {
-            Rectangle {
-                width: lt.preferred-width + 14px;
+        clicked => {
+            root.focused();
+            root.editing = true;
+        }
+        crumbs := HorizontalLayout {
+            x: 1px + root.crumbs-x;
+            width: self.preferred-width;
+            padding-left: 2px;
+            padding-right: 2px;
+            for part[i] in root.trail: HorizontalLayout {
                 Rectangle {
-                    y: (parent.height - self.height) / 2;
-                    height: 22px;
-                    border-radius: 4px;
-                    background: ta.has-hover ? Theme.hover : transparent;
-                    animate background { duration: Theme.d-hover; }
-                    lt := Text {
-                        x: 7px;
-                        text: part;
-                        color: i == root.trail.length - 1 ? Theme.text : Theme.text-secondary;
-                        font-size: Theme.font-md;
-                        font-weight: i == root.trail.length - 1 ? 600 : 400;
-                        vertical-alignment: center;
-                    }
-                    ta := TouchArea {
-                        mouse-cursor: pointer;
-                        accessible-role: button;
-                        accessible-label: part;
-                        clicked => { root.focused(); root.navigate(i); }
+                    width: floor(label.preferred-width / 1px) * 1px + 12px;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        border-radius: 4px;
+                        background: cta.has-hover ? Theme.input-hover : transparent;
+                        animate background { duration: Theme.d-hover; easing: Ease.css; }
+                        label := Text {
+                            x: 6px;
+                            height: parent.height;
+                            text: part;
+                            color: i == root.trail.length - 1 || cta.has-hover ? Theme.text : Theme.text-secondary;
+                            animate color { duration: Theme.d-hover; easing: Ease.css; }
+                            font-size: Theme.font-md;
+                            font-weight: i == root.trail.length - 1 ? 600 : 400;
+                            vertical-alignment: center;
+                        }
+                        cta := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: part;
+                            clicked => {
+                                root.focused();
+                                root.navigate(i);
+                            }
+                        }
                     }
                 }
-            }
-            if i < root.trail.length - 1: Text {
-                width: 12px;
-                text: "›";
-                color: Theme.dim;
-                font-size: Theme.font-md;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+                Rectangle {
+                    width: 16px;
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 22px;
+                        border-radius: 4px;
+                        background: sta.has-hover || i == root.open-crumb ? Theme.input-hover : transparent;
+                        animate background { duration: Theme.d-hover; easing: Ease.css; }
+                        Icon {
+                            x: 2px;
+                            y: 5px;
+                            width: 12px;
+                            height: 12px;
+                            source: Icons.chevron-right;
+                            tint: sta.has-hover || i == root.open-crumb ? Theme.text : Theme.dim;
+                            animate tint { duration: Theme.d-hover; easing: Ease.css; }
+                            transform-rotation: i == root.open-crumb ? 90deg : 0deg;
+                            animate transform-rotation { duration: Theme.d-swap; easing: Ease.out; }
+                        }
+                        sta := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: "Folders in " + part;
+                            clicked => {
+                                root.focused();
+                                root.crumb-menu(i, self.absolute-position.x, self.absolute-position.y + self.height + 4px);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -370,8 +567,40 @@ component AddressBar inherits Rectangle {
         width: parent.width;
         height: parent.height;
         text: root.path;
-        accepted(text) => { root.editing = false; root.go-to(text); }
+        accepted(text) => { root.go-to(text); }
         cancelled => { root.editing = false; }
+    }
+    // While typing: a 2 px accent line inside the bottom edge.
+    if root.editing: Rectangle {
+        x: 1px;
+        y: parent.height - 3px;
+        width: parent.width - 2px;
+        height: 2px;
+        background: Theme.accent;
+    }
+}
+
+// A pane's 24 px button whose glyph turns once round when `turns` steps (Refresh).
+component SpinButton inherits Rectangle {
+    in property <image> icon;
+    in property <float> turns;
+    callback clicked;
+    width: 24px;
+    height: 24px;
+    border-radius: 4px;
+    background: ta.pressed ? Theme.btn-ghost-pressed : ta.has-hover ? Theme.btn-ghost-hover : transparent;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
+    Icon {
+        width: 14px;
+        height: 14px;
+        source: root.icon;
+        tint: ta.has-hover ? Theme.text : Theme.muted;
+        animate tint { duration: Theme.d-hover; easing: Ease.css; }
+        transform-rotation: root.turns * 360deg;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 
@@ -386,9 +615,20 @@ component FilesPane inherits Rectangle {
     in property <bool> show-perms;
     in property <bool> active;
     in-out property <string> filter <=> filter-field.text;
+    in-out property <bool> editing;
+    in property <int> shakes;
+    in property <int> open-crumb: -1;
+    // The listing count: a new one plays the rows in.
+    in property <int> gen;
+    // The name of a folder just made: its row flashes.
+    in property <string> flash-name;
     // A drag from the other pane is over this one: the pane is ringed, and `drop-row` is the folder row under the pointer.
     in property <bool> drop-on;
     in property <int> drop-row: -1;
+    // The pane's fill at rest (the server's is tinted); a drag over it takes the drop-target fill.
+    in property <brush> tint: transparent;
+    background: root.drop-on ? Theme.drop-zone-target-bg : root.tint;
+    animate background { duration: Theme.d-track; easing: Ease.css; }
     // The row of this pane at the window height `abs-y`, -1 when there is none.
     public function row-at(abs-y: length) -> int {
         let row = floor((abs-y - lv.absolute-position.y - lv.content-y) / 32px);
@@ -411,52 +651,71 @@ component FilesPane inherits Rectangle {
     callback focus-in();
     callback navigate(int);
     callback go-to(string);
+    callback crumb-menu(int, length, length);
     // Ctrl+L / F4: type a path into the address bar.
     public function edit-address() { addr.edit(); }
+    // Refresh, from its button or F5: the glyph turns once round.
+    public function spin() { root.refresh-turn += 1; }
     callback go-up();
     callback refresh();
     callback new-folder();
+    callback named(string);
     callback filter-edited(string);
     callback row-pressed(int, bool, bool);
     callback row-opened(int);
     callback row-menu(int, length, length);
+    property <float> refresh-turn;
+    animate refresh-turn { duration: Theme.d-spin-once; easing: Ease.out; }
+    // The rows are still playing in after a new listing.
+    property <int> settled-gen;
+    property <bool> fresh: root.gen != root.settled-gen;
+    Timer {
+        interval: Theme.d-row-in + Theme.d-file-step * root.rows.length + 1ms;
+        running: root.fresh;
+        triggered => { root.settled-gen = root.gen; }
+    }
     VerticalLayout {
-        // Title, where the pane is, its buttons and the filter, on one 40 px line.
+        // Title, where the pane is, its buttons and the filter, on one 46 px line.
         HorizontalLayout {
-            height: 40px;
-            padding-left: 16px;
+            height: 46px;
+            padding-left: 14px;
             padding-right: 10px;
-            spacing: 8px;
+            spacing: 6px;
             Text {
                 text: root.title;
                 color: Theme.dim;
                 font-size: Theme.font-xs;
-                font-weight: 600;
-                letter-spacing: 0.66px;
+                font-weight: 700;
+                letter-spacing: Theme.pane-title-spacing;
                 vertical-alignment: center;
             }
             Rectangle {
-                width: 1px;
-                Rectangle { y: (parent.height - self.height) / 2; height: 14px; background: Theme.field-border; }
+                width: 9px;
+                Rectangle { x: 4px; y: (parent.height - self.height) / 2; width: 1px; height: 14px; background: Theme.field-border; }
             }
             Rectangle {
                 horizontal-stretch: 1;
                 addr := AddressBar {
+                    x: self.shift;
                     y: (parent.height - self.height) / 2;
                     width: parent.width;
                     trail: root.trail;
                     path: root.path;
+                    editing <=> root.editing;
+                    shakes: root.shakes;
+                    open-crumb: root.open-crumb;
                     focused => { root.focus-in(); }
                     navigate(i) => { root.navigate(i); }
                     go-to(text) => { root.focus-in(); root.go-to(text); }
+                    crumb-menu(i, x, y) => { root.crumb-menu(i, x, y); }
                 }
             }
             Rectangle {
-                width: 26px;
-                opacity: root.up-enabled ? 1.0 : 0.4;
+                width: 24px;
+                opacity: root.up-enabled ? 1.0 : 0.35;
                 IconButton {
                     y: (parent.height - self.height) / 2;
-                    size: 26px;
+                    size: 24px;
                     icon-size: 14px;
                     radius: 4px;
                     tint: Theme.muted;
@@ -467,24 +726,21 @@ component FilesPane inherits Rectangle {
                 }
             }
             Rectangle {
-                width: 26px;
-                IconButton {
+                width: 24px;
+                SpinButton {
                     y: (parent.height - self.height) / 2;
-                    size: 26px;
-                    icon-size: 14px;
-                    radius: 4px;
-                    tint: Theme.muted;
                     icon: Icons.retry;
+                    turns: root.refresh-turn;
                     accessible-role: button;
                     accessible-label: "Refresh";
-                    clicked => { root.focus-in(); root.refresh(); }
+                    clicked => { root.focus-in(); root.spin(); root.refresh(); }
                 }
             }
             Rectangle {
-                width: 26px;
+                width: 24px;
                 IconButton {
                     y: (parent.height - self.height) / 2;
-                    size: 26px;
+                    size: 24px;
                     icon-size: 14px;
                     radius: 4px;
                     tint: Theme.muted;
@@ -505,55 +761,63 @@ component FilesPane inherits Rectangle {
         }
         // Column heads, over the same widths as the rows.
         Rectangle {
-            height: 28px;
+            height: 30px;
             Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line-soft; }
             HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 20px;
-                spacing: 12px;
-                Text { horizontal-stretch: 1; text: "Name"; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
-                Text { width: 64px; text: "Size"; color: Theme.dim; font-size: 11.5px; horizontal-alignment: right; vertical-alignment: center; }
-                Text { width: 92px; text: "Modified"; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
-                if root.show-perms: Text { width: 84px; text: "Permissions"; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
+                padding-left: 14px;
+                padding-right: 12px;
+                spacing: 10px;
+                Text { horizontal-stretch: 1; text: "Name"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                Text { width: 78px; text: "Size"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                Text { width: 96px; text: "Modified"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                Text { width: 92px; text: root.show-perms ? "Permissions" : ""; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
             }
         }
         Rectangle {
             vertical-stretch: 1;
             clip: true;
             lv := ListView {
+                x: 6px;
+                y: 4px;
+                width: parent.width - 12px;
+                height: parent.height - 8px;
                 for row[i] in root.rows: FileRowItem {
                     data: row;
-                    show-perms: root.show-perms;
                     active: root.active;
                     drop-target: root.drop-on && i == root.drop-row && row.kind == 1;
+                    gen: root.gen;
+                    fresh: root.fresh;
+                    index: root.rows.length > 0 && root.rows[0].kind == 0 ? i - 1 : i;
+                    made: row.kind != 0 && root.flash-name != "" && row.name == root.flash-name;
                     drag-start => { root.drag-start(); }
                     drag-move(x, y) => { root.drag-move(x, y); }
                     drag-end => { root.drag-end(); }
                     pressed(ctrl, shift) => { root.focus-in(); root.row-pressed(i, ctrl, shift); }
                     opened => { root.row-opened(i); }
                     menu(x, y) => { root.focus-in(); root.row-menu(i, x, y); }
+                    named(text) => { root.named(text); }
                 }
             }
             if root.note != "": Text {
-                y: 36px;
+                y: 34px;
                 width: parent.width;
                 text: root.note;
-                color: Theme.dim;
+                color: Theme.muted;
                 font-size: Theme.font-md;
                 horizontal-alignment: center;
                 wrap: word-wrap;
             }
         }
         Rectangle {
-            height: 28px;
+            height: 30px;
             Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
             Text {
-                x: 16px;
-                width: parent.width - 32px;
+                x: 14px;
+                width: parent.width - 28px;
                 text: root.foot;
                 color: Theme.dim;
-                font-size: 11.5px;
+                font-size: Theme.font-sm;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -561,124 +825,211 @@ component FilesPane inherits Rectangle {
     }
     // Where a drag would land: the whole pane when the pointer is not on a folder row.
     if root.drop-on: Rectangle {
-        background: Theme.drop-zone-target-bg;
         border-width: 2px;
         border-color: Theme.accent;
     }
 }
 
-// One row of the transfers list: direction, name, what it is doing, and Retry (failed) or Cancel (still to do).
+// One row of the transfers list: direction, name, how far it got and what it is doing. Retry (failed) or Cancel (still
+// to do) show over the bar while the pointer is on the row.
 component XferRowItem inherits Rectangle {
     in property <XferRow> data;
+    property <bool> finished: !data.live && !data.failed && data.progress >= 1;
+    property <bool> acts: ta.has-hover;
     height: 34px;
+    ta := TouchArea { }
     HorizontalLayout {
         padding-left: 16px;
-        padding-right: 12px;
-        spacing: 10px;
+        padding-right: 16px;
+        spacing: 12px;
         IconSlot {
-            source: data.direction == 0 ? Icons.arrow-up : data.direction == 1 ? Icons.download : Icons.file;
+            width: 20px;
+            source: root.finished ? Icons.check : data.direction == 1 ? Icons.download : data.direction == 0 ? Icons.upload : Icons.file;
             size: 14px;
-            tint: data.failed ? Theme.danger : Theme.text-secondary;
+            tint: root.finished ? Theme.ok : data.failed ? Theme.danger : Theme.accent;
         }
         Text {
             horizontal-stretch: 1;
             text: data.name;
-            color: Theme.text;
-            font-size: Theme.font-md;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        VerticalLayout {
-            width: 260px;
-            alignment: center;
-            spacing: 3px;
-            Text {
-                text: data.status;
-                color: data.failed ? Theme.danger : Theme.muted;
-                font-size: Theme.font-sm;
-                overflow: elide;
-            }
-            if data.live && data.progress > 0: Rectangle {
-                height: 2px;
-                border-radius: 1px;
-                background: Theme.control;
-                Rectangle { width: parent.width * clamp(data.progress, 0, 1); border-radius: 1px; background: Theme.accent; }
-            }
-        }
-        if data.failed: Btn { small: true; kind: 4; label: "Retry"; clicked => { FilesBridge.xfer-retry(data.id); } }
-        if data.live: Btn { small: true; kind: 4; icon: Icons.close; accessible-role: button; accessible-label: "Cancel"; clicked => { FilesBridge.xfer-cancel(data.id); } }
-    }
-}
-
-// The list the bar's Show transfers opens: every transfer of the connection, with the actions over all of them.
-component XferList inherits Rectangle {
-    height: 220px;
-    Rectangle { y: 0px; height: 1px; background: Theme.line; }
-    VerticalLayout {
-        HorizontalLayout {
-            height: 40px;
-            padding-left: 16px;
-            padding-right: 12px;
-            spacing: 6px;
-            Text { horizontal-stretch: 1; text: "Transfers"; color: Theme.text; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
-            if FilesBridge.xfer-failed > 0: Btn { small: true; kind: 4; label: "Retry failed"; clicked => { FilesBridge.xfer-retry-failed(); } }
-            Btn { small: true; kind: 4; label: "Cancel all"; clicked => { FilesBridge.xfer-cancel-all(); } }
-            Btn { small: true; kind: 4; label: "Clear finished"; clicked => { FilesBridge.xfer-clear(); } }
-        }
-        ListView {
-            vertical-stretch: 1;
-            for row in FilesBridge.xfer-rows: XferRowItem { data: row; }
-        }
-    }
-}
-
-// The bar at the foot of the view: what is being copied and how far, a 220 px progress line after it, and the actions.
-component XferBar inherits Rectangle {
-    height: 44px;
-    background: Theme.drawer-footer;
-    Rectangle { y: 0px; height: 1px; background: Theme.line; }
-    HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 16px;
-        spacing: 14px;
-        Text {
-            horizontal-stretch: 0;
-            min-width: 0px;
-            text: FilesBridge.xfer-text;
-            color: FilesBridge.xfer-job >= 0 ? Theme.text-body : Theme.danger;
+            color: Theme.text-body;
             font-size: 12.5px;
             vertical-alignment: center;
             overflow: elide;
-            accessible-role: text;
         }
-        if FilesBridge.xfer-job >= 0: Rectangle {
-            width: 220px;
+        Rectangle {
+            width: 160px;
+            opacity: root.acts ? 0 : 1;
+            animate opacity { duration: Theme.d-hover; easing: Ease.css; }
             Rectangle {
                 y: (parent.height - self.height) / 2;
                 height: 4px;
                 border-radius: 2px;
-                background: Theme.field-border;
+                background: Theme.card-border;
+                clip: true;
                 Rectangle {
                     x: 0px;
-                    width: parent.width * clamp(FilesBridge.xfer-progress, 0, 1);
+                    width: parent.width * clamp(data.progress, 0, 1);
                     border-radius: 2px;
-                    background: Theme.accent;
+                    background: root.finished ? Theme.ok : Theme.accent;
                 }
             }
         }
-        Rectangle { horizontal-stretch: 1; }
+        Text {
+            width: 90px;
+            opacity: root.acts ? 0 : 1;
+            animate opacity { duration: Theme.d-hover; easing: Ease.css; }
+            text: data.status;
+            color: data.failed ? Theme.danger : Theme.muted;
+            font-size: Theme.font-sm;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    HorizontalLayout {
+        x: parent.width - 16px - self.width;
+        width: self.preferred-width;
+        spacing: 6px;
+        alignment: end;
+        opacity: root.acts ? 1 : 0;
+        animate opacity { duration: Theme.d-hover; easing: Ease.css; }
+        VerticalLayout {
+            alignment: center;
+            retry := Btn { visible: data.failed; small: true; kind: 4; label: "Retry"; clicked => { FilesBridge.xfer-retry(data.id); } }
+        }
+        VerticalLayout {
+            alignment: center;
+            cancel := Btn { visible: data.live; small: true; kind: 4; label: "Cancel"; clicked => { FilesBridge.xfer-cancel(data.id); } }
+        }
+    }
+}
+
+// The list the bar's Show transfers opens over the panes, growing up from the bar: every transfer of the connection.
+// Shut, it is its top line and the shadow over the bar.
+component XferList inherits Rectangle {
+    property <length> full: min(280px, 1px + body.preferred-height);
+    // How far it may open: 1 px to 280 px, as a max-height. The panel follows it until its rows fit, so a short list is
+    // fully open well before the run ends.
+    reach := Rectangle {
+        width: 0px;
+        height: FilesBridge.xfer-open ? 280px : 1px;
+        animate height { duration: Theme.d-page; easing: Ease.out; }
+    }
+    height: min(reach.height, self.full);
+    background: Theme.queue-bg;
+    drop-shadow-offset-y: -12px;
+    drop-shadow-blur: 32px;
+    drop-shadow-color: Theme.queue-shadow;
+    clip: true;
+    body := VerticalLayout {
+        y: 1px;
+        height: self.preferred-height;
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-right: 14px;
+            padding-bottom: 6px;
+            padding-left: 16px;
+            spacing: 8px;
+            Text { text: "Transfers"; color: Theme.text; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+            Text { text: FilesBridge.xfer-rows.length; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; }
+            if FilesBridge.xfer-failed > 0: Btn { small: true; kind: 4; label: "Retry failed"; clicked => { FilesBridge.xfer-retry-failed(); } }
+            Btn { small: true; kind: 4; label: "Clear finished"; clicked => { FilesBridge.xfer-clear(); } }
+        }
+        ListView {
+            height: min(FilesBridge.xfer-rows.length * 34px, 280px - 47px);
+            for row in FilesBridge.xfer-rows: XferRowItem { data: row; }
+        }
+    }
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+}
+
+// The bar at the foot of the view: the file being copied over its progress line and the numbers, the files waiting
+// after it, and the actions.
+component XferBar inherits Rectangle {
+    property <bool> running: FilesBridge.xfer-job >= 0;
+    property <length> fill-width: track.width * clamp(FilesBridge.xfer-progress, 0, 1);
+    animate fill-width { duration: Theme.d-crumbs; }
+    height: 56px;
+    background: Theme.xfer-bar-bg;
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 14px;
+        Rectangle {
+            width: 30px;
+            Rectangle {
+                // Centred in the 55 px under the top line, on a whole pixel.
+                y: round((parent.height + 1px - self.height) / 2 / 1px) * 1px;
+                width: 30px;
+                height: 30px;
+                border-radius: 7px;
+                background: root.running ? Theme.accent-tint : Theme.danger-tint;
+                Icon {
+                    width: 16px;
+                    height: 16px;
+                    source: !root.running ? Icons.triangle-alert : FilesBridge.xfer-direction == 1 ? Icons.download : Icons.upload;
+                    tint: root.running ? Theme.accent : Theme.danger;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: FilesBridge.xfer-title;
+                color: root.running ? Theme.text : Theme.danger;
+                font-size: Theme.font-md;
+                font-weight: 600;
+                overflow: elide;
+                accessible-role: text;
+                accessible-label: FilesBridge.xfer-text;
+            }
+            Rectangle {
+                height: root.running ? 12px : 0px;
+                visible: root.running;
+                track := Rectangle {
+                    y: 5px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.card-border;
+                    clip: true;
+                    Rectangle { x: 0px; width: root.fill-width; border-radius: 2px; background: Theme.accent; }
+                }
+            }
+            if FilesBridge.xfer-detail != "": Text {
+                text: FilesBridge.xfer-detail;
+                color: Theme.muted;
+                font-size: Theme.font-sm;
+                overflow: elide;
+            }
+        }
+        if FilesBridge.xfer-queued != "": Text {
+            text: FilesBridge.xfer-queued;
+            color: Theme.muted;
+            font-size: Theme.font-sm;
+            vertical-alignment: center;
+        }
         VerticalLayout {
             alignment: center;
             Btn {
-                height: 28px;
+                small: true;
                 kind: 4;
                 label: FilesBridge.xfer-open ? "Hide transfers" : "Show transfers";
                 clicked => { FilesBridge.xfer-open = !FilesBridge.xfer-open; }
             }
         }
-        if FilesBridge.xfer-job >= 0: VerticalLayout {
+        VerticalLayout {
             alignment: center;
-            Btn { height: 28px; kind: 0; label: "Cancel"; clicked => { FilesBridge.xfer-cancel(FilesBridge.xfer-job); } }
+            Btn {
+                small: true;
+                kind: 4;
+                label: root.running ? "Cancel all" : "Clear finished";
+                clicked => {
+                    if root.running { FilesBridge.xfer-cancel-all(); } else { FilesBridge.xfer-clear(); }
+                }
+            }
         }
     }
 }
@@ -698,6 +1049,19 @@ export component FilesView inherits Rectangle {
     property <DropGeo> srv-geo: right.geo;
     changed srv-geo => { FilesBridge.srv-geo = self.srv-geo; }
     init => { FilesBridge.srv-geo = self.srv-geo; }
+    // A "New folder" row asked for (by the button, or by whoever sets the bridge) is made by src/files.rs.
+    property <bool> local-new: FilesBridge.local-new-folder;
+    property <bool> server-new: FilesBridge.server-new-folder;
+    changed local-new => { if self.local-new { FilesBridge.new-folder(0); } }
+    changed server-new => { if self.server-new { FilesBridge.new-folder(1); } }
+    // A closed menu leaves no crumb's › open.
+    property <bool> menu-open: Ov.pop-open;
+    changed menu-open => {
+        if !self.menu-open {
+            FilesBridge.local-crumb-open = -1;
+            FilesBridge.server-crumb-open = -1;
+        }
+    }
 
     public function focus-pane() {
         fs.focus();
@@ -733,12 +1097,17 @@ export component FilesView inherits Rectangle {
                 FilesBridge.activate(FilesBridge.active-side);
                 return accept;
             }
-            if e.text == Key.Backspace {
+            if e.text == Key.Backspace || (e.modifiers.alt && e.text == Key.UpArrow) {
                 FilesBridge.go-up(FilesBridge.active-side);
                 return accept;
             }
             if e.text == Key.F2 {
                 FilesBridge.rename(FilesBridge.active-side);
+                return accept;
+            }
+            if e.text == Key.F5 {
+                if FilesBridge.active-side == 0 { left.spin(); } else { right.spin(); }
+                FilesBridge.refresh(FilesBridge.active-side);
                 return accept;
             }
             // Ctrl+L may arrive as the control character it would type.
@@ -763,9 +1132,9 @@ export component FilesView inherits Rectangle {
         VerticalLayout {
             HorizontalLayout {
                 vertical-stretch: 1;
-                // Two halves whatever the columns ask for.
+                // Two halves whatever the columns ask for; the server's starts with the line between them.
                 left := FilesPane {
-                    width: (root.width - 1px) / 2;
+                    width: root.width / 2;
                     title: FilesBridge.local-title;
                     trail: FilesBridge.local-trail;
                     path: FilesBridge.local-path;
@@ -778,15 +1147,22 @@ export component FilesView inherits Rectangle {
                     drop-on: root.drop-side == 0;
                     drop-row: root.drop-side == 0 ? root.drop-row : -1;
                     filter <=> FilesBridge.local-filter;
+                    editing <=> FilesBridge.local-editing;
+                    shakes: FilesBridge.local-shake;
+                    open-crumb: FilesBridge.local-crumb-open;
+                    gen: FilesBridge.local-gen;
+                    flash-name: FilesBridge.local-flash;
                     focus-in => { FilesBridge.active-side = 0; fs.focus(); }
                     drag-start => { FilesBridge.drag-begin(0); }
                     drag-move(x, y) => { root.drag-moved(0, x, y); }
                     drag-end => { root.drag-finished(0); }
                     navigate(i) => { FilesBridge.navigate(0, i); }
                     go-to(text) => { FilesBridge.go-to(0, text); }
+                    crumb-menu(i, x, y) => { FilesBridge.crumb-menu(0, i, x, y); }
                     go-up => { FilesBridge.go-up(0); }
                     refresh => { FilesBridge.refresh(0); }
-                    new-folder => { FilesBridge.new-folder(0); }
+                    new-folder => { FilesBridge.local-new-folder = true; }
+                    named(text) => { FilesBridge.new-folder-done(0, text); fs.focus(); }
                     filter-edited(text) => { FilesBridge.filter-edited(0, text); }
                     row-pressed(i, ctrl, shift) => { FilesBridge.row-pressed(0, i, ctrl, shift); }
                     row-opened(i) => { FilesBridge.row-opened(0, i); }
@@ -794,7 +1170,7 @@ export component FilesView inherits Rectangle {
                 Rectangle { width: 1px; background: Theme.line; }
                 right := FilesPane {
                     horizontal-stretch: 1;
-                    background: Theme.pane-tint;
+                    tint: Theme.pane-tint;
                     title: FilesBridge.server-title;
                     trail: FilesBridge.server-trail;
                     path: FilesBridge.server-path;
@@ -807,23 +1183,34 @@ export component FilesView inherits Rectangle {
                     drop-on: root.drop-side == 1 || FilesBridge.os-hover;
                     drop-row: root.drop-side == 1 ? root.drop-row : -1;
                     filter <=> FilesBridge.server-filter;
+                    editing <=> FilesBridge.server-editing;
+                    shakes: FilesBridge.server-shake;
+                    open-crumb: FilesBridge.server-crumb-open;
+                    gen: FilesBridge.server-gen;
+                    flash-name: FilesBridge.server-flash;
                     focus-in => { FilesBridge.active-side = 1; fs.focus(); }
                     drag-start => { FilesBridge.drag-begin(1); }
                     drag-move(x, y) => { root.drag-moved(1, x, y); }
                     drag-end => { root.drag-finished(1); }
                     navigate(i) => { FilesBridge.navigate(1, i); }
                     go-to(text) => { FilesBridge.go-to(1, text); }
+                    crumb-menu(i, x, y) => { FilesBridge.crumb-menu(1, i, x, y); }
                     go-up => { FilesBridge.go-up(1); }
                     refresh => { FilesBridge.refresh(1); }
-                    new-folder => { FilesBridge.new-folder(1); }
+                    new-folder => { FilesBridge.server-new-folder = true; }
+                    named(text) => { FilesBridge.new-folder-done(1, text); fs.focus(); }
                     filter-edited(text) => { FilesBridge.filter-edited(1, text); }
                     row-pressed(i, ctrl, shift) => { FilesBridge.row-pressed(1, i, ctrl, shift); }
                     row-opened(i) => { FilesBridge.row-opened(1, i); }
                     row-menu(i, x, y) => { Ov.context-menu("files", i + "", x, y); }
                 }
             }
-            if FilesBridge.xfer-visible && FilesBridge.xfer-open: XferList { }
             if FilesBridge.xfer-visible: XferBar { }
+        }
+        // The transfers list opens over the panes, from the top of the bar up.
+        if FilesBridge.xfer-visible: XferList {
+            y: parent.height - 56px - self.height;
+            width: parent.width;
         }
         if root.drag-from >= 0: Rectangle {
             x: root.drag-x + 14px;
@@ -878,7 +1265,7 @@ component PermBox inherits Rectangle {
     }
 }
 
-// Rename, new folder and permissions of the Files view; mounted while Ov.modal is "files". Deleting asks through the
+// Rename and permissions of the Files view; mounted while Ov.modal is "files". Deleting asks through the
 // text confirm.
 export component FilesDialogs inherits FocusScope {
     preferred-height: body.preferred-height;
@@ -915,7 +1302,7 @@ export component FilesDialogs inherits FocusScope {
                     toggled => { FilesBridge.cf-apply = !FilesBridge.cf-apply; }
                 }
             }
-            if FilesBridge.dlg-kind == "rename" || FilesBridge.dlg-kind == "mkdir": VerticalLayout {
+            if FilesBridge.dlg-kind == "rename": VerticalLayout {
                 spacing: 5px;
                 DialogInput {
                     label: FilesBridge.dlg-label;

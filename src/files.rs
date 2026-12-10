@@ -24,7 +24,8 @@ use altor_shell_core::ssh::{Cmd, ConnKey, Lease};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::app_ctx::AppCtx;
-use crate::overlay::{self, Item};
+use crate::files_address::{FolderRow, LOADING, NEW_FOLDER, NO_FOLDERS, cant_find, folder_rows, foot_text, unique_folder_name};
+use crate::overlay::{self, Anchor, Item};
 use crate::tabs::{Status, TabId, TabView, Tabs};
 use crate::{App, DropGeo, FileRow, FilesBridge, Icons, Ov, TermLink, XferRow};
 
@@ -36,9 +37,14 @@ const CONNECTING: &str = "Connecting…";
 const ROW_UP: i32 = 0;
 const ROW_DIR: i32 = 1;
 const ROW_FILE: i32 = 2;
+/// `FileRow.kind` of the "New folder" row whose name is being typed.
+const ROW_NAMING: i32 = 3;
 
 /// The modal id of the Files dialogs in `ui/files.slint`.
 const MODAL: &str = "files";
+
+/// What a server folder being made is called in its notices.
+const MKDIR: &str = "Create folder";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Names, sizes, times
@@ -63,10 +69,26 @@ pub fn cd_command(path: &str) -> Option<String> {
     Some(format!("cd '{}'\r", path.replace('\'', "'\\''")))
 }
 
-/// `612 B`, `2.4 KB`, `48.2 MB`.
+/// `612 B`, `2.4 KB`, `48.2 MB`, `212 KB` (no tenths from 100 up).
 pub fn format_size(bytes: u64) -> String {
+    let (value, unit) = scaled(bytes);
+    match unit {
+        "B" => format!("{bytes} B"),
+        _ if value >= 100.0 => format!("{value:.0} {unit}"),
+        _ => format!("{value:.1} {unit}"),
+    }
+}
+
+/// `41 GB`: free space, in whole units.
+fn format_free(bytes: u64) -> String {
+    let (value, unit) = scaled(bytes);
+    format!("{value:.0} {unit}")
+}
+
+/// `bytes` in the largest unit (B, KB, MB, GB, TB) that keeps it at 1 or more.
+fn scaled(bytes: u64) -> (f64, &'static str) {
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return (bytes as f64, "B");
     }
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     let mut value = bytes as f64 / 1024.0;
@@ -75,7 +97,7 @@ pub fn format_size(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    (value, UNITS[unit])
 }
 
 /// A proleptic Gregorian date from days since 1970-01-01.
@@ -146,7 +168,7 @@ fn error_text(error: &FsError) -> String {
 }
 
 /// Folders (and links to them) first, each group by name without regard to case.
-fn sort_entries(entries: &mut [FsEntry]) {
+pub(crate) fn sort_entries(entries: &mut [FsEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir_like()
             .cmp(&a.is_dir_like())
@@ -187,11 +209,26 @@ struct Pane {
     anchor: Option<String>,
     filter: String,
     content: Content,
+    /// The "New folder" row is shown, its name being typed.
+    naming: bool,
+    /// Counts the listings shown anew (another folder, or the user's Refresh): each one plays the rows in.
+    listing: u64,
+    /// The next listing answers the user's Refresh.
+    replay: bool,
 }
 
 impl Pane {
     fn new() -> Pane {
-        Pane { entries: Vec::new(), selected: HashSet::new(), anchor: None, filter: String::new(), content: Content::Loading }
+        Pane {
+            entries: Vec::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            filter: String::new(),
+            content: Content::Loading,
+            naming: false,
+            listing: 0,
+            replay: false,
+        }
     }
 
     /// The entries the filter lets through, in listing order.
@@ -208,6 +245,9 @@ impl Pane {
             self.anchor = None;
         }
         self.entries = entries;
+        if self.content == Content::Loading || std::mem::take(&mut self.replay) {
+            self.listing += 1;
+        }
         self.content = Content::Ready;
     }
 
@@ -218,6 +258,8 @@ impl Pane {
         self.anchor = None;
         self.filter.clear();
         self.content = Content::Loading;
+        self.naming = false;
+        self.replay = false;
     }
 
     /// A click on the `idx`th visible entry: alone, added or removed with Ctrl, or the range from the last click with
@@ -361,7 +403,7 @@ struct Server {
     /// The server's starting folder as the latest `Opened` reported it: what `~` means in a typed address.
     home: String,
     pane: Pane,
-    /// Bytes free where the folder is, once the server said.
+    /// Bytes free on the server's root file system, once the server said.
     free: Option<u64>,
     /// The tab shows this view now.
     shown: bool,
@@ -399,6 +441,8 @@ pub struct LocalRequest {
     pub tab: TabId,
     pub seq: u64,
     pub loc: LocalLoc,
+    /// For the folder menu of a crumb (`seq` is its request), not the pane.
+    pub menu: bool,
 }
 
 #[derive(Debug)]
@@ -407,8 +451,32 @@ enum Pending {
     Space,
     /// A change the user asked for; `select` is the name to leave selected afterwards.
     Change { what: &'static str, select: Option<String> },
-    /// A typed address: the folder is entered only once the server says `path` is one.
-    Goto { path: String },
+    /// A typed address (`typed` as typed): the folder is entered only once the server says `path` is one.
+    Goto { path: String, typed: String },
+    /// The folders of a crumb's folder, for the menu under its › (`req` tells it from a menu asked for later).
+    Folders { req: u64 },
+}
+
+/// The rows of a crumb's folder menu, or why its folder could not be read.
+type MenuRows = Result<Vec<FolderRow>, String>;
+
+/// The menu of a crumb's ›: which crumb, the folder of the step after it (ticked), and its rows once known.
+struct FolderMenu {
+    tab: TabId,
+    side: Side,
+    index: usize,
+    req: u64,
+    next: Option<String>,
+    rows: Option<MenuRows>,
+}
+
+/// What the address bar of a pane learned about the path typed into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typed {
+    /// The pane went there: the bar shows crumbs again.
+    Taken,
+    /// It was refused, with a notice: the bar stays a field and shakes.
+    Refused,
 }
 
 /// Something to tell the user.
@@ -445,6 +513,10 @@ pub struct PaneView {
     pub foot: String,
     pub note: String,
     pub filter: String,
+    /// The pane's listing count (`Pane::listing`).
+    pub listing: u64,
+    /// The "New folder" row is shown.
+    pub naming: bool,
 }
 
 fn user_of(tab: TabId) -> SftpUser {
@@ -493,6 +565,12 @@ pub struct Hub {
     edit_asks: VecDeque<EditAsk>,
     /// Edits found at start-up that never reached the server.
     unsynced: Vec<PathBuf>,
+    /// What became of the paths typed into the address bars, by tab and pane.
+    typed: Vec<(TabId, Side, Typed)>,
+    /// The open folder menu of a crumb, while its rows are read or until they are shown.
+    folder_menu: Option<FolderMenu>,
+    /// Folders just made, by tab and pane: their rows flash.
+    made: Vec<(TabId, Side, String)>,
 }
 
 impl Hub {
@@ -509,6 +587,124 @@ impl Hub {
             opens: Vec::new(),
             edit_asks: VecDeque::new(),
             unsynced: Vec::new(),
+            typed: Vec::new(),
+            folder_menu: None,
+            made: Vec::new(),
+        }
+    }
+
+    pub fn take_typed(&mut self) -> Vec<(TabId, Side, Typed)> {
+        std::mem::take(&mut self.typed)
+    }
+
+    pub fn take_made(&mut self) -> Vec<(TabId, Side, String)> {
+        std::mem::take(&mut self.made)
+    }
+
+    /// The folder menu of crumb `index` of a pane. The folder shown answers at once; another one is read (off the UI
+    /// thread here, by the server there) and its rows come later from `take_folder_menu`. Returns the rows when known.
+    pub fn crumb_folders(&mut self, tab: TabId, side: Side, index: usize) -> (Option<MenuRows>, Vec<Cmd>) {
+        let req = self.next_op;
+        self.next_op += 1;
+        self.folder_menu = None;
+        let Some(t) = self.tabs.get(&tab) else { return (None, Vec::new()) };
+        match side {
+            Side::Local => {
+                let trail = t.local.loc.trail();
+                let Some((_, loc)) = trail.get(index).cloned() else { return (None, Vec::new()) };
+                let next = self.crumb_next(tab, side, index);
+                if index + 1 == trail.len() && t.local.pane.content == Content::Ready {
+                    return (Some(Ok(folder_rows(&t.local.pane.entries, None))), Vec::new());
+                }
+                self.local_requests.push(LocalRequest { tab, seq: req, loc, menu: true });
+                self.folder_menu = Some(FolderMenu { tab, side, index, req, next, rows: None });
+                (None, Vec::new())
+            }
+            Side::Server => {
+                let Some(dir) = self.server_dir(tab) else { return (None, Vec::new()) };
+                let trail = remote_trail(&dir);
+                let Some((_, path)) = trail.get(index).cloned() else { return (None, Vec::new()) };
+                let next = self.crumb_next(tab, side, index);
+                if index + 1 == trail.len() && t.server.pane.content == Content::Ready {
+                    return (Some(Ok(folder_rows(&t.server.pane.entries, None))), Vec::new());
+                }
+                let cmds = self.send(tab, FsOp::List { dir: path, seq: 0 }, Pending::Folders { req });
+                if cmds.is_empty() {
+                    return (Some(Err("Not connected.".to_owned())), Vec::new());
+                }
+                self.folder_menu = Some(FolderMenu { tab, side, index, req, next, rows: None });
+                (None, cmds)
+            }
+        }
+    }
+
+    /// The name of the step after crumb `index` of a pane: the folder its menu ticks.
+    fn crumb_next(&self, tab: TabId, side: Side, index: usize) -> Option<String> {
+        match side {
+            Side::Local => self.local_loc(tab)?.trail().get(index + 1).map(|(label, _)| label.clone()),
+            Side::Server => remote_trail(&self.server_dir(tab)?).get(index + 1).map(|(_, p)| remote_name(p).to_owned()),
+        }
+    }
+
+    /// The listing of the folder menu asked for with `req` arrived.
+    fn folders_listed(&mut self, req: u64, result: Result<Vec<FsEntry>, String>) {
+        if let Some(menu) = self.folder_menu.as_mut().filter(|m| m.req == req) {
+            menu.rows = Some(result.map(|entries| folder_rows(&entries, menu.next.as_deref())));
+            self.dirty = true;
+        }
+    }
+
+    /// The folder menu whose rows arrived: `(tab, side, crumb index, rows)`.
+    pub fn take_folder_menu(&mut self) -> Option<(TabId, Side, usize, MenuRows)> {
+        if self.folder_menu.as_ref().is_some_and(|m| m.rows.is_some()) {
+            let m = self.folder_menu.take()?;
+            return Some((m.tab, m.side, m.index, m.rows?));
+        }
+        None
+    }
+
+    /// Where folder `name` of crumb `index` of a pane leads.
+    pub fn crumb_child(&self, tab: TabId, side: Side, index: usize, name: &str) -> Option<TrailStep> {
+        match self.trail_target(tab, side, index)? {
+            TrailStep::Local(loc) => Some(TrailStep::Local(loc.child(name))),
+            TrailStep::Server(path) => Some(TrailStep::Server(remote_join(&path, name))),
+        }
+    }
+
+    /// Shows the "New folder" row of a pane, when its folder is listed and can take one.
+    pub fn start_naming(&mut self, tab: TabId, side: Side) -> bool {
+        let Some(t) = self.tabs.get_mut(&tab) else { return false };
+        let (pane, usable) = match side {
+            Side::Local => (&mut t.local.pane, matches!(t.local.loc, LocalLoc::Dir(_))),
+            Side::Server => (&mut t.server.pane, t.server.view.is_some()),
+        };
+        if !usable || pane.content != Content::Ready {
+            return false;
+        }
+        pane.naming = true;
+        self.dirty = true;
+        true
+    }
+
+    /// The "New folder" row of a pane got its name, or was given up: it goes.
+    pub fn stop_naming(&mut self, tab: TabId, side: Side) {
+        if let Some(pane) = self.pane_mut(tab, side) {
+            pane.naming = false;
+            self.dirty = true;
+        }
+    }
+
+    /// The name a folder made as `typed` in a pane gets: the first of `typed`, `typed (2)`… not taken there (without
+    /// regard to case on this device).
+    pub fn new_folder_name(&self, tab: TabId, side: Side, typed: &str) -> String {
+        let names = self.pane(tab, side).map(|p| p.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()).unwrap_or_default();
+        unique_folder_name(typed.trim(), names, side == Side::Local)
+    }
+
+    /// The user's Refresh of a pane: its next listing plays the rows in again.
+    pub fn replay_rows(&mut self, tab: TabId, side: Side) {
+        if let Some(pane) = self.pane_mut(tab, side) {
+            pane.replay = true;
         }
     }
 
@@ -638,7 +834,7 @@ impl Hub {
     fn folder_at(&self, tab: TabId, side: Side, row: i32) -> Option<FsEntry> {
         usize::try_from(row)
             .ok()
-            .and_then(|r| r.checked_sub(usize::from(self.has_up(tab, side))))
+            .and_then(|r| r.checked_sub(self.lead_rows(tab, side)))
             .and_then(|i| self.entry_at(tab, side, i))
             .filter(FsEntry::is_dir_like)
     }
@@ -830,11 +1026,12 @@ impl Hub {
         }
         let path = self.tabs.get(&tab).and_then(|t| t.server.view.as_ref().map(|v| resolve_remote(input, v.dir(), &t.server.home)));
         let cmds = match path {
-            Some(path) => self.send(tab, FsOp::Stat { path: path.clone() }, Pending::Goto { path }),
+            Some(path) => self.send(tab, FsOp::Stat { path: path.clone() }, Pending::Goto { path, typed: input.to_owned() }),
             None => Vec::new(),
         };
         if cmds.is_empty() {
             self.notices.push(Notice::new("Not connected.".to_owned(), true));
+            self.typed.push((tab, Side::Server, Typed::Refused));
         }
         cmds
     }
@@ -846,12 +1043,18 @@ impl Hub {
         }
         let Some(t) = self.tabs.get(&tab) else { return };
         let outcome = resolve_local(input, &t.local.loc, &local_home()).and_then(|loc| match &loc {
-            LocalLoc::Dir(path) => check_local_dir(path).map(|()| loc),
+            LocalLoc::Dir(path) => check_local_dir(path, input).map(|()| loc),
             LocalLoc::Drives => Ok(loc),
         });
         match outcome {
-            Ok(loc) => self.go_local(tab, loc),
-            Err(why) => self.notices.push(Notice::new(why, true)),
+            Ok(loc) => {
+                self.go_local(tab, loc);
+                self.typed.push((tab, Side::Local, Typed::Taken));
+            }
+            Err(why) => {
+                self.notices.push(Notice::new(why, true));
+                self.typed.push((tab, Side::Local, Typed::Refused));
+            }
         }
     }
 
@@ -886,7 +1089,7 @@ impl Hub {
         if fresh {
             t.local.pane.content = Content::Loading;
         }
-        self.local_requests.push(LocalRequest { tab, seq: t.local.seq, loc: t.local.loc.clone() });
+        self.local_requests.push(LocalRequest { tab, seq: t.local.seq, loc: t.local.loc.clone(), menu: false });
         self.dirty = true;
     }
 
@@ -959,6 +1162,12 @@ impl Hub {
         self.pane(tab, side)?.visible().get(idx).map(|e| (*e).clone())
     }
 
+    /// Rows a pane shows before its entries: `..` (not while a filter is typed) and the "New folder" row.
+    pub fn lead_rows(&self, tab: TabId, side: Side) -> usize {
+        let Some(pane) = self.pane(tab, side) else { return 0 };
+        usize::from(self.has_up(tab, side) && pane.filter.is_empty()) + usize::from(pane.naming)
+    }
+
     /// Whether a pane has a folder above the one it shows.
     pub fn has_up(&self, tab: TabId, side: Side) -> bool {
         let Some(t) = self.tabs.get(&tab) else { return false };
@@ -993,7 +1202,7 @@ impl Hub {
         if self.pane(tab, Side::Server).is_some_and(|p| p.entries.iter().any(|e| e.name == name)) {
             return Err("Something with that name is already here.".to_owned());
         }
-        let pending = Pending::Change { what: "Create folder", select: Some(name.to_owned()) };
+        let pending = Pending::Change { what: MKDIR, select: Some(name.to_owned()) };
         Ok(self.send(tab, FsOp::Mkdir { path: remote_join(&dir, name) }, pending))
     }
 
@@ -1102,12 +1311,13 @@ impl Hub {
         let current = t.server.channel == Channel::Open(generation);
         self.dirty = true;
         match (pending, result) {
-            (Pending::List { seq }, Ok(FsReply::Listing { dir, entries, .. })) => {
+            (Pending::List { seq }, Ok(FsReply::Listing { entries, .. })) => {
                 if !t.server.view.as_ref().is_some_and(|v| v.accept(generation, seq)) {
                     return Vec::new();
                 }
                 t.server.pane.set_entries(entries);
-                self.send(tab, FsOp::FreeSpace { path: dir }, Pending::Space)
+                // The space the foot names: the root file system's ("41 GB free on /").
+                self.send(tab, FsOp::FreeSpace { path: "/".to_owned() }, Pending::Space)
             }
             (Pending::List { seq }, Err(error)) => {
                 let Some(view) = t.server.view.as_ref() else { return Vec::new() };
@@ -1131,9 +1341,13 @@ impl Hub {
                 }
                 Vec::new()
             }
-            (Pending::Change { select, .. }, Ok(_)) => {
+            (Pending::Change { what, select }, Ok(_)) => {
                 if let (Some(name), true) = (select, current) {
                     t.server.pane.select_only(&name);
+                    if what == MKDIR {
+                        self.notices.push(Notice::new(format!("Created folder {}", display_name(&name)), false));
+                        self.made.push((tab, Side::Server, name));
+                    }
                 }
                 Vec::new()
             }
@@ -1141,22 +1355,37 @@ impl Hub {
                 self.notices.push(Notice::new(format!("{what} failed: {}", error_text(&error)), true));
                 Vec::new()
             }
-            (Pending::Goto { path }, Ok(FsReply::Entry(entry))) => {
+            (Pending::Goto { path, .. }, Ok(FsReply::Entry(entry))) => {
                 if !current {
                     return Vec::new();
                 }
                 if entry.is_dir_like() {
+                    self.typed.push((tab, Side::Server, Typed::Taken));
                     return self.list(tab, Some(path));
                 }
                 self.notices.push(Notice::new(format!("{} is not a folder", display_name(&path)), true));
+                self.typed.push((tab, Side::Server, Typed::Refused));
                 Vec::new()
             }
-            (Pending::Goto { path }, Err(error)) => {
-                self.notices.push(Notice::new(format!("Could not open {}: {}", display_name(&path), error_text(&error)), true));
+            (Pending::Goto { path, typed }, Err(error)) => {
+                let text = match error.kind {
+                    FsErrorKind::NotFound => cant_find(&typed),
+                    _ => format!("Could not open {}: {}", display_name(&path), error_text(&error)),
+                };
+                self.notices.push(Notice::new(text, true));
+                self.typed.push((tab, Side::Server, Typed::Refused));
+                Vec::new()
+            }
+            (Pending::Folders { req }, Ok(FsReply::Listing { entries, .. })) => {
+                self.folders_listed(req, Ok(entries));
+                Vec::new()
+            }
+            (Pending::Folders { req }, Err(error)) => {
+                self.folders_listed(req, Err(error_text(&error)));
                 Vec::new()
             }
             // A reply of another kind than the one asked for, or a failed free-space query, changes nothing.
-            (Pending::List { .. } | Pending::Space | Pending::Goto { .. }, _) => Vec::new(),
+            (Pending::List { .. } | Pending::Space | Pending::Goto { .. } | Pending::Folders { .. }, _) => Vec::new(),
         }
     }
 
@@ -1182,15 +1411,27 @@ impl Hub {
         };
         let visible = pane.visible();
         let server = side == Side::Server;
+        let filtering = !pane.filter.is_empty();
         let mut rows = Vec::new();
-        // The row index a click reports counts this row, so it is there whenever `has_up` says it is.
-        if up_enabled {
+        // The row index a click reports counts these rows, so they are there whenever `lead_rows` counts them.
+        if up_enabled && !filtering {
             rows.push(RowView {
                 name: "..".to_owned(),
                 kind: ROW_UP,
                 link: false,
                 size: String::new(),
                 modified: String::new(),
+                perms: String::new(),
+                selected: false,
+            });
+        }
+        if pane.naming {
+            rows.push(RowView {
+                name: NEW_FOLDER.to_owned(),
+                kind: ROW_NAMING,
+                link: false,
+                size: "—".to_owned(),
+                modified: "Just now".to_owned(),
                 perms: String::new(),
                 selected: false,
             });
@@ -1213,26 +1454,26 @@ impl Hub {
         let note = match &pane.content {
             Content::Message(text) => text.clone(),
             Content::Loading if pane.entries.is_empty() => "Loading…".to_owned(),
-            _ if pane.entries.is_empty() => "This folder is empty".to_owned(),
-            _ if visible.is_empty() => "Nothing matches the filter".to_owned(),
+            _ if pane.entries.is_empty() => "This folder is empty.".to_owned(),
+            _ if visible.is_empty() => format!("Nothing in this folder matches “{}”.", display_name(&pane.filter)),
             _ => String::new(),
         };
-        let mut foot = match visible.len() {
-            1 => "1 item".to_owned(),
-            n => format!("{n} items"),
-        };
+        let mut parts = Vec::new();
         let selected = pane.selection();
         if !selected.is_empty() {
             let bytes: u64 = selected.iter().filter(|e| matches!(e.kind, EntryKind::File)).map(|e| e.size).sum();
-            foot.push_str(&format!(" · {} selected", selected.len()));
+            let mut part = format!("{} selected", selected.len());
             if bytes > 0 {
-                foot.push_str(&format!(" ({})", format_size(bytes)));
+                part.push_str(&format!(" ({})", format_size(bytes)));
             }
+            parts.push(part);
         }
-        if let (true, Some(free), Some(dir)) = (server, t.server.free, t.server.view.as_ref().map(|v| v.dir())) {
-            foot.push_str(&format!(" · {} free on {}", format_size(free), display_name(dir)));
+        if let (true, Some(free)) = (server, t.server.free) {
+            parts.push(format!("{} free on /", format_free(free)));
         }
-        Some(PaneView { trail, path, rows, up_enabled, foot, note, filter: pane.filter.clone() })
+        let foot = foot_text(visible.len(), pane.entries.len(), filtering, &parts, side == Side::Local);
+        let (listing, naming) = (pane.listing, pane.naming);
+        Some(PaneView { trail, path, rows, up_enabled, foot, note, filter: pane.filter.clone(), listing, naming })
     }
 }
 
@@ -1354,13 +1595,13 @@ fn resolve_local(input: &str, cwd: &LocalLoc, home: &LocalLoc) -> Result<LocalLo
     Ok(LocalLoc::Dir(path))
 }
 
-/// Whether `path` is a folder that can be entered, else why not.
-fn check_local_dir(path: &Path) -> Result<(), String> {
+/// Whether `path` (typed as `typed`) is a folder that can be entered, else why not.
+fn check_local_dir(path: &Path, typed: &str) -> Result<(), String> {
     let shown = display_name(&path.to_string_lossy());
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(format!("{shown} is not a folder")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("Could not open {shown}: Not found")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(cant_find(typed)),
         Err(e) => Err(format!("Could not open {shown}: {e}")),
     }
 }
@@ -1403,6 +1644,15 @@ fn format_eta(secs: u64) -> String {
         0..=59 => format!("{secs} s left"),
         60..=3_599 => format!("{} min left", secs.div_ceil(60)),
         _ => format!("{} h {} min left", secs / 3_600, secs % 3_600 / 60),
+    }
+}
+
+/// `29.9 of 48.2 MB`, or `612 B of 2.4 KB` when the units differ.
+fn size_of_total(done: u64, total: u64) -> String {
+    let (done, total) = (format_size(done), format_size(total));
+    match (done.rsplit_once(' '), total.rsplit_once(' ')) {
+        (Some((amount, unit)), Some((_, total_unit))) if unit == total_unit => format!("{amount} of {total}"),
+        _ => format!("{done} of {total}"),
     }
 }
 
@@ -1469,6 +1719,13 @@ const MAX_FINISHED_ROWS: usize = 100;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bar {
     pub text: String,
+    /// The line over the progress line (`Uploading build.tar.gz`), the numbers under it, and the files waiting after
+    /// the one named (`2 more queued`).
+    pub title: String,
+    pub detail: String,
+    pub queued_text: String,
+    /// 0 upload, 1 download, 2 anything else.
+    pub direction: i32,
     /// 0..=1 over the bytes of the files being copied.
     pub progress: f32,
     /// The file the bar names; its Cancel stops this one only.
@@ -1577,7 +1834,9 @@ impl Xfers {
             if failed == 0 {
                 return None;
             }
-            return Some(Bar { text: transfers_failed(failed), progress: 0.0, job: None, failed, queued: 0, done: 0, total: 0 });
+            let text = transfers_failed(failed);
+            let (title, detail, queued_text) = (text.clone(), "Show transfers to retry".to_owned(), String::new());
+            return Some(Bar { text, title, detail, queued_text, direction: 2, progress: 0.0, job: None, failed, queued: 0, done: 0, total: 0 });
         }
         let (mut done, mut total, mut rate) = (0u64, 0u64, 0u64);
         let mut head = None;
@@ -1595,45 +1854,47 @@ impl Xfers {
         let direction = self.batches.get(&job.batch).and_then(|b| b.direction);
         let name = display_name(&job.name);
         let queued = live.len() - 1;
-        let mut parts = Vec::new();
+        let title = format!("{} {name}", verb(direction));
+        let mut numbers = Vec::new();
         if running {
-            parts.push(format!("{} {name}", verb(direction)));
             if total > 0 {
-                parts.push(format!("{}%", (done.min(total) * 100 / total).min(100)));
-                parts.push(format!("{} of {}", format_size(done), format_size(total)));
+                numbers.push(format!("{}%", (done.min(total) * 100 / total).min(100)));
+                numbers.push(size_of_total(done, total));
             }
             if rate > 0 {
-                parts.push(format!("{}/s", format_size(rate)));
-                parts.push(format_eta(total.saturating_sub(done) / rate));
+                numbers.push(format!("{}/s", format_size(rate)));
+                numbers.push(format_eta(total.saturating_sub(done) / rate));
             }
         } else {
-            parts.push(match job.state {
-                TransferState::Expanding => format!("Reading {name}…"),
-                TransferState::Conflict { .. } => format!("{name} already exists · waiting for your answer"),
-                TransferState::Paused { .. } => format!("{} {name} · waiting for the connection", verb(direction)),
-                _ => format!("{} {name} · waiting", verb(direction)),
+            numbers.push(match job.state {
+                TransferState::Expanding => "Reading the folder…".to_owned(),
+                TransferState::Conflict { .. } => "Already exists · waiting for your answer".to_owned(),
+                TransferState::Paused { .. } => "Waiting for the connection".to_owned(),
+                _ => "Waiting".to_owned(),
             });
         }
-        if queued > 0 {
-            parts.push(format!("{queued} more queued"));
-        }
         if failed > 0 {
-            parts.push(format!("{failed} failed"));
+            numbers.push(format!("{failed} failed"));
         }
+        let detail = numbers.join(" · ");
+        let queued_text = if queued > 0 { format!("{queued} more queued") } else { String::new() };
+        let text = [title.as_str(), detail.as_str(), queued_text.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        let direction = match direction {
+            Some(Direction::Upload) => 0,
+            Some(Direction::Download) => 1,
+            None => 2,
+        };
         let progress = fraction(done, total);
-        Some(Bar { text: parts.join(" · "), progress, job: Some(id), failed, queued, done, total })
+        Some(Bar { text, title, detail, queued_text, direction, progress, job: Some(id), failed, queued, done, total })
     }
 
     fn status_text(state: &TransferState) -> String {
         match state {
             TransferState::Expanding => "Reading the folder…".to_owned(),
-            TransferState::Queued => "Waiting".to_owned(),
-            TransferState::Running { done, total, bytes_per_sec } => {
-                let mut text = if *total > 0 { format!("{}% · {} of {}", done.min(total) * 100 / total, format_size(*done), format_size(*total)) } else { format_size(*done) };
-                if *bytes_per_sec > 0 {
-                    text.push_str(&format!(" · {}/s", format_size(*bytes_per_sec)));
-                }
-                text
+            TransferState::Queued => "Queued".to_owned(),
+            // The row's bar shows how far; the numbers are on the transfer bar.
+            TransferState::Running { done, total, .. } => {
+                if *total > 0 { format!("{}%", done.min(total) * 100 / total) } else { format_size(*done) }
             }
             TransferState::Conflict { .. } => "Already exists — waiting for your answer".to_owned(),
             TransferState::Paused { reason } => format!("Waiting for the connection ({reason})"),
@@ -1655,6 +1916,7 @@ impl Xfers {
             };
             let progress = match j.state {
                 TransferState::Running { done, total, .. } => fraction(done, total),
+                TransferState::Done => 1.0,
                 _ => 0.0,
             };
             XferRowView {
@@ -1767,17 +2029,18 @@ fn list_local(loc: &LocalLoc) -> Result<Vec<FsEntry>, String> {
 struct LocalMsg {
     tab: TabId,
     seq: u64,
+    menu: bool,
     result: Result<Vec<FsEntry>, String>,
 }
 
 fn spawn_local(tx: Sender<LocalMsg>, request: LocalRequest) {
-    let LocalRequest { tab, seq, loc } = request;
+    let LocalRequest { tab, seq, loc, menu } = request;
     let job = {
         let tx = tx.clone();
-        move || drop(tx.send(LocalMsg { tab, seq, result: list_local(&loc) }))
+        move || drop(tx.send(LocalMsg { tab, seq, menu, result: list_local(&loc) }))
     };
     if let Err(e) = std::thread::Builder::new().name("files-local-list".into()).spawn(job) {
-        let _ = tx.send(LocalMsg { tab, seq, result: Err(format!("Could not read the folder: {e}")) });
+        let _ = tx.send(LocalMsg { tab, seq, menu, result: Err(format!("Could not read the folder: {e}")) });
     }
 }
 
@@ -1787,7 +2050,6 @@ fn spawn_local(tx: Sender<LocalMsg>, request: LocalRequest) {
 /// The dialog open, which says what its OK does.
 enum Dialog {
     Rename { tab: TabId, from: String },
-    Mkdir { tab: TabId, side: Side },
     Perms { tab: TabId, entries: Vec<FsEntry> },
 }
 
@@ -1901,6 +2163,10 @@ struct Glue {
     drawn: Option<(TabId, bool)>,
     /// Paths of the drop from the system being gathered.
     gesture: Gesture,
+    /// Per pane (this device, the server): the tab, folder and listing count last drawn.
+    listed: [Option<(TabId, String, u64)>; 2],
+    /// Where the open folder menu of a crumb was opened, to show its rows there once they are read.
+    folder_at: (f32, f32),
 }
 
 thread_local! {
@@ -1964,13 +2230,32 @@ fn to_row(r: RowView) -> FileRow {
 }
 
 /// Puts the shown tab's panes on the bridge.
-fn draw(ui: &App, glue: &Glue, tab: TabId, label: &str) {
+fn draw(ui: &App, glue: &mut Glue, tab: TabId, label: &str) {
     let bridge = ui.global::<FilesBridge>();
     let now = now_secs();
     // Times are shown in UTC: no local-offset source is available to this crate.
     let offset = 0;
-    for (side, model) in [(Side::Local, &glue.local_rows), (Side::Server, &glue.server_rows)] {
+    for (n, side) in [Side::Local, Side::Server].into_iter().enumerate() {
         let Some(view) = glue.hub.view(tab, side, now, offset) else { continue };
+        // Another folder of the same tab, or a new listing of it: the rows play in, and a "New folder" row of the
+        // folder left goes.
+        let listing = (tab, view.path.clone(), view.listing);
+        if let Some((was_tab, was_path, was_listing)) = glue.listed[n].replace(listing)
+            && was_tab == tab
+            && (was_path != view.path || was_listing != view.listing)
+        {
+            match side {
+                Side::Local => bridge.set_local_gen(bridge.get_local_gen().wrapping_add(1)),
+                Side::Server => bridge.set_server_gen(bridge.get_server_gen().wrapping_add(1)),
+            }
+            if was_path != view.path && !view.naming {
+                match side {
+                    Side::Local => bridge.set_local_new_folder(false),
+                    Side::Server => bridge.set_server_new_folder(false),
+                }
+            }
+        }
+        let model = if side == Side::Local { &glue.local_rows } else { &glue.server_rows };
         sync_rows(model.as_ref(), view.rows.into_iter().map(to_row).collect::<Vec<_>>());
         let trail: Vec<slint::SharedString> = view.trail.iter().map(|s| s.as_str().into()).collect();
         match side {
@@ -2008,6 +2293,10 @@ fn draw_xfers(ui: &App, glue: &Glue, tab: TabId) {
         Some(bar) => {
             bridge.set_xfer_visible(true);
             bridge.set_xfer_text(bar.text.into());
+            bridge.set_xfer_title(bar.title.into());
+            bridge.set_xfer_detail(bar.detail.into());
+            bridge.set_xfer_queued(bar.queued_text.into());
+            bridge.set_xfer_direction(bar.direction);
             bridge.set_xfer_progress(bar.progress);
             bridge.set_xfer_job(bar.job.and_then(|j| i32::try_from(j).ok()).unwrap_or(-1));
             bridge.set_xfer_failed(i32::try_from(bar.failed).unwrap_or(i32::MAX));
@@ -2152,7 +2441,11 @@ pub fn frame(ui: &App, tabs: &Tabs, events: Vec<SftpEvent>) -> Vec<Cmd> {
     let active = files_tab_in(tabs);
     with_glue(|g| {
         while let Ok(msg) = g.local_rx.try_recv() {
-            g.hub.local_listed(msg.tab, msg.seq, msg.result);
+            if msg.menu {
+                g.hub.folders_listed(msg.seq, msg.result);
+            } else {
+                g.hub.local_listed(msg.tab, msg.seq, msg.result);
+            }
         }
         let mut cmds: Vec<Cmd> = events.into_iter().flat_map(|e| g.hub.on_event(e)).collect();
         for tab in g.hub.shown() {
@@ -2172,6 +2465,7 @@ pub fn frame(ui: &App, tabs: &Tabs, events: Vec<SftpEvent>) -> Vec<Cmd> {
             }
         }
         cmds.extend(ask_next(ui, g));
+        address_news(ui, g, active);
         let xfer_due = g.hub.take_xfer_dirty(g.xfer_drawn.elapsed() >= XFER_REDRAW);
         let changed = g.hub.take_dirty() | (g.drawn != active.map(|id| (id, true)));
         if let Some(tab) = active {
@@ -2349,7 +2643,7 @@ fn download_path(ctx: &Rc<AppCtx>, key: &ConnKey, remote_path: &str) {
 fn open_row(ctx: &Rc<AppCtx>, side: Side, row: i32) {
     act(ctx, |hub, tab, _| {
         let Ok(row) = usize::try_from(row) else { return Vec::new() };
-        let Some(idx) = row.checked_sub(usize::from(hub.has_up(tab, side))) else { return open_up(hub, tab, side) };
+        let Some(idx) = row.checked_sub(hub.lead_rows(tab, side)) else { return open_up(hub, tab, side) };
         let Some(entry) = hub.entry_at(tab, side, idx) else { return Vec::new() };
         open_entry(hub, tab, side, &entry)
     });
@@ -2404,7 +2698,6 @@ fn open_dialog(ctx: &Rc<AppCtx>, dialog: Dialog) {
     bridge.set_dlg_error("".into());
     let (kind, title, label, name, confirm) = match &dialog {
         Dialog::Rename { from, .. } => ("rename", "Rename".to_owned(), "New name", from.clone(), "Rename"),
-        Dialog::Mkdir { .. } => ("mkdir", "New folder".to_owned(), "Folder name", String::new(), "Create"),
         Dialog::Perms { entries, .. } => ("perms", format!("Permissions of {}", items_label(entries)), "", String::new(), "Apply"),
     };
     if let Dialog::Perms { entries, .. } = &dialog {
@@ -2429,8 +2722,6 @@ fn submit_dialog(ctx: &Rc<AppCtx>, name: &str) {
     let Some(dialog) = with_glue(|g| g.dialog.take()).flatten() else { return };
     let outcome: Result<Vec<Cmd>, String> = match &dialog {
         Dialog::Rename { tab, from } => with_glue(|g| g.hub.rename_server(*tab, from, name)).unwrap_or_else(|| Ok(Vec::new())),
-        Dialog::Mkdir { tab, side: Side::Server } => with_glue(|g| g.hub.mkdir_server(*tab, name)).unwrap_or_else(|| Ok(Vec::new())),
-        Dialog::Mkdir { tab, side: Side::Local } => make_local_folder(*tab, name).map(|()| Vec::new()),
         Dialog::Perms { tab, entries } => {
             Ok(with_glue(|g| g.hub.chmod_server(*tab, entries, perm_mode(&g.perm_bits))).unwrap_or_default())
         }
@@ -2449,7 +2740,7 @@ fn submit_dialog(ctx: &Rc<AppCtx>, name: &str) {
     }
 }
 
-/// Creates a folder in the local pane's folder, then reads it again.
+/// Creates a folder in the local pane's folder, then reads it again; the new row is selected and flashes.
 fn make_local_folder(tab: TabId, name: &str) -> Result<(), String> {
     check_name(name)?;
     with_glue(|g| {
@@ -2460,9 +2751,132 @@ fn make_local_folder(tab: TabId, name: &str) -> Result<(), String> {
         if let Some(pane) = g.hub.pane_mut(tab, Side::Local) {
             pane.select_only(name);
         }
+        g.hub.notices.push(Notice::new(format!("Created folder {}", display_name(name)), false));
+        g.hub.made.push((tab, Side::Local, name.to_owned()));
         Ok(())
     })
     .unwrap_or_else(|| Err("Busy, try again.".to_owned()))
+}
+
+/// The "New folder" row of a pane got `typed` ("" when it was given up): the folder is made under the first free
+/// name, or the user is told why not.
+fn name_new_folder(ctx: &Rc<AppCtx>, side: Side, typed: &str) {
+    let Some(tab) = files_tab(ctx) else { return };
+    let name = with_glue(|g| {
+        g.hub.stop_naming(tab, side);
+        g.hub.new_folder_name(tab, side, typed)
+    });
+    let Some(name) = name.filter(|n| !n.is_empty()) else { return };
+    let outcome = match side {
+        Side::Server => with_glue(|g| g.hub.mkdir_server(tab, &name)).unwrap_or_else(|| Ok(Vec::new())),
+        Side::Local => make_local_folder(tab, &name).map(|()| Vec::new()),
+    };
+    match outcome {
+        Ok(cmds) => send_cmds(ctx, cmds),
+        Err(why) => overlay::toast_error(&why),
+    }
+}
+
+/// The menu under a crumb's ›, at the window point `at`: the crumb folder's folders (tinted, the next step ticked),
+/// "Loading…" while they are read; a pick opens that folder.
+fn show_folder_menu(ctx: &Rc<AppCtx>, ui: &App, side: Side, index: usize, at: (f32, f32), rows: Option<MenuRows>) {
+    let icons = ui.global::<Icons>();
+    let tint = ui.global::<crate::Theme>().get_folder_tint();
+    let mut names = Vec::new();
+    let items: Vec<Item> = match &rows {
+        None => vec![Item::new("", LOADING).disabled("")],
+        Some(Err(why)) => vec![Item::new("", why).disabled("")],
+        Some(Ok(rows)) => rows
+            .iter()
+            .map(|row| match row {
+                FolderRow::Folder { name, current } => {
+                    names.push(name.clone());
+                    Item::new(&(names.len() - 1).to_string(), &display_name(name)).icon(icons.get_folder()).tint(tint).check(*current)
+                }
+                FolderRow::Empty => Item::new("", NO_FOLDERS).disabled("empty"),
+            })
+            .collect(),
+    };
+    let bridge = ui.global::<FilesBridge>();
+    let open = i32::try_from(index).unwrap_or(-1);
+    match side {
+        Side::Local => bridge.set_local_crumb_open(open),
+        Side::Server => bridge.set_server_crumb_open(open),
+    }
+    with_glue(|g| g.folder_at = at);
+    let ctx = ctx.clone();
+    overlay::show_item_menu(ui, Anchor { x: at.0, y: at.1, right: false }, items, move |pick| {
+        let Some(name) = pick.parse::<usize>().ok().and_then(|i| names.get(i).cloned()) else { return };
+        act(&ctx, move |hub, tab, _| match hub.crumb_child(tab, side, index, &name) {
+            Some(TrailStep::Local(loc)) => {
+                hub.go_local(tab, loc);
+                Vec::new()
+            }
+            Some(TrailStep::Server(path)) => hub.go_server(tab, &path),
+            None => Vec::new(),
+        });
+    });
+}
+
+/// Once per frame: the address bars hear what became of the paths typed into them, the rows of folders just made
+/// flash, and a crumb's folder menu gets the rows it was waiting for (when it is still open).
+fn address_news(ui: &App, g: &mut Glue, active: Option<TabId>) {
+    let bridge = ui.global::<FilesBridge>();
+    for (tab, side, typed) in g.hub.take_typed() {
+        if Some(tab) != active {
+            continue;
+        }
+        match (side, typed) {
+            (Side::Local, Typed::Taken) => bridge.set_local_editing(false),
+            (Side::Server, Typed::Taken) => bridge.set_server_editing(false),
+            (Side::Local, Typed::Refused) => bridge.set_local_shake(bridge.get_local_shake().wrapping_add(1)),
+            (Side::Server, Typed::Refused) => bridge.set_server_shake(bridge.get_server_shake().wrapping_add(1)),
+        }
+    }
+    for (tab, side, name) in g.hub.take_made() {
+        if Some(tab) == active {
+            flash_row(ui, side, &name);
+        }
+    }
+    if let Some((tab, side, index, rows)) = g.hub.take_folder_menu() {
+        let open = match side {
+            Side::Local => bridge.get_local_crumb_open(),
+            Side::Server => bridge.get_server_crumb_open(),
+        };
+        let still_open = Some(tab) == active && ui.global::<Ov>().get_pop_open() && usize::try_from(open).ok() == Some(index);
+        if let (true, Some(ctx)) = (still_open, g.ctx.upgrade()) {
+            let at = g.folder_at;
+            // The menu is rebuilt outside this borrow of the glue.
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(ui) = ctx.app.upgrade() {
+                    show_folder_menu(&ctx, &ui, side, index, at, Some(rows));
+                }
+            });
+        }
+    }
+}
+
+/// How long the name of a folder just made stays lit for its row: the flash runs its course meanwhile.
+const FLASH_FOR: Duration = Duration::from_millis(1500);
+
+/// Lights the row of folder `name` of a pane, and puts the light out again once its flash has run.
+fn flash_row(ui: &App, side: Side, name: &str) {
+    let bridge = ui.global::<FilesBridge>();
+    match side {
+        Side::Local => bridge.set_local_flash(name.into()),
+        Side::Server => bridge.set_server_flash(name.into()),
+    }
+    let weak = ui.as_weak();
+    let name = name.to_owned();
+    slint::Timer::single_shot(FLASH_FOR, move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let bridge = ui.global::<FilesBridge>();
+        match side {
+            Side::Local if bridge.get_local_flash() == name.as_str() => bridge.set_local_flash("".into()),
+            Side::Server if bridge.get_server_flash() == name.as_str() => bridge.set_server_flash("".into()),
+            _ => {}
+        }
+    });
 }
 
 /// Asks, then deletes, the selected server entries.
@@ -2551,7 +2965,7 @@ fn open_in_terminal(ctx: &Rc<AppCtx>, tab: TabId, path: &str) {
 fn server_menu(ctx: &Rc<AppCtx>, row: &str, x: f32, y: f32) {
     let (Some(ui), Some(tab), Ok(row)) = (ctx.app.upgrade(), files_tab(ctx), row.parse::<usize>()) else { return };
     let Some(entries) = with_glue(|g| {
-        let idx = row.checked_sub(usize::from(g.hub.has_up(tab, Side::Server)))?;
+        let idx = row.checked_sub(g.hub.lead_rows(tab, Side::Server))?;
         // A right click on a row outside the selection selects that row alone, as a file manager does.
         if !g.hub.is_selected(tab, Side::Server, idx) {
             g.hub.select(tab, Side::Server, idx, false, false);
@@ -2580,9 +2994,9 @@ pub(crate) fn show_server_menu(ctx: &Rc<AppCtx>, ui: &App, tab: TabId, entries: 
     let icons = ui.global::<Icons>();
     let open = Item::new("open", "Open").icon(icons.get_file()).kbd("Enter");
     let open = if single { open } else { open.disabled("select one") };
-    let terminal = Item::new("terminal", "Open in terminal here").icon(icons.get_terminal());
+    let terminal = Item::new("terminal", "Open in terminal here").icon(icons.get_cmd());
     let terminal = if cd_command(&target).is_some() { terminal } else { terminal.disabled("name has control characters") };
-    let rename = Item::new("rename", "Rename").icon(icons.get_rename()).kbd("F2");
+    let rename = Item::new("rename", "Rename").icon(icons.get_edit()).kbd("F2");
     let rename = if single { rename } else { rename.disabled("select one") };
     let perms = Item::new("perms", "Permissions…").icon(icons.get_lock());
     let perms = if single { perms.kbd(&octal(entries[0].mode)) } else { perms };
@@ -2657,6 +3071,18 @@ pub(crate) fn show_for_harness(tab: TabId, key: ConnKey, files: HarnessFiles) {
     });
 }
 
+/// Screenshot harness only: the folder menu of crumb `index` of pane `side` (0 this device, 1 the server) of the shown
+/// Files tab, at the window point `x`, `y`, with `entries` as the listing of the crumb's folder: the harness has no
+/// server to read it from.
+#[cfg(debug_assertions)]
+#[allow(dead_code, reason = "for the screenshot harness's files-crumbs page")]
+pub(crate) fn crumb_menu_for_harness(ctx: &Rc<AppCtx>, side: i32, index: usize, x: f32, y: f32, entries: Vec<FsEntry>) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let side = Side::from_index(side);
+    let next = files_tab(ctx).and_then(|tab| with_glue(|g| g.hub.crumb_next(tab, side, index)).flatten());
+    show_folder_menu(ctx, &ui, side, index, (x, y), Some(Ok(folder_rows(&entries, next.as_deref()))));
+}
+
 /// Screenshot harness only: a right click on row `row` of the shown Files tab's server pane, at the window point `x`, `y`.
 #[cfg(debug_assertions)]
 pub(crate) fn row_menu_for_harness(ctx: &Rc<AppCtx>, row: usize, x: f32, y: f32) {
@@ -2712,6 +3138,8 @@ pub fn install(ctx: &Rc<AppCtx>) {
         dialog: None,
         drawn: None,
         gesture: Gesture::default(),
+        listed: [None, None],
+        folder_at: (0.0, 0.0),
     };
     let bridge = ui.global::<FilesBridge>();
     bridge.set_local_rows(ModelRc::from(glue.local_rows.clone()));
@@ -2762,14 +3190,42 @@ pub fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move |side| {
             let side = Side::from_index(side);
-            act(&ctx, move |hub, tab, conn| hub.refresh(tab, side, conn));
+            act(&ctx, move |hub, tab, conn| {
+                hub.replay_rows(tab, side);
+                hub.refresh(tab, side, conn)
+            });
         }
     });
+    // The "New folder" row; where the folder cannot take one (not listed yet, the drives list), the ask is dropped.
     bridge.on_new_folder({
         let ctx = ctx.clone();
-        move |side| {
-            let (Some(tab), side) = (files_tab(&ctx), Side::from_index(side)) else { return };
-            open_dialog(&ctx, Dialog::Mkdir { tab, side });
+        move |n| {
+            let side = Side::from_index(n);
+            let shown = files_tab(&ctx).and_then(|tab| with_glue(|g| g.hub.start_naming(tab, side))).unwrap_or(false);
+            if let (false, Some(ui)) = (shown, ctx.app.upgrade()) {
+                let bridge = ui.global::<FilesBridge>();
+                if n == 0 { bridge.set_local_new_folder(false) } else { bridge.set_server_new_folder(false) }
+            }
+        }
+    });
+    bridge.on_new_folder_done({
+        let ctx = ctx.clone();
+        move |n, typed| {
+            if let Some(ui) = ctx.app.upgrade() {
+                let bridge = ui.global::<FilesBridge>();
+                if n == 0 { bridge.set_local_new_folder(false) } else { bridge.set_server_new_folder(false) }
+            }
+            name_new_folder(&ctx, Side::from_index(n), &typed);
+        }
+    });
+    bridge.on_crumb_menu({
+        let ctx = ctx.clone();
+        move |n, index, x, y| {
+            let (Some(ui), Some(tab), Ok(index)) = (ctx.app.upgrade(), files_tab(&ctx), usize::try_from(index)) else { return };
+            let side = Side::from_index(n);
+            let Some((rows, cmds)) = with_glue(|g| g.hub.crumb_folders(tab, side, index)) else { return };
+            send_cmds(&ctx, cmds);
+            show_folder_menu(&ctx, &ui, side, index, (x, y), rows);
         }
     });
     bridge.on_filter_edited({
@@ -2787,7 +3243,7 @@ pub fn install(ctx: &Rc<AppCtx>) {
         move |side, row, ctrl, shift| {
             let (side, Ok(row)) = (Side::from_index(side), usize::try_from(row)) else { return };
             act(&ctx, move |hub, tab, _| {
-                match row.checked_sub(usize::from(hub.has_up(tab, side))) {
+                match row.checked_sub(hub.lead_rows(tab, side)) {
                     Some(idx) => hub.select(tab, side, idx, ctrl, shift),
                     None => hub.deselect(tab, side),
                 }
@@ -3262,8 +3718,54 @@ mod tests {
         assert!(answer(&mut hub, 1, op, Err(FsError::new(FsErrorKind::NotFound, "no such file or folder"))).is_empty());
         assert_eq!(hub.server_dir(1).as_deref(), Some("/srv/data"));
         let told: Vec<String> = hub.take_notices().into_iter().map(|n| n.text).collect();
-        assert_eq!(told, ["/etc/passwd is not a folder", "Could not open /srv/nope: Not found"]);
+        assert_eq!(told, ["/etc/passwd is not a folder", "Can't find “../nope”"]);
         assert_eq!(hub.view(1, Side::Server, 0, 0).map(|v| v.path).as_deref(), Some("/srv/data"));
+        // The bar closes on the folder entered, and stays a field (shaking) on the two refused.
+        let typed: Vec<Typed> = hub.take_typed().into_iter().map(|(_, _, t)| t).collect();
+        assert_eq!(typed, [Typed::Taken, Typed::Refused, Typed::Refused]);
+    }
+
+    #[test]
+    fn a_crumb_menu_of_a_folder_above_reads_it_without_leaving_the_folder_shown() {
+        let mut hub = Hub::new();
+        listed(&mut hub, 1, &["a.txt"]);
+        // "/" is above /srv: asked for, nothing to show yet.
+        let (rows, cmds) = hub.crumb_folders(1, Side::Server, 0);
+        assert!(rows.is_none());
+        let (op_id, dir) = cmds
+            .iter()
+            .find_map(|c| match c {
+                Cmd::Sftp { op_id, op: FsOp::List { dir, .. }, .. } => Some((*op_id, dir.clone())),
+                _ => None,
+            })
+            .expect("the folder above is read");
+        assert_eq!(dir, "/");
+        let entries = vec![dir_entry(), file("notes.txt"), FsEntry { name: "srv".into(), ..dir_entry() }];
+        answer(&mut hub, 1, op_id, Ok(FsReply::Listing { dir, seq: 0, entries }));
+        let (_, side, index, rows) = hub.take_folder_menu().expect("the menu has its rows");
+        assert_eq!((side, index), (Side::Server, 0));
+        let want = [FolderRow::Folder { name: "data".into(), current: false }, FolderRow::Folder { name: "srv".into(), current: true }];
+        assert_eq!(rows, Ok(want.to_vec()));
+        assert_eq!(hub.server_dir(1).as_deref(), Some("/srv"), "the pane stays where it was");
+        // The folder shown answers from what it lists.
+        assert_eq!(hub.crumb_folders(1, Side::Server, 1).0, Some(Ok(vec![FolderRow::Empty])));
+    }
+
+    #[test]
+    fn a_new_folder_row_comes_before_the_entries_and_never_takes_a_name_in_use() {
+        let mut hub = Hub::new();
+        listed(&mut hub, 1, &["New folder", "b.txt"]);
+        assert_eq!(hub.lead_rows(1, Side::Server), 1, "the row that goes up");
+        assert!(hub.start_naming(1, Side::Server));
+        assert_eq!(hub.lead_rows(1, Side::Server), 2);
+        let kinds: Vec<i32> = hub.view(1, Side::Server, 0, 0).expect("shown").rows.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [ROW_UP, ROW_NAMING, ROW_FILE, ROW_FILE]);
+        assert_eq!(hub.new_folder_name(1, Side::Server, " New folder "), "New folder (2)");
+        hub.stop_naming(1, Side::Server);
+        assert_eq!(hub.lead_rows(1, Side::Server), 1);
+        // While a filter is typed the row that goes up is not there, so clicks count from the first entry.
+        hub.set_filter(1, Side::Server, "b");
+        assert_eq!(hub.lead_rows(1, Side::Server), 0);
     }
 
     /// A folder with `inner/` and `note.txt` in it, removed again when dropped.
@@ -3307,7 +3809,7 @@ mod tests {
         assert_eq!(hub.local_loc(1), Some(LocalLoc::Dir(root.join("inner"))));
         let told: Vec<String> = hub.take_notices().into_iter().map(|n| n.text).collect();
         assert_eq!(told.len(), 2);
-        assert!(told[0].ends_with(": Not found"), "{told:?}");
+        assert_eq!(told[0], "Can't find “../missing”");
         assert!(told[1].ends_with("note.txt is not a folder"), "{told:?}");
         assert_eq!(hub.view(1, Side::Local, 0, 0).map(|v| v.path), Some(root.join("inner").to_string_lossy().into_owned()));
     }
