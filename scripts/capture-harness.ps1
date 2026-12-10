@@ -4,16 +4,29 @@ so they can be compared with the design boards. Windows only: it grabs the app's
 desktop capture, no synthetic input).
 
 Runs the already built target\debug\altor-shell.exe (cargo build first). Every launch sets ALTOR_DATA_DIR to a scratch
-directory under $env:TEMP\altor-shell-captures, which is what keeps the harness off the real config and keyring.
+directory under $env:TEMP\altor-shell-captures (or -DataRoot), which is what keeps the harness off the real config and
+keyring.
 
-  -Pages   comma-separated harness pages; default: all of them
-  -Themes  dark,light
-  -Out     output directory; default $env:TEMP\altor-shell-captures\<timestamp>
-  -Wait    seconds to let a page settle before it is captured
-  -X, -Y   move the window's top-left corner to this desktop point (virtual-screen pixels) as soon as it exists,
-           without resizing, raising or activating it; without them the window stays where the system opened it
+  -Pages       comma-separated harness pages; default: every page scripts/visual-gate.scenes.json names
+  -Themes      dark,light
+  -Out         output directory; default $env:TEMP\altor-shell-captures\<timestamp>
+  -Wait        seconds to let a page settle before it is captured
+  -X, -Y       move the window's top-left corner to this desktop point (virtual-screen pixels) as soon as it exists,
+               without resizing, raising or activating it; without them the window stays where the system opened it
+  -ClientOnly  keep only the window's client area (GetClientRect + ClientToScreen), the part the boards draw
+  -DataRoot    parent of the per-theme data directories; give each concurrent run its own, a fresh one starts from a
+               newly seeded vault
+  -Pointer     x,y[,down]: once the page has settled the harness moves the pointer there (window logical pixels),
+               the left button held with "down" (ALTOR_POINTER)
+  -Frames      comma-separated ms: capture a motion page at these offsets from the moment its transition fires,
+               each multiplied by -MotionScale, as <page>-<theme>-f<ms>.png (ALTOR_MOTION_MARK); -Wait is not used
+  -MotionScale every transition of the app runs this many times slower (ALTOR_MOTION_SCALE)
 
-Exits 1 when a page produced no PNG or one under 10 KB, and lists those pages.
+A page that a scene of scripts/visual-gate.scenes.json marks "fresh" launches as a first run: with ALTOR_NO_SEED=1
+(no demo vault) from its own data directory (fresh-<theme>), emptied before every launch.
+
+Exits 1 when a page produced no PNG or one under 10 KB, and lists those pages; 2 when a frame was captured more than
+80 ms after its time.
 #>
 param(
     [string]$Pages = '',
@@ -21,7 +34,12 @@ param(
     [string]$Out = '',
     [int]$Wait = 7,
     [Nullable[int]]$X = $null,
-    [Nullable[int]]$Y = $null
+    [Nullable[int]]$Y = $null,
+    [switch]$ClientOnly,
+    [string]$DataRoot = '',
+    [string]$Pointer = '',
+    [string]$Frames = '',
+    [double]$MotionScale = 1
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -30,11 +48,14 @@ using System; using System.Runtime.InteropServices;
 public class W {
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint f);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   public struct RECT { public int L, T, R, B; }
+  public struct POINT { public int X, Y; }
 }
 "@
 [void][W]::SetProcessDpiAwarenessContext([IntPtr](-4))
@@ -43,28 +64,96 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $exe = Join-Path $repo 'target\debug\altor-shell.exe'
 if (-not (Test-Path $exe)) { Write-Error "missing $exe (run cargo build first)"; exit 1 }
 
-$all = 'hosts', 'hosts-list', 'hosts-narrow', 'keychain', 'forwards', 'known-hosts', 'settings', 'terminal',
-    'sidebar-hidden', 'sidebar-group', 'sidebar-custom', 'sidebar-drag', 'hostkey-new', 'hostkey-mismatch',
-    'menu-host', 'menu-tab', 'confirm', 'select', 'unlock', 'quick-connect', 'keygen', 'group-dialog'
 # -File hands a comma list over as one string with the commas turned into spaces.
-$pageList = if ($Pages) { $Pages -split '[,\s]+' | Where-Object { $_ } } else { $all }
+$split = { param($text) @($text -split '[,\s]+' | Where-Object { $_ }) }
+$manifest = Get-Content -Raw -Path (Join-Path $PSScriptRoot 'visual-gate.scenes.json') | ConvertFrom-Json
+if ($Pages) {
+    $pageList = & $split $Pages
+} else {
+    $pageList = @($manifest.scenes | ForEach-Object { $_.page } | Select-Object -Unique)
+}
+$freshPages = @($manifest.scenes | Where-Object { $_.fresh } | ForEach-Object { $_.page } | Select-Object -Unique)
+$frameList = @(& $split $Frames | ForEach-Object { [int]$_ })
+$pointerEnv = (& $split $Pointer) -join ','
+$FrameLateMs = 80
 
 $root = Join-Path $env:TEMP 'altor-shell-captures'
 if (-not $Out) { $Out = Join-Path $root (Get-Date -Format 'yyyyMMdd-HHmmss') }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$dataBase = if ($DataRoot) { $DataRoot } else { $root }
+
+function NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+
+# The part of the window to keep, as an offset into the PrintWindow bitmap and a size.
+function CropOf([IntPtr]$h) {
+    $r = New-Object W+RECT
+    [void][W]::GetWindowRect($h, [ref]$r)
+    if (-not $ClientOnly) { return @{ X = 0; Y = 0; W = $r.R - $r.L; H = $r.B - $r.T; Window = $r } }
+    $c = New-Object W+RECT
+    [void][W]::GetClientRect($h, [ref]$c)
+    $p = New-Object W+POINT
+    [void][W]::ClientToScreen($h, [ref]$p)
+    @{ X = $p.X - $r.L; Y = $p.Y - $r.T; W = $c.R - $c.L; H = $c.B - $c.T; Window = $r }
+}
+
+function Grab([IntPtr]$h, $win) {
+    $bmp = [System.Drawing.Bitmap]::new($win.R - $win.L, $win.B - $win.T)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $hdc = $g.GetHdc()
+    [void][W]::PrintWindow($h, $hdc, 2)
+    $g.ReleaseHdc($hdc); $g.Dispose()
+    $bmp
+}
+
+function Save($bmp, $crop, [string]$png) {
+    $rect = New-Object System.Drawing.Rectangle $crop.X, $crop.Y, $crop.W, $crop.H
+    $part = $bmp.Clone($rect, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $part.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+    $part.Dispose(); $bmp.Dispose()
+}
+
+# Takes the frames of a motion page from the time the harness wrote into $mark, and returns their bitmaps.
+function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label) {
+    $deadline = (NowMs) + 60000
+    while (-not (Test-Path $mark)) {
+        if ($p.HasExited) { throw "app exited with code $($p.ExitCode) before its transition fired" }
+        if ((NowMs) -gt $deadline) { throw 'no motion marker within 60 s (is this a motion page?)' }
+        Start-Sleep -Milliseconds 20
+    }
+    $fireAt = [long](Get-Content -Raw -Path $mark).Trim()
+    $shots = @()
+    foreach ($ms in $frameList) {
+        $due = $fireAt + [long][math]::Round($ms * $MotionScale)
+        $left = $due - (NowMs)
+        if ($left -gt 20) { Start-Sleep -Milliseconds ($left - 15) }
+        while ((NowMs) -lt $due) { }
+        $late = (NowMs) - $due
+        if ($late -gt $FrameLateMs) { throw "frame late: $label f$ms captured $late ms after its time" }
+        $shots += , @($ms, (Grab $h $crop.Window))
+    }
+    , $shots
+}
 
 function Capture([string]$page, [string]$theme, [string]$png) {
-    $data = Join-Path $root "data-$theme"
+    $fresh = $freshPages -contains $page
+    $data = Join-Path $dataBase $(if ($fresh) { "fresh-$theme" } else { "data-$theme" })
+    if ($fresh) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $data }
     New-Item -ItemType Directory -Force -Path $data | Out-Null
     # The app moves settings.json into the vault on unlock, and the lock screen only reads the file: write it back
     # before every light page.
     if ($theme -eq 'light') { Set-Content -Path (Join-Path $data 'settings.json') -Value '{"app_theme":"light"}' -Encoding ascii }
+    $mark = Join-Path $data 'motion-mark'
+    Remove-Item -Force -ErrorAction SilentlyContinue $mark
     $psi = New-Object System.Diagnostics.ProcessStartInfo $exe
     $psi.WorkingDirectory = $repo
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables['ALTOR_DATA_DIR'] = $data
     $psi.EnvironmentVariables['ALTOR_START_PAGE'] = $page
     $psi.EnvironmentVariables['SLINT_SCALE_FACTOR'] = '1'
+    if ($fresh) { $psi.EnvironmentVariables['ALTOR_NO_SEED'] = '1' }
+    if ($pointerEnv) { $psi.EnvironmentVariables['ALTOR_POINTER'] = $pointerEnv }
+    if ($MotionScale -ne 1) { $psi.EnvironmentVariables['ALTOR_MOTION_SCALE'] = [string]$MotionScale }
+    if ($frameList.Count) { $psi.EnvironmentVariables['ALTOR_MOTION_MARK'] = $mark }
     $p = [System.Diagnostics.Process]::Start($psi)
     try {
         if ($null -ne $X -and $null -ne $Y) {
@@ -86,9 +175,13 @@ function Capture([string]$page, [string]$theme, [string]$png) {
                 }
             }
         }
-        Start-Sleep -Seconds $Wait
+        if (-not $frameList.Count) { Start-Sleep -Seconds $Wait }
         $p.Refresh()
-        for ($i = 0; $i -lt 10 -and $p.MainWindowHandle -eq [IntPtr]::Zero; $i++) { Start-Sleep -Seconds 1; $p.Refresh() }
+        for ($i = 0; $i -lt 10 -and $p.MainWindowHandle -eq [IntPtr]::Zero; $i++) {
+            if ($p.HasExited) { break }
+            Start-Sleep -Seconds 1; $p.Refresh()
+        }
+        if ($p.HasExited) { throw "app exited with code $($p.ExitCode)" }
         $h = $p.MainWindowHandle
         if ($h -eq [IntPtr]::Zero) { throw 'no window' }
         if ($null -ne $X -and $null -ne $Y) {
@@ -96,30 +189,41 @@ function Capture([string]$page, [string]$theme, [string]$png) {
             [void][W]::SetWindowPos($h, [IntPtr]::Zero, [int]$X, [int]$Y, 0, 0, 0x0001 -bor 0x0004 -bor 0x0010)
             Start-Sleep -Milliseconds 300
         }
-        $r = New-Object W+RECT
-        [void][W]::GetWindowRect($h, [ref]$r)
-        $w = $r.R - $r.L; $ht = $r.B - $r.T
-        $bmp = New-Object System.Drawing.Bitmap $w, $ht
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $hdc = $g.GetHdc()
-        [void][W]::PrintWindow($h, $hdc, 2)
-        $g.ReleaseHdc($hdc); $g.Dispose()
-        $bmp.Save($png, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
-        "$png ${w}x${ht} at $($r.L),$($r.T) dpi $([W]::GetDpiForWindow($h))"
+        $crop = CropOf $h
+        $where = "at $($crop.Window.L),$($crop.Window.T) dpi $([W]::GetDpiForWindow($h))"
+        if ($frameList.Count) {
+            # Frames are grabbed first and encoded afterwards, so encoding never delays the next frame.
+            $shots = GrabFrames $p $h $crop $mark "$page-$theme"
+            foreach ($s in $shots) {
+                $file = $png -replace '\.png$', "-f$($s[0]).png"
+                Save $s[1] $crop $file
+                "$file $($crop.W)x$($crop.H) $where"
+            }
+        } else {
+            Save (Grab $h $crop.Window) $crop $png
+            "$png $($crop.W)x$($crop.H) $where"
+        }
+        if ($p.HasExited) { throw "app exited with code $($p.ExitCode) while it was captured" }
     } finally {
         Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         $p.WaitForExit(5000) | Out-Null
+        Remove-Item -Force -ErrorAction SilentlyContinue $mark
     }
 }
 
 $bad = @()
+$late = $false
 foreach ($theme in ($Themes -split '[,\s]+' | Where-Object { $_ })) {
     foreach ($page in $pageList) {
         $png = Join-Path $Out "$page-$theme.png"
-        try { Capture $page $theme $png } catch { Write-Host "FAIL $page $theme $_" }
-        if (-not (Test-Path $png) -or (Get-Item $png).Length -lt 10KB) { $bad += "$page-$theme" }
+        try { Capture $page $theme $png } catch { Write-Host "FAIL $page $theme $_"; if ("$_" -like 'frame late*') { $late = $true } }
+        $files = if ($frameList.Count) { $frameList | ForEach-Object { $png -replace '\.png$', "-f$_.png" } } else { @($png) }
+        foreach ($f in $files) {
+            if (-not (Test-Path $f) -or (Get-Item $f).Length -lt 10KB) { $bad += [IO.Path]::GetFileNameWithoutExtension($f) }
+        }
     }
 }
+if ($late) { exit 2 }
 if ($bad.Count -gt 0) {
     Write-Host "no usable capture for: $($bad -join ', ')"
     exit 1

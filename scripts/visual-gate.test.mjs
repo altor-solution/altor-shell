@@ -1,0 +1,296 @@
+// Behaviour tests of the visual gate and the motion check: node --test scripts/visual-gate.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import { cloneImage, decodePng, encodePng, makeImage } from './visual-gate-png.mjs';
+import { compareCells, compareStatic } from './visual-gate-compare.mjs';
+import { runMotionCheck } from './motion-check.mjs';
+import { applyRequests, checkInventory, exitCode, parseRequests, regressions } from './visual-gate.mjs';
+
+const DIR = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULTS = { tolerance: 6, clusterMin: 6, totalMax: 0.02, inkBox: 1, inkColour: 10, motionTolerance: 10, motionThreshold: 0.5 };
+const BG = [36, 41, 48, 255];
+
+function rect(img, x, y, w, h, rgb) {
+  for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) img.data.set([...rgb, 255], (yy * img.width + xx) * 4);
+}
+
+/** A page with a bordered panel and a bright button: the shapes the gate must judge exactly. */
+function page(panelX = 40) {
+  const img = makeImage(400, 300, BG);
+  rect(img, panelX, 40, 200, 120, [60, 66, 75]);
+  rect(img, panelX, 40, 200, 1, [90, 96, 105]);
+  rect(img, 280, 200, 80, 30, [96, 205, 255]);
+  return img;
+}
+
+function tmpdir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'visual-gate-test-'));
+}
+
+test('identical pages pass', () => {
+  const r = compareStatic(page(), page(), DEFAULTS);
+  assert.equal(r.pass, true);
+  assert.equal(r.diffPixels, 0);
+});
+
+test('a panel shifted by 1 px fails', () => {
+  const r = compareStatic(page(40), page(41), DEFAULTS);
+  assert.equal(r.pass, false);
+  assert.ok(r.clusters.length > 0);
+});
+
+test('a difference under a mask is ignored', () => {
+  const app = page();
+  rect(app, 280, 200, 80, 30, [255, 0, 0]);
+  assert.equal(compareStatic(page(), app, DEFAULTS).pass, false);
+  assert.equal(compareStatic(page(), app, { ...DEFAULTS, masks: [{ rect: [275, 195, 90, 40], reason: 'test' }] }).pass, true);
+});
+
+test('a region excludes a difference outside it, but not one inside it', () => {
+  const app = page();
+  rect(app, 280, 200, 80, 30, [255, 0, 0]);
+  assert.equal(compareStatic(page(), app, { ...DEFAULTS, region: [[0, 0, 260, 180]] }).pass, true);
+  assert.equal(compareStatic(page(), app, { ...DEFAULTS, region: [[260, 180, 140, 120]] }).pass, false);
+});
+
+/** Draws "glyphs" of a word: vertical strokes inside the box at x..x+40. */
+function word(img, x, y, pattern) {
+  pattern.forEach((on, i) => { if (on) rect(img, x + i * 4, y, 2, 12, [228, 230, 234]); });
+}
+
+test('a glyph-only difference inside a text box passes; a 2 px ink-box shift fails', () => {
+  const box = { x: 100, y: 200, w: 44, h: 14, text: 'word' };
+  const mock = page();
+  word(mock, 100, 201, [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1]);
+  const glyphs = page();
+  word(glyphs, 100, 201, [1, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1]);
+  const r1 = compareStatic(mock, glyphs, { ...DEFAULTS, textBoxes: [box] });
+  assert.equal(r1.pass, true, r1.reasons.join('; '));
+  const shifted = page();
+  word(shifted, 102, 201, [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1]);
+  const r2 = compareStatic(mock, shifted, { ...DEFAULTS, textBoxes: [box] });
+  assert.equal(r2.pass, false);
+  assert.match(r2.textFails[0].reason, /ink box/);
+});
+
+test('text that is missing in the app fails', () => {
+  const box = { x: 100, y: 200, w: 44, h: 14, text: 'word' };
+  const mock = page();
+  word(mock, 100, 201, [1, 1, 1, 1]);
+  const r = compareStatic(mock, page(), { ...DEFAULTS, textBoxes: [box] });
+  assert.equal(r.pass, false);
+  assert.match(r.textFails[0].reason, /missing/);
+});
+
+test('motion frames: small noise passes, a displaced panel fails', () => {
+  const noisy = cloneImage(page());
+  for (let i = 0; i < noisy.data.length; i += 4) noisy.data[i] = Math.min(255, noisy.data[i] + 3);
+  assert.equal(compareCells(page(), noisy, DEFAULTS).pass, true);
+  assert.equal(compareCells(page(40), page(56), DEFAULTS).pass, false);
+});
+
+test('motion frames treat text as static scenes do: other glyphs in a box pass, a 1 px panel shift still fails', () => {
+  const box = { x: 100, y: 200, w: 44, h: 14, text: 'word' };
+  const mock = page();
+  word(mock, 100, 201, [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1]);
+  // The same word rasterized heavier (3 px strokes): its ink box and colour still match.
+  const glyphs = page();
+  [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1].forEach((on, i) => { if (on) rect(glyphs, 100 + i * 4, 201, 3, 12, [228, 230, 234]); });
+  assert.equal(compareCells(mock, glyphs, DEFAULTS).pass, false, 'without its text box the glyph change fails the cells');
+  const r1 = compareCells(mock, glyphs, { ...DEFAULTS, textBoxes: [box] });
+  assert.equal(r1.pass, true, r1.reasons.join('; '));
+  // The bright button 1 px to the right, in a region round the button and the word: a shape outside every text box.
+  const shiftedPanel = page();
+  rect(shiftedPanel, 280, 200, 1, 30, BG.slice(0, 3));
+  rect(shiftedPanel, 360, 200, 1, 30, [96, 205, 255]);
+  word(shiftedPanel, 100, 201, [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1]);
+  const region = [[96, 180, 280, 60]];
+  assert.equal(compareCells(mock, glyphs, { ...DEFAULTS, region, textBoxes: [box] }).pass, true);
+  const r2 = compareCells(mock, shiftedPanel, { ...DEFAULTS, region, textBoxes: [box] });
+  assert.equal(r2.pass, false);
+  const shiftedText = page();
+  word(shiftedText, 102, 201, [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1]);
+  const r3 = compareCells(mock, shiftedText, { ...DEFAULTS, textBoxes: [box] });
+  assert.equal(r3.pass, false);
+  assert.match(r3.textFails[0].reason, /ink box/);
+});
+
+test('PNG encode then decode keeps every pixel', () => {
+  const img = page();
+  img.data[7] = 17;
+  const back = decodePng(encodePng(img));
+  assert.equal(back.width, img.width);
+  assert.equal(back.height, img.height);
+  assert.deepEqual(back.data, img.data);
+});
+
+/** An RGB PNG whose rows use filter types 0-4 in turn, built independently of the codec. */
+function rgbPngWithFilters(w, h, px) {
+  const rows = [];
+  const stride = w * 3;
+  const pr = (x, y) => (y < 0 || x < 0 ? 0 : px[y * stride + x]);
+  const paeth = (a, b, c) => { const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); return pa <= pb && pa <= pc ? a : pb <= pc ? b : c; };
+  for (let y = 0; y < h; y++) {
+    const ft = y % 5;
+    const row = Buffer.alloc(stride + 1);
+    row[0] = ft;
+    for (let x = 0; x < stride; x++) {
+      const v = px[y * stride + x], a = pr(x - 3, y), b = pr(x, y - 1), c = pr(x - 3, y - 1);
+      const pred = [0, a, b, (a + b) >> 1, paeth(a, b, c)][ft];
+      row[x + 1] = (v - pred) & 255;
+    }
+    rows.push(row);
+  }
+  const chunk = (type, body) => {
+    const head = Buffer.alloc(8); head.writeUInt32BE(body.length, 0); head.write(type, 4, 'latin1');
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(zlib.crc32(body, zlib.crc32(type)) >>> 0, 0);
+    return Buffer.concat([head, body, crc]);
+  };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(Buffer.concat(rows))), chunk('IEND', Buffer.alloc(0))]);
+}
+
+test('PNG decode reads RGB rows of every filter type', () => {
+  const w = 7, h = 10;
+  const px = Array.from({ length: w * h * 3 }, (_, i) => (i * 37 + (i >> 3) * 11) & 255);
+  const img = decodePng(rgbPngWithFilters(w, h, px));
+  for (let p = 0; p < w * h; p++) {
+    assert.deepEqual([...img.data.subarray(p * 4, p * 4 + 4)], [px[p * 3], px[p * 3 + 1], px[p * 3 + 2], 255]);
+  }
+});
+
+test('PNG decode refuses an image it cannot read', () => {
+  const png = encodePng(page());
+  png[8 + 8 + 8] = 16; // IHDR bit depth, with the chunk CRC updated to match
+  png.writeUInt32BE(zlib.crc32(png.subarray(12, 29)) >>> 0, 29);
+  assert.throws(() => decodePng(png), /bit depth 16/);
+});
+
+function motionFixture({ duration, toastMs }) {
+  const root = tmpdir();
+  fs.mkdirSync(path.join(root, 'ui'));
+  fs.mkdirSync(path.join(root, 'src'));
+  fs.writeFileSync(path.join(root, 'ui', 'menu.slint'), `export component Menu inherits Rectangle {
+    // animate opacity { duration: 999ms; } is a comment
+    animate opacity { duration: ${duration}; easing: Ease.out; }
+}
+`);
+  fs.writeFileSync(path.join(root, 'src', 'overlay.rs'), `const TOAST_LIFETIME: Duration = Duration::from_millis(${toastMs});\n`);
+  const spec = path.join(root, 'motion-spec.json');
+  fs.writeFileSync(spec, JSON.stringify({ rows: [
+    { id: 'menu-in', kind: 'slint', owner: 'plan-01-foundation', phase: 11, file: 'ui/menu.slint', component: 'Menu', property: 'opacity', token: 'd-menu-in', easing: 'Ease.out' },
+    { id: 'toast-dwell', kind: 'rust', owner: 'plan-01-foundation', phase: 11, file: 'src/overlay.rs', constant: 'TOAST_LIFETIME', value: 2800 },
+  ] }));
+  return { root, spec };
+}
+
+test('motion-check flags a literal duration', () => {
+  const { root, spec } = motionFixture({ duration: '300ms', toastMs: 2800 });
+  const r = runMotionCheck({ root, spec, rulesOnly: true });
+  assert.equal(r.violations.length, 1);
+  assert.match(r.violations[0], /literal duration 300ms/);
+});
+
+test('motion-check passes code that matches its rows, and flags a Rust constant that differs from its row', () => {
+  const ok = motionFixture({ duration: 'Theme.d-menu-in', toastMs: 2800 });
+  assert.deepEqual(runMotionCheck({ root: ok.root, spec: ok.spec }).violations, []);
+  const bad = motionFixture({ duration: 'Theme.d-menu-in', toastMs: 4000 });
+  const r = runMotionCheck({ root: bad.root, spec: bad.spec });
+  assert.equal(r.violations.length, 1);
+  assert.match(r.violations[0], /TOAST_LIFETIME is 4000 ms, spec 2800 ms/);
+});
+
+test('motion-check filters rows by owner and phase', () => {
+  const { root, spec } = motionFixture({ duration: 'Theme.d-menu-in', toastMs: 4000 });
+  assert.equal(runMotionCheck({ root, spec, upto: 10 }).violations.length, 0);
+  assert.equal(runMotionCheck({ root, spec, owner: 'plan-02-shell-sidebar' }).violations.length, 0);
+  assert.equal(runMotionCheck({ root, spec, owner: 'plan-01-foundation' }).violations.length, 1);
+});
+
+test('motion-check exits 2 when the spec file is missing', () => {
+  const { root } = motionFixture({ duration: 'Theme.d-menu-in', toastMs: 2800 });
+  const r = spawnSync(process.execPath, [path.join(DIR, 'motion-check.mjs'), '--root', root, '--spec', path.join(root, 'nope.json')], { encoding: 'utf8' });
+  assert.equal(r.status, 2, r.stderr);
+});
+
+const failing = (name, owner) => ({ name, owner, kind: 'static', status: 'fail', reasons: ['x'], diffPixels: 50, failCount: 1 });
+
+test('a scene its owner lists as blocked is reported, not fatal', () => {
+  const req = parseRequests(`# Foundation requests
+
+## plan-03-hosts
+requests:
+- ui/controls.slint: Field needs a prefix slot
+blocked:
+- menu-host — waits on the Field prefix slot
+`);
+  const results = applyRequests([failing('menu-host', 'plan-03-hosts')], req);
+  assert.equal(results[0].status, 'blocked');
+  assert.equal(exitCode({ results }), 0);
+});
+
+test('a blocked entry under another plan does not excuse a failure', () => {
+  const req = parseRequests('## plan-02-shell-sidebar\nblocked:\n- menu-host\n');
+  const results = applyRequests([failing('menu-host', 'plan-03-hosts')], req);
+  assert.equal(results[0].status, 'fail');
+  assert.equal(exitCode({ results }), 1);
+  assert.equal(exitCode({ results, reportOnly: true }), 0);
+});
+
+test('a baseline regression is fatal even in report-only mode', () => {
+  const results = [failing('hosts-list', 'plan-03-hosts')];
+  const regs = regressions(results, { scenes: { 'hosts-list': { status: 'pass', diffPixels: 0, failCount: 0 } } });
+  assert.equal(regs.length, 1);
+  assert.equal(exitCode({ results, regressions: regs, reportOnly: true }), 1);
+});
+
+test('a fixed shared frame that splits the content inside it into more, smaller clusters is not a regression', () => {
+  const results = [{ ...failing('keygen', 'plan-04-keys-known-forwards'), failCount: 329, diffPixels: 81551 }];
+  const regs = regressions(results, { scenes: { keygen: { status: 'fail', diffPixels: 106177, failCount: 305 } } });
+  assert.deepEqual(regs, []);
+});
+
+test('more differing pixels than the baseline is a regression, however few the failures', () => {
+  const results = [{ ...failing('files-menu', 'plan-05-files'), failCount: 35, diffPixels: 13576 }];
+  const regs = regressions(results, { scenes: { 'files-menu': { status: 'fail', diffPixels: 13352, failCount: 77 } } });
+  assert.equal(regs.length, 1);
+  assert.match(regs[0], /differing px/);
+});
+
+test('a motion scene is worse when more cells differ over its frames', () => {
+  const motion = (cells) => ({ ...failing('motion-menu', 'plan-01-foundation'), kind: 'motion', diffPixels: 0, diffCells: cells });
+  const base = { scenes: { 'motion-menu': { status: 'fail', diffPixels: 0, failCount: 10, diffCells: 2000 } } };
+  assert.deepEqual(regressions([motion(1500)], base), []);
+  assert.equal(regressions([motion(2400)], base).length, 1);
+});
+
+test('a scene its owner lists as blocked is not counted as a regression', () => {
+  const req = parseRequests('## plan-05-files\nblocked:\n- files-menu — waits on the harness anchor\n');
+  const results = applyRequests([{ ...failing('files-menu', 'plan-05-files'), diffPixels: 20000 }], req);
+  const regs = regressions(results, { scenes: { 'files-menu': { status: 'pass', diffPixels: 0, failCount: 0 } } });
+  assert.deepEqual(regs, []);
+  assert.equal(exitCode({ results, regressions: regs, reportOnly: true }), 0);
+});
+
+test('the inventory check finds missing sections, missing scene rows and citations past the end of a file', () => {
+  const root = tmpdir();
+  fs.writeFileSync(path.join(root, 'a.slint'), 'one\ntwo\nthree\n');
+  const inv = path.join(root, 'inventory.md');
+  const good = `## Root-cause groups\n\n## Token table\n\n## Manual motion checks\n\n## Per-screen rows\n| Scene | Cause |\n|---|---|\n| \`hosts-list\` | a.slint:2 |\n`;
+  const manifest = { scenes: [{ name: 'hosts-list' }] };
+  fs.writeFileSync(inv, good);
+  assert.deepEqual(checkInventory(inv, manifest, root), []);
+  fs.writeFileSync(inv, good.replace('## Token table\n', '').replace('a.slint:2', 'a.slint:9 and b.rs:1'));
+  const problems = checkInventory(inv, { scenes: [{ name: 'hosts-list' }, { name: 'keychain' }] }, root);
+  assert.ok(problems.some((p) => /Token table/.test(p)));
+  assert.ok(problems.some((p) => /keychain/.test(p)));
+  assert.ok(problems.some((p) => /a\.slint:9 .*past the end/.test(p)));
+  assert.ok(problems.some((p) => /b\.rs:1 names a missing file/.test(p)));
+});
