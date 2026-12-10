@@ -23,6 +23,12 @@ export component MenuItemRow inherits Rectangle {
     lm := Text { visible: false; text: root.context ? r.label : ""; font-size: 13.5px; }
     nm := Text { visible: false; text: root.context ? r.note : ""; font-size: 12px; }
     km := Text { visible: false; text: root.context ? r.kbd : ""; font-size: 11px; }
+    // The board's widths of the fixed key-cap labels (11 px). Slint measures them up to a pixel wider, which puts a
+    // cap's left edge a pixel out; any other label (a file's mode) keeps Slint's measure (-1 here).
+    pure function board-key-w(k: string) -> length {
+        return k == "Enter" ? 25.094px : k == "F2" ? 11.313px : k == "Del" ? 16.141px : k == "Ctrl+W" ? 34.828px
+            : k == "Ctrl+Shift+C" ? 60.797px : -1px;
+    }
     if r.sep: Rectangle { x: 6px; width: parent.width - 12px; y: 4px; height: 1px; background: Theme.menu-rule; }
     if r.head: Text { x: 10px; y: 6px; text: r.label; color: Theme.dim; font-size: 11.5px; font-weight: 600; }
     if context && !r.sep && !r.head: crow := Rectangle {
@@ -44,18 +50,25 @@ export component MenuItemRow inherits Rectangle {
                     tint: r.danger ? Theme.danger : r.tint != transparent ? r.tint : Theme.muted;
                 }
             }
-            Text {
+            // The label and the note sit 1 px higher in the browser's 32 px row than Slint centres them.
+            Rectangle {
                 horizontal-stretch: 1;
-                text: r.label;
-                color: r.danger ? Theme.danger : Theme.menu-text;
-                font-size: 13.5px;
-                vertical-alignment: center;
-                overflow: elide;
+                Text {
+                    y: -1px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: r.label;
+                    color: r.danger ? Theme.danger : Theme.menu-text;
+                    font-size: 13.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
             if r.note != "": Rectangle {
                 width: min(16px + nm.preferred-width, 170px);
                 Text {
                     x: 16px;
+                    y: -1px;
                     width: parent.width - 16px;
                     height: parent.height;
                     text: r.note;
@@ -66,13 +79,17 @@ export component MenuItemRow inherits Rectangle {
                 }
             }
             // Key cap, 12 px after what comes before it: 11 px text, 3 / 6 px padding; on whole pixels as the browser snaps
-            // it: its right end on the window's pixel grid and its top rounded; its width rounded down, as Slint measures the
-            // text a little wider than the browser.
+            // it: its right end on the window's pixel grid and its top rounded; a fixed label's left end rounded from the
+            // board's text width, any other's width rounded down, as Slint measures the text a little wider than the browser.
             if r.kbd != "": kb := Rectangle {
                 width: 12px + km.preferred-width + 12px;
                 Rectangle {
-                    width: floor((km.preferred-width + 12px) / 1phx) * 1phx;
-                    x: round((kb.absolute-position.x + kb.width) / 1phx) * 1phx - kb.absolute-position.x - self.width;
+                    property <length> board-w: root.board-key-w(r.kbd);
+                    property <length> end: round((kb.absolute-position.x + kb.width) / 1phx) * 1phx;
+                    width: self.board-w >= 0px
+                        ? self.end - round((kb.absolute-position.x + kb.width - self.board-w - 12px) / 1phx) * 1phx
+                        : floor((km.preferred-width + 12px) / 1phx) * 1phx;
+                    x: self.end - kb.absolute-position.x - self.width;
                     y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
                     height: 17px;
                     border-radius: Theme.radius-kbd;
@@ -86,11 +103,12 @@ export component MenuItemRow inherits Rectangle {
                     }
                 }
             }
-            // Submenu arrow or tick, in a 16 px column 6 px after what comes before it.
+            // Submenu arrow or tick, in a 16 px column 6 px after what comes before it; a half-pixel centre across rounds
+            // down, where the browser draws the 13 px arrow.
             if r.submenu || r.check: Rectangle {
                 width: 22px;
                 Icon {
-                    x: 6px + (16px - self.width) / 2;
+                    x: 6px + floor((16px - self.width) / 2 / 1px) * 1px;
                     y: (parent.height - self.height) / 2;
                     source: r.submenu ? Icons.chevron-right : Icons.check;
                     width: r.submenu ? 13px : 14px;
@@ -152,7 +170,8 @@ export component PopHost inherits Rectangle {
     property <float> fade: Ov.pop-open ? root.enter : 1 - root.leave;
     property <length> lift: Ov.pop-open ? (root.enter - 1) * 4px : -2px * root.leave;
     property <float> scale: Ov.pop-open ? 0.98 + 0.02 * root.enter : 1 - 0.01 * root.leave;
-    property <length> bw: Ov.pop-context ? root.context-w : Ov.pop-w;
+    // A context menu whose rows are all fixed text takes the board's width from Rust (Ov.pop-w); any other measures it.
+    property <length> bw: Ov.pop-context ? (Ov.pop-w > 0px ? Ov.pop-w : root.context-w) : Ov.pop-w;
     property <length> bh: col.preferred-height;
     // A context menu is as wide as its longest row, within these bounds, on whole pixels: Slint measures the text a
     // little wider than the browser, which draws the menu at the whole pixel below.
@@ -215,7 +234,9 @@ export component PopHost inherits Rectangle {
             Ov.sub-cur = -1;
         }
     }
-    // The deep shadow (0 14 36) on the outer card, the near one (0 2 6) on the inner.
+    // Both shadows lie under one fill, as CSS paints a box's shadows: the near one (0 2 6), the deep one (0 14 36) over
+    // it. Each is cast by a copy 1 px inside the card, grown back by a 1 px spread, so the copies' fills stay under the
+    // card's opaque middle and never darken its anti-aliased edge.
     box := Rectangle {
         width: bw;
         height: bh;
@@ -228,19 +249,35 @@ export component PopHost inherits Rectangle {
             x: Ov.pop-context && root.at.x < Ov.pop-x ? self.width : 0px,
             y: Ov.pop-context && root.at.y < Ov.pop-y ? self.height : 0px,
         };
-        background: Theme.fly-bg;
-        border-radius: Theme.radius-menu;
-        drop-shadow-blur: 36px;
-        drop-shadow-color: Theme.menu-shadow;
-        drop-shadow-offset-y: 14px;
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-menu - 1px;
+            background: Theme.fly-bg;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: Theme.shadow-near;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-spread: 1px;
+        }
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-menu - 1px;
+            background: Theme.fly-bg;
+            drop-shadow-blur: 36px;
+            drop-shadow-color: Theme.menu-shadow;
+            drop-shadow-offset-y: 14px;
+            drop-shadow-spread: 1px;
+        }
         Rectangle {
             background: Theme.fly-bg;
             border-radius: Theme.radius-menu;
             border-width: 1px;
             border-color: Theme.fly-border;
-            drop-shadow-blur: 6px;
-            drop-shadow-color: Theme.shadow-near;
-            drop-shadow-offset-y: 2px;
         }
         TouchArea { }
         col := VerticalLayout {
@@ -296,19 +333,36 @@ export component PopHost inherits Rectangle {
         opacity: Ov.pop-open ? root.sub-enter : root.fade;
         transform-scale: Ov.pop-open ? 0.98 + 0.02 * root.sub-enter : root.scale;
         transform-origin: { x: self.place.x < box.x ? self.width : 0px, y: 0px };
-        background: Theme.fly-bg;
-        border-radius: Theme.radius-menu;
-        drop-shadow-blur: 36px;
-        drop-shadow-color: Theme.menu-shadow;
-        drop-shadow-offset-y: 14px;
+        // Shadows under one fill, as the parent menu's.
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-menu - 1px;
+            background: Theme.fly-bg;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: Theme.shadow-near;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-spread: 1px;
+        }
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-menu - 1px;
+            background: Theme.fly-bg;
+            drop-shadow-blur: 36px;
+            drop-shadow-color: Theme.menu-shadow;
+            drop-shadow-offset-y: 14px;
+            drop-shadow-spread: 1px;
+        }
         Rectangle {
             background: Theme.fly-bg;
             border-radius: Theme.radius-menu;
             border-width: 1px;
             border-color: Theme.fly-border;
-            drop-shadow-blur: 6px;
-            drop-shadow-color: Theme.shadow-near;
-            drop-shadow-offset-y: 2px;
         }
         TouchArea {
             changed has-hover => {
@@ -353,6 +407,18 @@ export component SelectHost inherits Rectangle {
     property <length> search-h: Ov.sel-search ? 30px + 4px : 0px;
     property <length> list-h: min(260px, Ov.sel-options.length * step);
     property <length> box-h: 10px + root.search-h + max(row-h, list-h);
+    // As wide as the trigger, or as its longest option where that is wider (the board's `max(offsetWidth, trigger)`):
+    // the border and padding, the tick column, the label, 10 px; rounded down, as Slint measures the text a little wider.
+    property <length> box-w: max(Ov.sel-w, floor((5px + 10px + 16px + 10px + labels.preferred-width + 10px + 5px) / 1phx) * 1phx);
+    // Placed explicitly, so its sizes stay out of the host's own (and so the window's).
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        visible: false;
+        labels := VerticalLayout {
+            for r in Ov.sel-options: Text { text: r.label; font-size: 13.5px; }
+        }
+    }
     property <length> below: Ov.sel-y + Ov.sel-h + 4px;
     property <bool> up: below + box-h > root.height - 8px && Ov.sel-y - 4px - box-h > root.height - (below + box-h);
     // The search field kept the focus after a click into it; hidden, it would go on swallowing every key (the app's
@@ -379,33 +445,64 @@ export component SelectHost inherits Rectangle {
     }
     // Read whole (no short cut), so both progress values are current before the next change starts from them.
     visible: max(root.enter, 1 - root.leave) > 0.001;
-    if Ov.sel-open: TouchArea {
-        pointer-event(e) => {
-            if e.kind == PointerEventKind.down { Ov.sel-open = false; }
+    // A press anywhere but on the list closes it. The trigger is left out: the pointer resting on it keeps its hover
+    // under the open list, as the board's does, and a press there goes to the trigger itself.
+    if Ov.sel-open: Rectangle {
+        x: 0px;
+        y: 0px;
+        for band in [
+            { x: 0px, y: 0px, w: root.width, h: Ov.sel-y },
+            { x: 0px, y: Ov.sel-y + Ov.sel-h, w: root.width, h: root.height - Ov.sel-y - Ov.sel-h },
+            { x: 0px, y: Ov.sel-y, w: Ov.sel-x, h: Ov.sel-h },
+            { x: Ov.sel-x + Ov.sel-w, y: Ov.sel-y, w: root.width - Ov.sel-x - Ov.sel-w, h: Ov.sel-h },
+        ]: TouchArea {
+            x: band.x;
+            y: band.y;
+            width: max(0px, band.w);
+            height: max(0px, band.h);
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down { Ov.sel-open = false; }
+            }
         }
     }
-    // The deep shadow (0 14 36) on the outer card, the near one (0 2 6) on the inner.
+    // Both shadows under one fill, as the menus' (PopHost).
     box := Rectangle {
-        width: Ov.sel-w;
+        width: root.box-w;
         height: root.box-h;
         x: clamp(Ov.sel-x, 8px, root.width - self.width - 8px);
         y: (root.up ? Ov.sel-y - 4px - self.height : root.below) + (Ov.sel-open ? (root.enter - 1) * 4px : -2px * root.leave);
         opacity: root.p;
         transform-scale: Ov.sel-open ? 0.98 + 0.02 * root.enter : 1 - 0.01 * root.leave;
         transform-origin: { x: 0px, y: root.up ? self.height : 0px };
-        background: Theme.fly-bg;
-        border-radius: Theme.radius-menu;
-        drop-shadow-blur: 36px;
-        drop-shadow-color: Theme.menu-shadow;
-        drop-shadow-offset-y: 14px;
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-menu - 1px;
+            background: Theme.fly-bg;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: Theme.shadow-near;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-spread: 1px;
+        }
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-menu - 1px;
+            background: Theme.fly-bg;
+            drop-shadow-blur: 36px;
+            drop-shadow-color: Theme.menu-shadow;
+            drop-shadow-offset-y: 14px;
+            drop-shadow-spread: 1px;
+        }
         Rectangle {
             background: Theme.fly-bg;
             border-radius: Theme.radius-menu;
             border-width: 1px;
             border-color: Theme.fly-border;
-            drop-shadow-blur: 6px;
-            drop-shadow-color: Theme.shadow-near;
-            drop-shadow-offset-y: 2px;
         }
         TouchArea { }
         VerticalLayout {
@@ -455,7 +552,8 @@ export component SelectHost inherits Rectangle {
                     Rectangle {
                         border-radius: 5px;
                         background: ta.has-hover || Ov.sel-kc == i ? Theme.menu-hover : transparent;
-                        if r.check: Icon { x: 10px + 1px; y: (parent.height - self.height) / 2; source: Icons.check; width: 14px; height: 14px; tint: Theme.accent; }
+                        // The board's select tick takes the menu icons' muted colour, 10 px in.
+                        if r.check: Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.check; width: 14px; height: 14px; tint: Theme.muted; }
                         Text {
                             x: 10px + 16px + 10px;
                             width: parent.width - self.x - 10px;
@@ -645,8 +743,9 @@ component ToastCard inherits Rectangle {
     animate enter { duration: Theme.d-page; easing: Ease.out; }
     property <float> leave: root.leaving ? 1.0 : 0.0;
     animate leave { duration: Theme.d-overlay; easing: Ease.css; }
-    // Content-sized: the border, 14 px, the icon, the text, then 16 px (or the action button and 8 px).
-    width: min(560px, row.preferred-width);
+    // Content-sized: the border, 14 px, the icon, the text, then 16 px (or the action button and 8 px); rounded down to a
+    // whole pixel, as Slint measures the text a little wider than the browser, which draws the toast at the pixel below.
+    width: min(560px, floor(row.preferred-width / 1phx) * 1phx);
     height: 42px;
     // Stacking: slot 0 is the newest, at the bottom right, 22 px in from both edges; 8 px between toasts.
     x: host-w - self.width - 22px;
@@ -697,7 +796,8 @@ component ToastCard inherits Rectangle {
             Text { text: root.text; color: Theme.text-body; font-size: 13px; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
             if root.action != "": Rectangle {
                 width: ab.width + 6px;
-                ab := Btn { x: 6px; y: (parent.height - self.height) / 2; small: true; kind: 4; label: root.action; clicked => { Ov.toast-action(root.tid); } }
+                // "Undo", the one action a toast offers, at the board's width (Slint measures the label a little wider).
+                ab := Btn { x: 6px; y: (parent.height - self.height) / 2; width: root.action == "Undo" ? 55px : self.preferred-width; small: true; kind: 4; label: root.action; clicked => { Ov.toast-action(root.tid); } }
             }
         }
     }
