@@ -27,6 +27,10 @@ keyring.
   -BeforeFire  comma-separated ms out of -Frames (a leg's 0 % frame): grabbed $BeforeFireMs wall ms before their time,
                while the app is idle; a grab at the fire is served on the app's UI thread behind the transition's
                first frame and returns a frame 64-73 ms after the fire
+  -FrameSource where a motion page's frames come from: printwindow (the script grabs the window at each frame's time)
+               or snapshot (the app renders each frame itself at its time, ALTOR_MOTION_SNAPSHOTS, and the script
+               saves them; a grab is served on the app's UI thread behind the frame it is drawing, a rendered frame
+               is not); snapshot needs -ClientOnly, the part the app renders
   -Exe         the altor-shell.exe to run
   -Tries       captures of a page whose window lost the foreground while it settled or was grabbed are taken again,
                this many times in all; the last one stands (its output line says "inactive")
@@ -50,6 +54,8 @@ param(
     [string]$Frames = '',
     [double]$MotionScale = 1,
     [string]$BeforeFire = '',
+    [ValidateSet('printwindow', 'snapshot')]
+    [string]$FrameSource = 'printwindow',
     [string]$Exe = '',
     [int]$Tries = 3
 )
@@ -78,6 +84,23 @@ public class W {
   public struct POINT { public int X, Y; }
 }
 "@
+Add-Type -ReferencedAssemblies System.Drawing @"
+using System; using System.Drawing; using System.Drawing.Imaging; using System.Runtime.InteropServices;
+public static class Frame {
+  // The app's RGBA rows (ALTOR_MOTION_SNAPSHOTS) as a PNG.
+  public static void SavePng(string raw, int w, int h, string png) {
+    byte[] b = System.IO.File.ReadAllBytes(raw);
+    if (b.Length != w * h * 4) throw new Exception(raw + " holds " + b.Length + " bytes, not " + w + "x" + h + " RGBA");
+    for (int i = 0; i < b.Length; i += 4) { byte r = b[i]; b[i] = b[i + 2]; b[i + 2] = r; }
+    using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb)) {
+      BitmapData d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+      for (int y = 0; y < h; y++) Marshal.Copy(b, y * w * 4, d.Scan0 + y * d.Stride, w * 4);
+      bmp.UnlockBits(d);
+      bmp.Save(png, ImageFormat.Png);
+    }
+  }
+}
+"@
 [void][W]::SetProcessDpiAwarenessContext([IntPtr](-4))
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -96,6 +119,8 @@ $freshPages = @($manifest.scenes | Where-Object { $_.fresh } | ForEach-Object { 
 $frameList = @(& $split $Frames | ForEach-Object { [int]$_ })
 $beforeList = @(& $split $BeforeFire | ForEach-Object { [int]$_ })
 $BeforeFireMs = 150
+$snapshot = $FrameSource -eq 'snapshot' -and $frameList.Count -gt 0
+if ($snapshot -and -not $ClientOnly) { Write-Error '-FrameSource snapshot needs -ClientOnly: the app renders its client area only'; exit 1 }
 $pointerEnv = (& $split $Pointer) -join ','
 $FrameLateMs = 80
 
@@ -167,8 +192,9 @@ function Save($bmp, $crop, [string]$png) {
     $part.Dispose(); $bmp.Dispose()
 }
 
-# Takes the frames of a motion page from the time the harness wrote into $mark, and returns their bitmaps.
-function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label) {
+# Takes the frames of a motion page from the time the harness wrote into $mark, and returns their bitmaps; with $snaps,
+# the frames the app rendered into that directory at their times instead (their RGBA files).
+function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label, [string]$snaps = '') {
     $deadline = (NowMs) + 60000
     while (-not (Test-Path $mark)) {
         if ($p.HasExited) { throw "app exited with code $($p.ExitCode) before its transition fired" }
@@ -181,6 +207,21 @@ function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label) {
     foreach ($ms in $frameList) {
         $due = $fireAt + [long][math]::Round($ms * $MotionScale)
         if ($beforeList -contains $ms) { $due -= $BeforeFireMs }
+        if ($snaps) {
+            $txt = Join-Path $snaps "f$ms.txt"
+            while (-not (Test-Path $txt)) {
+                if ($p.HasExited) { throw "app exited with code $($p.ExitCode) before it rendered $label f$ms" }
+                if ((NowMs) -gt $due + 30000) { throw "the app rendered no $label f$ms within 30 s of its time" }
+                Watch $p.Id
+                Start-Sleep -Milliseconds 20
+            }
+            # "<width> <height> late <ms> render <ms>": how late the app began rendering the frame, how long it took.
+            $f = (Get-Content -Raw -Path $txt).Trim() -split ' '
+            if ([int]$f[0] -ne $crop.W -or [int]$f[1] -ne $crop.H) { throw "$label f$ms rendered $($f[0])x$($f[1]), the client area is $($crop.W)x$($crop.H)" }
+            if ([int]$f[3] -gt $FrameLateMs) { throw "frame late: $label f$ms rendered $($f[3]) ms after its time" }
+            $shots += , @($ms, (Join-Path $snaps "f$ms.rgba"), [int]$f[3], [int]$f[5])
+            continue
+        }
         $left = $due - (NowMs)
         if ($left -gt 20) { Start-Sleep -Milliseconds ($left - 15) }
         while ((NowMs) -lt $due) { }
@@ -215,6 +256,16 @@ function Capture([string]$page, [string]$theme, [string]$png) {
     if ($pointerEnv) { $psi.EnvironmentVariables['ALTOR_POINTER'] = $pointerEnv }
     if ($MotionScale -ne 1) { $psi.EnvironmentVariables['ALTOR_MOTION_SCALE'] = [string]$MotionScale }
     if ($frameList.Count) { $psi.EnvironmentVariables['ALTOR_MOTION_MARK'] = $mark }
+    $snaps = ''
+    if ($snapshot) {
+        # Each frame at the time the grab would take it: its ms slowed, a 0 % frame of -BeforeFire that much earlier.
+        $snaps = Join-Path $data 'motion-frames'
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $snaps
+        New-Item -ItemType Directory -Force -Path $snaps | Out-Null
+        $frameAt = $frameList | ForEach-Object { "${_}:$([long][math]::Round($_ * $MotionScale) - $(if ($beforeList -contains $_) { $BeforeFireMs } else { 0 }))" }
+        $psi.EnvironmentVariables['ALTOR_MOTION_SNAPSHOTS'] = $snaps
+        $psi.EnvironmentVariables['ALTOR_MOTION_SNAPSHOT_AT'] = $frameAt -join ','
+    }
     $p = [System.Diagnostics.Process]::Start($psi)
     try {
         if ($null -ne $X -and $null -ne $Y) {
@@ -286,13 +337,18 @@ function Capture([string]$page, [string]$theme, [string]$png) {
             # Before the fire, should the window have lost the foreground (or been replaced) since it showed.
             [void](Raise $h)
             # Frames are grabbed first and encoded afterwards, so encoding never delays the next frame.
-            $shots = GrabFrames $p $h $crop $mark "$page-$theme"
+            $shots = GrabFrames $p $h $crop $mark "$page-$theme" $snaps
             $where += " $(& $active)"
             foreach ($s in $shots) {
                 $file = $png -replace '\.png$', "-f$($s[0]).png"
-                Save $s[1] $crop $file
                 $early = if ($beforeList -contains $s[0]) { " ($BeforeFireMs ms before the fire)" } else { '' }
-                "$file $($crop.W)x$($crop.H) $where late $($s[2]) ms grab $($s[3]) ms$early"
+                if ($snaps) {
+                    [Frame]::SavePng($s[1], $crop.W, $crop.H, $file)
+                    "$file $($crop.W)x$($crop.H) $where late $($s[2]) ms render $($s[3]) ms$early (rendered by the app)"
+                } else {
+                    Save $s[1] $crop $file
+                    "$file $($crop.W)x$($crop.H) $where late $($s[2]) ms grab $($s[3]) ms$early"
+                }
             }
         } else {
             # A window that lost the foreground while it settled is raised again and given time to draw its focus.

@@ -270,13 +270,15 @@ export function zeroBeforeFireMs(scene) {
 
 /** capture-harness.ps1 arguments for one scene: its page in the dark theme, the client area, the scene's pointer, and
  * for a motion scene every frame's mockup ms with the app slowed as much as the mockup (and the 0 % frames to grab
- * before their leg fires). */
+ * before their leg fires), each frame rendered by the app itself at its time: a PrintWindow grab is served on the app's
+ * UI thread behind the frame it is drawing and returned a frame up to tens of ms late, the app's own render of a
+ * settled page is pixel for pixel the grab's. */
 export function captureArgs(scene, { dataRoot, out }) {
   const args = ['-Pages', scene.page, '-Themes', 'dark', '-ClientOnly', '-DataRoot', dataRoot, '-Out', out];
   if (scene.pointer) args.push('-Pointer', [scene.pointer.x, scene.pointer.y, ...(scene.pointer.down ? ['down'] : [])].join(','));
   if (scene.kind === 'motion') {
     const ms = [...new Set(motionFrames(scene).flatMap((l) => l.frames.map((f) => f.ms)))];
-    args.push('-Frames', ms.join(','), '-MotionScale', String(SLOW));
+    args.push('-Frames', ms.join(','), '-MotionScale', String(SLOW), '-FrameSource', 'snapshot');
     const early = zeroBeforeFireMs(scene);
     if (early.length) args.push('-BeforeFire', early.join(','));
   }
