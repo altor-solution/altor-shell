@@ -126,8 +126,10 @@ component TitleSyncPill inherits Rectangle {
                     tint: !Prefs.sync-on ? Theme.muted : Prefs.sync-tone == Tone.neutral ? Theme.ok : ToneColor.ink(Prefs.sync-tone);
                 }
             }
-            Text {
-                text: Prefs.sync-on ? Prefs.sync-label : "Local only";
+            // A new Text for every label: Slint 1.19 keeps a Text's measured width from the first text it showed when
+            // a bound text changes, which left the pill as wide as "Local only" once it read "Synced".
+            for label in [Prefs.sync-on ? Prefs.sync-label : "Local only"]: Text {
+                text: label;
                 color: ta.has-hover ? Theme.bucket : Theme.muted;
                 animate color { duration: Theme.d-hover; easing: Ease.css; }
                 font-size: Theme.font-sm;
@@ -281,6 +283,8 @@ export component TitleBar inherits Rectangle {
             visible: root.tools-visible;
             width: root.tools-visible ? 340px : 0px;
             search-box := TouchArea {
+                // On a whole pixel, where Chrome paints the board's centred box (a tie goes left).
+                x: ceil((parent.absolute-position.x - 0.5px) / 1px) * 1px - parent.absolute-position.x;
                 y: (parent.height - self.height) / 2;
                 height: 30px;
                 mouse-cursor: text;

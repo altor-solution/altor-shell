@@ -183,7 +183,7 @@ pub struct TerminalTheme {
 }
 
 pub const TERMINAL_THEMES: [TerminalTheme; 3] = [
-    TerminalTheme { name: "Altor Dark", background: Rgba::rgb(0x181c22), foreground: Rgba::rgb(0xd4d4d4), selection: Rgba::rgb(0x264f78) },
+    TerminalTheme { name: "Altor Dark", background: Rgba::rgb(0x181c22), foreground: Rgba::rgb(0xd7dae0), selection: Rgba::rgb(0x264f78) },
     TerminalTheme { name: "Altor Light", background: Rgba::rgb(0xffffff), foreground: Rgba::rgb(0x1b1b1b), selection: Rgba::rgb(0xadd6ff) },
     TerminalTheme { name: "Solarized Dark", background: Rgba::rgb(0x002b36), foreground: Rgba::rgb(0x93a1a1), selection: Rgba::rgb(0x073642) },
 ];
