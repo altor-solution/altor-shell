@@ -109,7 +109,7 @@ const MENU_RULE_AT: (f32, f32) = (600.0, 206.0);
 /// Where the boards' drag of raspberry ends: the middle of Production's row in the group column, and of its heading
 /// in the list, measured on the board with its groups in the app's order (Home lab, then Production).
 const DROP_ON_COLUMN: (f32, f32) = (365.0, 203.0);
-const DROP_ON_HEADING: (f32, f32) = (579.0, 368.0);
+const DROP_ON_HEADING: (f32, f32) = (578.0, 367.0);
 /// The boards' durations (ms) of the first leg of the two-leg motion pages.
 const MENU_IN_MS: u64 = 160;
 const DIALOG_IN_MS: u64 = 260;
@@ -141,7 +141,7 @@ const BOARD_FONTS: [&str; 4] = ["JetBrains Mono (bundled)", "Cascadia Mono", "Co
 const BOARD_FONT: &str = "JetBrains Mono (bundled)";
 /// Where the boards open a server row's context menu, and the folders menu of the server's "srv" crumb (4 px under its
 /// ›, where the crumb asks for it).
-const FILES_MENU_AT: (f32, f32) = (1138.0, 351.0);
+const FILES_MENU_AT: (f32, f32) = (1138.0, 415.0);
 const CRUMB_MENU_AT: (f32, f32) = (1011.0, 133.0);
 /// More of the boards' first-leg durations (ms): the transfers list, the terminal / files swap, a colour scheme pick.
 const QUEUE_MS: u64 = 340;
