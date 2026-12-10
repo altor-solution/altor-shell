@@ -1,7 +1,8 @@
 <#
 Captures the debug build's screenshot-harness pages (see src/screenshot_harness.rs) as PNGs, one per page and theme,
 so they can be compared with the design boards. Windows only: it grabs the app's own window with PrintWindow (no
-desktop capture, no synthetic input).
+desktop capture). The window is made the foreground one as soon as it shows (a released Alt key is the only synthetic
+input, sent when Windows refuses the switch otherwise), so it has keyboard focus as the board's page has.
 
 Runs the already built altor-shell.exe (cargo build first): -Exe, else debug\altor-shell.exe under $env:CARGO_TARGET_DIR
 when that is set (where cargo builds then), else target\debug of this checkout. Every launch sets ALTOR_DATA_DIR to a scratch
@@ -27,6 +28,8 @@ keyring.
                while the app is idle; a grab at the fire is served on the app's UI thread behind the transition's
                first frame and returns a frame 64-73 ms after the fire
   -Exe         the altor-shell.exe to run
+  -Tries       captures of a page whose window lost the foreground while it settled or was grabbed are taken again,
+               this many times in all; the last one stands (its output line says "inactive")
 
 A page that a scene of scripts/visual-gate.scenes.json marks "fresh" launches as a first run: with ALTOR_NO_SEED=1
 (no demo vault) from its own data directory (fresh-<theme>), emptied before every launch.
@@ -47,7 +50,8 @@ param(
     [string]$Frames = '',
     [double]$MotionScale = 1,
     [string]$BeforeFire = '',
-    [string]$Exe = ''
+    [string]$Exe = '',
+    [int]$Tries = 3
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -63,6 +67,13 @@ public class W {
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll", EntryPoint = "GetWindowThreadProcessId")] public static extern uint WindowProcess(IntPtr h, out uint pid);
   public struct RECT { public int L, T, R, B; }
   public struct POINT { public int X, Y; }
 }
@@ -94,6 +105,39 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $dataBase = if ($DataRoot) { $DataRoot } else { $root }
 
 function NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+
+# Makes the app's window the foreground one, so it has keyboard focus as the board's page always has (focus rings,
+# focused fields). Windows lets a process take the foreground only while it shares the foreground thread's input, or
+# when it sent the last input event: first with the input attached, then once more after a released Alt key.
+function Raise([IntPtr]$h) {
+    foreach ($alt in @($false, $true)) {
+        if ([W]::GetForegroundWindow() -eq $h) { Write-Host "foreground: $(if ($alt) { 'attached' } else { 'already' })"; return $true }
+        $fg = [W]::GetForegroundWindow()
+        $them = if ($fg -ne [IntPtr]::Zero) { [W]::GetWindowThreadProcessId($fg, [IntPtr]::Zero) } else { 0 }
+        $me = [W]::GetCurrentThreadId()
+        if ($alt) {
+            [W]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [W]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+            # Let the old foreground window take the key before the switch, so the app never hears it.
+            Start-Sleep -Milliseconds 50
+        }
+        $attached = $them -and $them -ne $me -and [W]::AttachThreadInput($me, $them, $true)
+        [void][W]::BringWindowToTop($h)
+        [void][W]::SetForegroundWindow($h)
+        if ($attached) { [void][W]::AttachThreadInput($me, $them, $false) }
+        Start-Sleep -Milliseconds 100
+    }
+    $ok = [W]::GetForegroundWindow() -eq $h
+    Write-Host "foreground: $(if ($ok) { 'after Alt' } else { 'refused' })"
+    $ok
+}
+
+# Notes in $script:lost when the foreground window is not the app's (process $id): a window that lost the foreground
+# once has lost its keyboard focus once, and a field that ends its edit on focus loss (the Files address) stays ended.
+function Watch([int]$id) {
+    $owner = 0
+    [void][W]::WindowProcess([W]::GetForegroundWindow(), [ref]$owner)
+    if ($owner -ne $id) { $script:lost = $true }
+}
 
 # The part of the window to keep, as an offset into the PrintWindow bitmap and a size.
 function CropOf([IntPtr]$h) {
@@ -129,6 +173,7 @@ function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label) {
     while (-not (Test-Path $mark)) {
         if ($p.HasExited) { throw "app exited with code $($p.ExitCode) before its transition fired" }
         if ((NowMs) -gt $deadline) { throw 'no motion marker within 60 s (is this a motion page?)' }
+        Watch $p.Id
         Start-Sleep -Milliseconds 20
     }
     $fireAt = [long](Get-Content -Raw -Path $mark).Trim()
@@ -144,6 +189,7 @@ function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label) {
         $bmp = Grab $h $crop.Window
         # How late the grab began and how long PrintWindow took, both wall ms: written into the capture output.
         $shots += , @($ms, $bmp, $late, ((NowMs) - $due - $late))
+        Watch $p.Id
     }
     , $shots
 }
@@ -158,7 +204,8 @@ function Capture([string]$page, [string]$theme, [string]$png) {
     if ($theme -eq 'light') { Set-Content -Path (Join-Path $data 'settings.json') -Value '{"app_theme":"light"}' -Encoding ascii }
     $mark = Join-Path $data 'motion-mark'
     Remove-Item -Force -ErrorAction SilentlyContinue $mark
-    $psi = New-Object System.Diagnostics.ProcessStartInfo $exe
+    $script:lost = $false
+    $psi =New-Object System.Diagnostics.ProcessStartInfo $exe
     $psi.WorkingDirectory = $repo
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables['ALTOR_DATA_DIR'] = $data
@@ -189,7 +236,24 @@ function Capture([string]$page, [string]$theme, [string]$png) {
                 }
             }
         }
-        if (-not $frameList.Count) { Start-Sleep -Seconds $Wait }
+        # Foreground as soon as the window shows, long before the page settles or its transition fires, so whatever
+        # activation changes has ended by the grab. The app first shows a 16x16 window with no client area: raising
+        # that one would keep it ahead of the real window, so only a window with a client area is raised.
+        for ($i = 0; $i -lt 200; $i++) {
+            $p.Refresh()
+            $eh = $p.MainWindowHandle
+            if ($eh -ne [IntPtr]::Zero -and [W]::IsWindowVisible($eh)) {
+                $ec = New-Object W+RECT
+                [void][W]::GetClientRect($eh, [ref]$ec)
+                if ($ec.R -gt $ec.L -and $ec.B -gt $ec.T) { [void](Raise $eh); break }
+            }
+            if ($p.HasExited) { break }
+            Start-Sleep -Milliseconds 50
+        }
+        if (-not $frameList.Count) {
+            $settled = (NowMs) + $Wait * 1000
+            while ((NowMs) -lt $settled) { Watch $p.Id; Start-Sleep -Milliseconds 100 }
+        }
         $p.Refresh()
         for ($i = 0; $i -lt 10 -and $p.MainWindowHandle -eq [IntPtr]::Zero; $i++) {
             if ($p.HasExited) { break }
@@ -215,10 +279,12 @@ function Capture([string]$page, [string]$theme, [string]$png) {
         }
         if ($crop.W -le 0 -or $crop.H -le 0) { throw "window client area still $($crop.W)x$($crop.H) after 5 s" }
         $where = "at $($crop.Window.L),$($crop.Window.T) dpi $([W]::GetDpiForWindow($h))"
-        # Whether the window was the foreground one when grabbed: an inactive window has no keyboard focus, so focus
-        # rings and focused fields differ from an active one's.
-        $active = { if ([W]::GetForegroundWindow() -eq $h) { 'active' } else { 'inactive' } }
+        # Whether the window was the foreground one when grabbed, and stayed so since it was raised: an inactive window
+        # has no keyboard focus, so focus rings and focused fields differ from an active one's.
+        $active = { if ([W]::GetForegroundWindow() -eq $h -and -not $script:lost) { 'active' } else { 'inactive' } }
         if ($frameList.Count) {
+            # Before the fire, should the window have lost the foreground (or been replaced) since it showed.
+            [void](Raise $h)
             # Frames are grabbed first and encoded afterwards, so encoding never delays the next frame.
             $shots = GrabFrames $p $h $crop $mark "$page-$theme"
             $where += " $(& $active)"
@@ -229,6 +295,8 @@ function Capture([string]$page, [string]$theme, [string]$png) {
                 "$file $($crop.W)x$($crop.H) $where late $($s[2]) ms grab $($s[3]) ms$early"
             }
         } else {
+            # A window that lost the foreground while it settled is raised again and given time to draw its focus.
+            if ([W]::GetForegroundWindow() -ne $h -and (Raise $h)) { Start-Sleep -Milliseconds 1000; $where += ' raised again' }
             $bmp = Grab $h $crop.Window
             $where += " $(& $active)"
             Save $bmp $crop $png
@@ -247,8 +315,15 @@ $late = $false
 foreach ($theme in ($Themes -split '[,\s]+' | Where-Object { $_ })) {
     foreach ($page in $pageList) {
         $png = Join-Path $Out "$page-$theme.png"
-        try { Capture $page $theme $png } catch { Write-Host "FAIL $page $theme $_"; if ("$_" -like 'frame late*') { $late = $true } }
         $files = if ($frameList.Count) { $frameList | ForEach-Object { $png -replace '\.png$', "-f$_.png" } } else { @($png) }
+        # A capture whose window lost the foreground while it settled or was grabbed is taken again, up to $Tries times;
+        # the last one stands, marked inactive.
+        for ($try = 1; $try -le $Tries; $try++) {
+            try { $lines = Capture $page $theme $png } catch { Write-Host "FAIL $page $theme $_"; if ("$_" -like 'frame late*') { $late = $true }; break }
+            if (-not $script:lost -or $try -eq $Tries) { $lines; break }
+            Write-Host "$page $theme lost the foreground while captured: capturing again ($($try + 1)/$Tries)"
+            Remove-Item -Force -ErrorAction SilentlyContinue $files
+        }
         foreach ($f in $files) {
             if (-not (Test-Path $f) -or (Get-Item $f).Length -lt 10KB) { $bad += [IO.Path]::GetFileNameWithoutExtension($f) }
         }

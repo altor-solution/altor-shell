@@ -1064,7 +1064,9 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
                         crate::files::crumb_menu_for_harness(&ctx, 1, 1, CRUMB_MENU_AT.0, CRUMB_MENU_AT.1, srv);
                     });
                 }
-                "files-edit" => f.set_server_editing(true),
+                // Once the window has settled: the address field ends its edit when it loses focus, and the window can
+                // change activation while it starts.
+                "files-edit" => later(ui, settle(scale), |ui| ui.global::<FilesBridge>().set_server_editing(true)),
                 "files-filter" => files_filtered(ctx, ovh),
                 "files-new-folder" => f.set_server_new_folder(true),
                 _ => f.set_xfer_open(true),

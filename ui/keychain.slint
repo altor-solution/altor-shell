@@ -160,7 +160,8 @@ component KeyCard inherits Rectangle {
                 animate background, border-color { duration: Theme.d-row; easing: Ease.css; }
                 drop-shadow-blur: 0px;
                 animate drop-shadow-blur { duration: Theme.d-overlay; easing: Ease.css; }
-                KeyTile { x: root.bx(17px); y: root.by(17px + (37.7px - self.height) / 2); }
+                // At the layout's fraction: the Avatar snaps its own box and centres the glyph on the unsnapped one.
+                KeyTile { x: root.ox + 17px - root.snap(root.ox); y: root.oy + 17px + (37.7px - self.height) / 2 - root.snap(root.oy); }
                 Text {
                     x: 65px;
                     y: root.ty(17px);
