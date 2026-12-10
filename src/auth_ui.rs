@@ -243,6 +243,10 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move |email, password, secret_key, server, remember| {
             let Some(ui) = ctx.app.upgrade() else { return };
+            if let Err(why) = check_sign_in(&email, &password, &secret_key) {
+                ui.global::<AuthBridge>().set_cloud_status(status(false, why));
+                return;
+            }
             ui.global::<AuthBridge>().set_cloud_status(status(true, ""));
             let req = CloudSignIn {
                 email: email.trim().to_lowercase(),
@@ -342,6 +346,8 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
     });
     b.on_format_secret_key(|raw| format_secret_key(&raw).into());
     b.on_password_score(|password| password_score(&password));
+    b.on_code_digits(|text| code_digits(&text).into());
+    b.on_code_digit(|digits, i| code_digit(&digits, i).into());
     b.on_slid({
         let ctx = ctx.clone();
         move || {
@@ -382,6 +388,42 @@ fn counts_text(counts: &BTreeMap<String, usize>) -> String {
     let n = |kind: &str| counts.get(kind).copied().unwrap_or(0);
     let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
     format!("{}, {}", plural(n(KIND_HOST), "host"), plural(n(KIND_KEY), "key"))
+}
+
+/// What is missing from an Altor Cloud sign-in before it is sent, as the form says it.
+fn check_sign_in(email: &str, password: &str, secret_key: &str) -> Result<(), &'static str> {
+    let email = email.trim().to_lowercase();
+    let plausible = email.split_once('@').is_some_and(|(user, domain)| {
+        let tld = domain.rsplit_once('.').map_or("", |(_, tld)| tld);
+        !user.is_empty()
+            && user.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+            && domain.contains('.')
+            && domain.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+            && tld.len() >= 2
+            && tld.chars().all(|c| c.is_ascii_lowercase())
+    });
+    if !plausible {
+        return Err("Enter the email of your Altor account.");
+    }
+    if password.is_empty() {
+        return Err("Enter your master password.");
+    }
+    if secret_key.chars().filter(|c| *c != '-').count() < 20 {
+        return Err("Enter the whole Secret Key, it starts with A1.");
+    }
+    Ok(())
+}
+
+/// The digits of a typed or pasted two-step code, at most 6.
+fn code_digits(text: &str) -> String {
+    text.chars().filter(char::is_ascii_digit).take(6).collect()
+}
+
+/// Digit `i` of `digits` (`-1`: the last one), "" when there is none.
+fn code_digit(digits: &str, i: i32) -> String {
+    let n = digits.chars().count();
+    let at = if i < 0 { n.checked_sub(1) } else { usize::try_from(i).ok().filter(|i| *i < n) };
+    at.and_then(|at| digits.chars().nth(at)).map(String::from).unwrap_or_default()
 }
 
 /// Strength of a new master password, 0 (empty) to 4: one point each for 8+ characters, 12+ characters, upper and
@@ -591,6 +633,36 @@ mod tests {
         assert_eq!(counts_text(&counts), "6 hosts, 3 keys");
         let counts = BTreeMap::from([(KIND_HOST.to_owned(), 1)]);
         assert_eq!(counts_text(&counts), "1 host, 0 keys");
+    }
+
+    #[test]
+    fn a_pasted_secret_key_is_grouped_as_displayed() {
+        assert_eq!(format_secret_key("a1 7kq2mx 4hv9t pj2wd 8rnxz c3f6q hkmtbw 7"), "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7");
+        assert_eq!(format_secret_key("a17kq"), "A1-7KQ");
+    }
+
+    #[test]
+    fn a_secret_key_is_cut_at_35_characters_and_keeps_only_letters_and_digits() {
+        let long = "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7R2XYZ";
+        assert_eq!(format_secret_key(long), "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7");
+        assert_eq!(format_secret_key("a1_7k!q@2"), "A1-7KQ2");
+    }
+
+    #[test]
+    fn a_sign_in_is_refused_before_sending_until_the_form_is_complete() {
+        let sk = "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7";
+        assert_eq!(check_sign_in("tu@altor", "pw", sk), Err("Enter the email of your Altor account."));
+        assert_eq!(check_sign_in(" Tu@Altor.dev ", "", sk), Err("Enter your master password."));
+        assert_eq!(check_sign_in("tu@altor.dev", "pw", "A1-7KQ2MX"), Err("Enter the whole Secret Key, it starts with A1."));
+        assert_eq!(check_sign_in("tu@altor.dev", "pw", sk), Ok(()));
+    }
+
+    #[test]
+    fn a_two_step_code_keeps_six_digits() {
+        assert_eq!(code_digits("123 456 789"), "123456");
+        assert_eq!(code_digit("12", -1), "2");
+        assert_eq!(code_digit("12", 5), "");
+        assert_eq!(code_digit("", -1), "");
     }
 
     #[test]

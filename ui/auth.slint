@@ -80,6 +80,10 @@ export global AuthBridge {
     pure callback format-secret-key(string) -> string;
     // Strength of a new master password: 0 empty, 1 weak … 4 strong.
     pure callback password-score(string) -> int;
+    // The digits of a typed or pasted two-step code (at most 6), and the digit at an index of such a string ("" past
+    // its end).
+    pure callback code-digits(string) -> string;
+    pure callback code-digit(string, int) -> string;
 }
 
 // Each mode's colour, the tint of its tiles, the ring round its card and its soft glow.
@@ -224,10 +228,7 @@ component AuthInput inherits Rectangle {
         AuthFocus.owner = root.id;
     }
     property <int> id;
-    init => {
-        root.id = AuthFocus.next;
-        AuthFocus.next += 1;
-    }
+    init => { root.id = AuthFocus.next; AuthFocus.next += 1; }
     property <bool> has-focus: input.has-focus;
     changed has-focus => { if root.has-focus { AuthFocus.owner = root.id; } }
     out property <bool> focused: Theme.still ? AuthFocus.owner == root.id : input.has-focus;
@@ -369,6 +370,7 @@ component AuthField inherits VerticalLayout {
     in property <bool> revealable: true;
     in property <bool> mono;
     in property <length> font-size: 14px;
+    in property <length> letter-spacing;
     in property <image> lead;
     in property <int> mark;
     in property <bool> invalid;
@@ -393,6 +395,7 @@ component AuthField inherits VerticalLayout {
         revealable: root.revealable;
         mono: root.mono;
         font-size: root.font-size;
+        letter-spacing: root.letter-spacing;
         lead: root.lead;
         mark: root.mark;
         invalid: root.invalid;
@@ -615,14 +618,18 @@ component AuthView inherits Rectangle {
     in property <string> error;
     property <float> enter;
     animate enter { duration: Theme.d-sidebar; easing: Ease.out; }
+    property <bool> entering: true;
     init => {
         root.enter = 1;
         AuthSnap.loose = true;
     }
     Timer {
         interval: max(1ms, Theme.d-sidebar);
-        running: root.enter < 1;
-        triggered => { AuthSnap.loose = false; }
+        running: root.entering;
+        triggered => {
+            root.entering = false;
+            AuthSnap.loose = false;
+        }
     }
     property <bool> shaking;
     property <bool> restart;
@@ -1136,6 +1143,342 @@ component AuthSelfSetup inherits AuthView {
     }
 }
 
+// Altor Cloud: sign in to an account (email, master password, Secret Key).
+component AuthCloudSetup inherits AuthView {
+    in property <bool> active;
+    in-out property <string> email;
+    in-out property <string> password;
+    in-out property <string> secret-key;
+    property <bool> forgot;
+    property <bool> server-open;
+    property <bool> busy: AuthBridge.cloud-status.busy;
+    error: AuthBridge.cloud-status.error;
+    property <int> tick: AuthBridge.focus-tick;
+    changed tick => { if root.active { mail.focus-input(); } }
+    // "Paste add-device link" fills the email and the Secret Key, then the password is what is left to type.
+    property <string> fill-email: AuthBridge.cloud-fill-email;
+    property <string> fill-sk: AuthBridge.cloud-fill-sk;
+    changed fill-email => {
+        root.email = root.fill-email;
+        pw.focus-input();
+    }
+    changed fill-sk => { root.secret-key = root.fill-sk; }
+    function edited() {
+        AuthBridge.cloud-status = { busy: false, error: "" };
+    }
+    function submit() {
+        if !root.busy { AuthBridge.cloud-sign-in(root.email, root.password, root.secret-key, AuthBridge.cloud-server, VaultUi.remember); }
+    }
+    if AuthBridge.device-has-vault: AuthSetupHead { mode: AuthMode.cloud; }
+    mail := AuthField {
+        label: "Email";
+        placeholder: "you@company.com";
+        enabled: !root.busy;
+        text <=> root.email;
+        edited => { root.edited(); }
+        accepted => { pw.focus-input(); }
+    }
+    pw := AuthField {
+        label: "Master password";
+        link: "Forgot it?";
+        placeholder: "Master password";
+        password: true;
+        enabled: !root.busy;
+        text <=> root.password;
+        edited => { root.edited(); }
+        accepted => { root.submit(); }
+        link-clicked => { root.forgot = !root.forgot; }
+        Rectangle {
+            height: root.forgot ? forgot-note.preferred-height + 4px : 0px;
+            animate height { duration: Theme.d-collapse; easing: Ease.out; }
+            clip: true;
+            opacity: root.forgot ? 1 : 0;
+            animate opacity { duration: Theme.d-overlay; easing: Ease.css; }
+            forgot-note := AuthCallout {
+                y: 4px;
+                info: true;
+                Text {
+                    text: "We can't reset it: that is what keeps your vault private. If another device is still signed in, change the password there.";
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    AuthField {
+        label: "Secret Key";
+        link: "Paste add-device link";
+        link-icon: Icons.link;
+        placeholder: "A1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX-X";
+        mono: true;
+        font-size: 13px;
+        letter-spacing: 0.39px;
+        enabled: !root.busy;
+        text <=> root.secret-key;
+        hint: "In your Emergency Kit, or in Settings → Account on a signed-in device.";
+        edited(t) => {
+            root.secret-key = AuthBridge.format-secret-key(t);
+            root.edited();
+        }
+        accepted => { root.submit(); }
+        link-clicked => { AuthBridge.paste-add-device-link(); }
+    }
+    AuthToggle { text: "Remember on this device for 7 days"; enabled: !root.busy; on <=> VaultUi.remember; }
+    if root.error != "": AuthError { text: root.error; }
+    VerticalLayout {
+        padding-top: 4px;
+        AuthButton {
+            label: root.busy ? "Signing in…" : "Sign in";
+            fill: AuthLook.c(AuthBridge.mode);
+            busy: root.busy;
+            clicked => { root.submit(); }
+        }
+    }
+    AuthLinks {
+        spacing: 0px;
+        Text { text: "New to Altor Cloud? "; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
+        AuthLink {
+            text: "Create an account";
+            icon: Icons.open;
+            icon-after: true;
+            clicked => { AuthBridge.open-link("sign-up"); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        AuthLink {
+            text: AuthBridge.cloud-server == "https://api-shell.altor.dev" ? "api-shell.altor.dev" : AuthBridge.cloud-server;
+            ink: Theme.muted;
+            clicked => { root.server-open = !root.server-open; }
+        }
+    }
+    // Folded away it still keeps the view's 15 px gap under the links, as the boards' closed collapse does.
+    Rectangle {
+        height: root.server-open ? server.preferred-height : 0px;
+        animate height { duration: Theme.d-collapse; easing: Ease.out; }
+        clip: true;
+        opacity: root.server-open ? 1 : 0;
+        animate opacity { duration: Theme.d-overlay; easing: Ease.css; }
+        server := AuthField {
+            y: 0px;
+            height: self.preferred-height;
+            label: "Account server";
+            mono: true;
+            font-size: 13px;
+            enabled: !root.busy;
+            text <=> AuthBridge.cloud-server;
+        }
+    }
+}
+
+// One box of the two-step code: a single digit, 48 x 56. Filled, it lifts by a pixel and its edge turns accent.
+component AuthOtpBox inherits Rectangle {
+    in-out property <string> digit;
+    in property <bool> enabled: true;
+    // What was typed or pasted in it (any characters).
+    callback typed(string);
+    // Backspace in an empty box.
+    callback back;
+    public function focus-input() {
+        input.focus();
+        AuthFocus.owner = root.id;
+    }
+    property <int> id;
+    init => { root.id = AuthFocus.next; AuthFocus.next += 1; }
+    property <bool> has-focus: input.has-focus;
+    changed has-focus => { if root.has-focus { AuthFocus.owner = root.id; } }
+    property <bool> focused: Theme.still ? AuthFocus.owner == root.id : input.has-focus;
+    property <bool> filled: root.digit != "";
+    width: 48px;
+    height: 56px;
+    face := Rectangle {
+        y: (root.filled ? -1px : 0px) + AuthSnap.dy(root.absolute-position.y);
+        animate y { duration: Theme.d-overlay; easing: Ease.out; }
+        border-radius: 8px;
+        background: root.focused ? Theme.input-focus : Theme.input;
+        animate background { duration: Theme.d-press; easing: Ease.css; }
+        border-width: 1px;
+        border-color: root.focused ? Theme.accent : root.filled ? Theme.accent.with-alpha(0.45) : Theme.input-border;
+        animate border-color { duration: Theme.d-press; easing: Ease.css; }
+        // The stronger bottom stroke of an empty, unfocused box, curving up the corners.
+        if !root.focused && !root.filled: Rectangle {
+            border-radius: 8px;
+            clip: true;
+            Rectangle {
+                y: parent.height - 2px;
+                height: 2px;
+                clip: true;
+                Rectangle {
+                    x: -20px;
+                    y: -21px - (root.height - 2px);
+                    width: parent.width + 40px;
+                    height: root.height + 40px;
+                    border-radius: 28px;
+                    border-width: 20px;
+                    border-color: Theme.input-stroke-line;
+                }
+            }
+        }
+        // The 3 px focus ring round the box.
+        if root.focused: Rectangle {
+            x: -3px;
+            y: -3px;
+            width: parent.width + 6px;
+            height: parent.height + 6px;
+            border-radius: 11px;
+            border-width: 3px;
+            border-color: Theme.accent.with-alpha(0.16);
+        }
+        fs := FocusScope {
+            capture-key-pressed(e) => {
+                if e.text == Key.Backspace && root.digit == "" {
+                    root.back();
+                    return accept;
+                }
+                return reject;
+            }
+            input := TextInput {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                single-line: true;
+                enabled: root.enabled;
+                text <=> root.digit;
+                color: Theme.text;
+                font-size: 22px;
+                font-weight: 600;
+                font-family: Theme.mono;
+                selection-background-color: Theme.selection;
+                text-cursor-width: Theme.still ? 0px : 1px;
+                input-type: InputType.decimal;
+                accessible-label: "Code digit";
+                edited => { root.typed(self.text); }
+            }
+        }
+        if Theme.still && root.focused && root.digit == "": Rectangle {
+            x: 24px;
+            y: 15px;
+            width: 1px;
+            height: 25px;
+            background: Theme.text;
+        }
+    }
+}
+
+// The two-step code asked after an Altor Cloud sign-in.
+component AuthTotp inherits AuthView {
+    in property <bool> active;
+    // The six digits typed so far.
+    in-out property <string> d0; in-out property <string> d1; in-out property <string> d2;
+    in-out property <string> d3; in-out property <string> d4; in-out property <string> d5;
+    property <string> code: root.d0 + root.d1 + root.d2 + root.d3 + root.d4 + root.d5;
+    property <bool> busy: AuthBridge.totp-status.busy;
+    error: AuthBridge.totp-status.error;
+    property <int> tick: AuthBridge.focus-tick;
+    changed tick => { if root.active { b0.focus-input(); } }
+    // A refused code is cleared for the next one.
+    property <string> refused: AuthBridge.totp-status.error;
+    changed refused => {
+        if root.refused != "" && root.code.character-count == 6 {
+            root.fill("");
+            b0.focus-input();
+        }
+    }
+    function fill(digits: string) {
+        root.d0 = AuthBridge.code-digit(digits, 0);
+        root.d1 = AuthBridge.code-digit(digits, 1);
+        root.d2 = AuthBridge.code-digit(digits, 2);
+        root.d3 = AuthBridge.code-digit(digits, 3);
+        root.d4 = AuthBridge.code-digit(digits, 4);
+        root.d5 = AuthBridge.code-digit(digits, 5);
+    }
+    function submit() {
+        if root.busy { return; }
+        if root.code.character-count < 6 {
+            AuthBridge.totp-status = { busy: false, error: "Enter all 6 digits." };
+            return;
+        }
+        AuthBridge.cloud-totp(root.code);
+    }
+    // What box i now holds after the text was typed or pasted in it: a pasted code fills every box and is sent, a digit
+    // keeps the last one typed and moves on.
+    function typed(i: int, text: string) {
+        AuthBridge.totp-status = { busy: false, error: "" };
+        if AuthBridge.code-digits(text).character-count >= 6 {
+            root.fill(AuthBridge.code-digits(text));
+            root.submit();
+            return;
+        }
+        let d = AuthBridge.code-digit(AuthBridge.code-digits(text), -1);
+        if i == 0 { root.d0 = d; } else if i == 1 { root.d1 = d; } else if i == 2 { root.d2 = d; }
+        else if i == 3 { root.d3 = d; } else if i == 4 { root.d4 = d; } else { root.d5 = d; }
+        if d != "" {
+            if i == 0 { b1.focus-input(); } else if i == 1 { b2.focus-input(); } else if i == 2 { b3.focus-input(); }
+            else if i == 3 { b4.focus-input(); } else if i == 4 { b5.focus-input(); }
+        }
+        if root.code.character-count == 6 { root.submit(); }
+    }
+    VerticalLayout {
+        padding-top: 4px;
+        spacing: 6px;
+        alignment: start;
+        HorizontalLayout {
+            alignment: center;
+            padding-bottom: 6px;
+            Rectangle {
+                width: 44px;
+                height: 44px;
+                border-radius: 11px;
+                background: Theme.accent-tint;
+                Icon { width: 22px; height: 22px; source: Icons.shield; tint: Theme.accent; }
+            }
+        }
+        Text { height: 24.64px; text: "Two-step verification"; color: Theme.text; font-size: 17px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+        HorizontalLayout {
+            height: 18.84px;
+            alignment: center;
+            Text { text: "Enter the 6-digit code from your authenticator app for "; color: Theme.muted; font-size: 13px; vertical-alignment: center; }
+            Text { text: AuthBridge.totp-email; color: Theme.text; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+        }
+    }
+    VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 4px;
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            b0 := AuthOtpBox { digit <=> root.d0; enabled: !root.busy; typed(t) => { root.typed(0, t); } }
+            b1 := AuthOtpBox { digit <=> root.d1; enabled: !root.busy; typed(t) => { root.typed(1, t); } back => { root.d0 = ""; b0.focus-input(); } }
+            b2 := AuthOtpBox { digit <=> root.d2; enabled: !root.busy; typed(t) => { root.typed(2, t); } back => { root.d1 = ""; b1.focus-input(); } }
+            Rectangle { width: 10px; }
+            b3 := AuthOtpBox { digit <=> root.d3; enabled: !root.busy; typed(t) => { root.typed(3, t); } back => { root.d2 = ""; b2.focus-input(); } }
+            b4 := AuthOtpBox { digit <=> root.d4; enabled: !root.busy; typed(t) => { root.typed(4, t); } back => { root.d3 = ""; b3.focus-input(); } }
+            b5 := AuthOtpBox { digit <=> root.d5; enabled: !root.busy; typed(t) => { root.typed(5, t); } back => { root.d4 = ""; b4.focus-input(); } }
+        }
+    }
+    if root.error != "": AuthError { text: root.error; centred: true; }
+    VerticalLayout {
+        padding-top: 4px;
+        AuthButton {
+            label: root.busy ? "Verifying…" : "Verify";
+            fill: AuthLook.c(AuthBridge.mode);
+            busy: root.busy;
+            clicked => { root.submit(); }
+        }
+    }
+    AuthLinks {
+        AuthBack {
+            text: "Back";
+            clicked => { AuthBridge.totp-open = false; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        AuthLink {
+            text: "Use a recovery code";
+            clicked => { AuthBridge.use-recovery-code(); }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The screen.
 
@@ -1407,7 +1750,11 @@ component AuthModeRing inherits Rectangle {
 // The three mode cards and their ring.
 component AuthModes inherits Rectangle {
     property <length> cw: (root.width - 16px) / 3;
+    // Dimmed and out of reach while the two-step code is asked.
+    property <bool> waiting: AuthBridge.totp-open && AuthBridge.mode == AuthMode.cloud;
     height: 65.86px;
+    opacity: root.waiting ? 0.45 : 1;
+    animate opacity { duration: Theme.d-drawer; easing: Ease.css; }
     for m[i] in [AuthMode.local, AuthMode.self-hosted, AuthMode.cloud]: AuthModeCard {
         x: round(i * (root.cw + 8px) / 1px) * 1px;
         width: round((i * (root.cw + 8px) + root.cw) / 1px) * 1px - self.x;
@@ -1416,7 +1763,7 @@ component AuthModes inherits Rectangle {
         mode: m;
         on: AuthBridge.mode == m;
         picked => {
-            if AuthBridge.mode != m {
+            if !root.waiting && AuthBridge.mode != m {
                 AuthBridge.mode = m;
                 AuthBridge.slid();
             }
@@ -1487,6 +1834,7 @@ component AuthPaneWrap inherits Rectangle {
         padding: 3px;
         alignment: start;
         if AuthBridge.cloud-view == AuthView.unlock && AuthLook.holds(AuthMode.cloud): AuthUnlockView { mode: AuthMode.cloud; active: root.index == 2; }
+        if AuthBridge.cloud-view != AuthView.unlock || !AuthLook.holds(AuthMode.cloud): AuthCloudSetup { active: root.index == 2; }
     }
     p3 := VerticalLayout {
         property <float> pane-opacity: root.index == 3 ? 1 : 0;
@@ -1497,6 +1845,7 @@ component AuthPaneWrap inherits Rectangle {
         opacity: self.pane-opacity;
         padding: 3px;
         alignment: start;
+        if AuthBridge.totp-open: AuthTotp { active: root.index == 3; }
     }
 }
 
