@@ -1,13 +1,15 @@
 import { AboutSlint } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, Ease } from "theme.slint";
 import { Ov } from "state.slint";
-import { Icon, Icons, ScrollThumb } from "primitives.slint";
-import { Btn, Field, Spinner, StatusDot, Sw, Seg, Tone, ToneColor } from "controls.slint";
-import { VaultUi } from "vault-unlock.slint";
+import { Icon, Icons, IconButton, ScrollThumb, Collapse } from "primitives.slint";
+import { Btn, Field, Sw, Seg, Tone, ToneColor, PageHeader } from "controls.slint";
+import { VaultUi, FieldLabel } from "vault-unlock.slint";
 import { Nav } from "vault.slint";
+import { BackupBridge, BackupSection } from "backup.slint";
 
-// A terminal theme the settings page offers: its name and the colour of its swatch.
-export struct ThemeChip { name: string, swatch: color }
+// A terminal theme the settings page offers: its name, its background (the swatch) and text colour, and the colours
+// its sample draws a prompt, a path, a script and a comment in.
+export struct ThemeChip { name: string, swatch: color, fg: color, green: color, blue: color, yellow: color, dim: color }
 
 // Settings state shared with src/settings.rs: the page reads and edits these, the callbacks report each change.
 export global Prefs {
@@ -18,6 +20,8 @@ export global Prefs {
     in-out property <int> sftp-parallel: 3;
     in-out property <string> terminal-theme;
     in property <[ThemeChip]> themes;
+    // The colours of `terminal-theme`, which the preview draws in.
+    in property <ThemeChip> scheme;
     in-out property <bool> select-to-copy;
     in-out property <bool> right-click-paste;
     in-out property <bool> confirm-paste;
@@ -33,9 +37,15 @@ export global Prefs {
     callback sftp-parallel-picked(int);
     callback terminal-theme-picked(string);
     callback toggle-picked(string, bool);
-    // Security: open the change-password dialog; keep or forget the vault key in the OS keychain.
+    // Security: open the change-password dialog.
     callback change-password();
-    callback remember-picked(bool);
+    // How long "Remember on this device" says the key is kept while it is on: a label this session only, the key itself
+    // stays in the OS keychain until it is turned off.
+    in-out property <string> remember-for: "For 7 days";
+    // The Remember list is about to open: fill Ov.sel-options.
+    callback remember-open();
+    // Lock now: close every connection and lock the vault.
+    callback lock-now();
     // About: open the third-party licence list shipped with the app.
     callback open-notices();
 
@@ -77,38 +87,36 @@ export global Prefs {
     callback sync-open();
 }
 
-// Select trigger: shows `label` and opens the shared select list under it.
+// Select trigger: shows `label` and a chevron, and opens the shared select list under it (no search field: a short
+// list of fixed choices). As wide as its label.
 export component Sel inherits Rectangle {
     in property <string> sid;
     in property <string> label;
     callback open();
     property <bool> opened: Ov.sel-open && Ov.sel-id == root.sid;
-    width: 240px;
-    height: 34px;
-    border-radius: 7px;
+    width: 1px + 11px + lbl.preferred-width + 8px + 14px + 10px + 1px;
+    height: Theme.input-height;
+    border-radius: Theme.radius-input;
     border-width: 1px;
-    border-color: opened ? Theme.accent.with-alpha(0.5) : Theme.control-border;
-    background: ta.has-hover ? Theme.control.mix(Theme.hover, 0.8) : Theme.control;
-    animate background, border-color { duration: Theme.d-hover; }
-    if opened: Rectangle {
-        x: -4px;
-        y: -4px;
-        width: parent.width + 8px;
-        height: parent.height + 8px;
-        border-radius: 11px;
-        border-width: 3px;
-        border-color: Theme.accent.with-alpha(0.10);
+    border-color: Theme.select-border;
+    background: ta.has-hover ? Theme.select-hover : Theme.select-bg;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
+    // The lighter line along the top, drawn over the edge.
+    Rectangle {
+        clip: true;
+        border-radius: root.border-radius;
+        Rectangle { y: 0px; height: 1px; background: Theme.select-top; }
     }
-    Text { x: 12px; width: parent.width - 42px; height: parent.height; text: root.label; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; }
+    lbl := Text { x: 12px; height: parent.height; text: root.label; color: Theme.text; font-size: Theme.font-base; vertical-alignment: center; }
     Icon {
-        x: parent.width - 27px;
+        x: parent.width - 11px - self.width;
         y: (parent.height - self.height) / 2;
         source: Icons.chevron-down;
-        width: 15px;
-        height: 15px;
+        width: 14px;
+        height: 14px;
         tint: Theme.muted;
         transform-rotation: root.opened ? 180deg : 0deg;
-        animate transform-rotation { duration: Theme.d-hover + 20ms; easing: ease-in-out; }
+        animate transform-rotation { duration: Theme.d-overlay; easing: Ease.out; }
     }
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -120,86 +128,125 @@ export component Sel inherits Rectangle {
             Ov.sel-h = root.height;
             Ov.sel-id = root.sid;
             Ov.sel-query = "";
+            Ov.sel-search = false;
             Ov.sel-open = true;
         }
     }
 }
 
-// A number between lo and hi with a button on each side.
+// A number between lo and hi with a button on each side, the value (and `unit`) between them. A change bumps the
+// value: it grows to 118 % in the accent colour and settles back.
 export component Stepper inherits Rectangle {
     in-out property <int> value;
     in property <int> lo: 8;
     in property <int> hi: 32;
+    in property <string> unit;
     callback changed(int);
-    width: 28px + 4px + 28px + 4px + 28px;
-    height: 28px;
-    HorizontalLayout {
-        spacing: 4px;
-        Rectangle {
-            width: 28px;
-            border-radius: Theme.radius-control;
-            border-width: 1px;
-            border-color: Theme.control-border;
-            background: dn.has-hover ? Theme.control.mix(Theme.hover, 0.8) : Theme.control;
-            Text { text: "−"; color: Theme.text; font-size: Theme.font-lg; horizontal-alignment: center; vertical-alignment: center; }
-            dn := TouchArea {
-                mouse-cursor: pointer;
-                accessible-role: button;
-                accessible-label: "Smaller";
-                clicked => {
-                    root.value = max(root.lo, root.value - 1);
-                    root.changed(root.value);
-                }
-            }
+    // Each change adds one; the fraction runs 0 -> 1 while the bump plays (peak at 40 %).
+    property <float> bump;
+    animate bump { duration: Theme.d-swap; easing: Ease.out; }
+    property <float> f: root.bump - floor(root.bump);
+    property <float> k: root.f <= 0 ? 0 : root.f < 0.4 ? root.f / 0.4 : (1 - root.f) / 0.6;
+    function step(by: int) {
+        root.value = max(root.lo, min(root.hi, root.value + by));
+        root.changed(root.value);
+        root.bump = floor(root.bump) + 1;
+    }
+    width: 1px + 32px + 52px + 32px + 1px;
+    height: Theme.control-height;
+    border-radius: Theme.radius-input;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    background: Theme.hover;
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: 32px;
+        height: 30px;
+        border-radius: Theme.radius-kbd;
+        background: dn.has-hover ? Theme.input-hover : transparent;
+        animate background { duration: Theme.d-hover; easing: Ease.css; }
+        Icon { source: @image-url("icons/win-min.svg"); width: 14px; height: 14px; tint: dn.has-hover ? Theme.text : Theme.text-secondary; }
+        dn := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Smaller";
+            clicked => { root.step(-1); }
         }
-        Text { width: 28px; text: root.value; color: Theme.text; font-size: Theme.font-md; horizontal-alignment: center; vertical-alignment: center; }
-        Rectangle {
-            width: 28px;
-            border-radius: Theme.radius-control;
-            border-width: 1px;
-            border-color: Theme.control-border;
-            background: up.has-hover ? Theme.control.mix(Theme.hover, 0.8) : Theme.control;
-            Text { text: "+"; color: Theme.text; font-size: Theme.font-lg; horizontal-alignment: center; vertical-alignment: center; }
-            up := TouchArea {
-                mouse-cursor: pointer;
-                accessible-role: button;
-                accessible-label: "Larger";
-                clicked => {
-                    root.value = min(root.hi, root.value + 1);
-                    root.changed(root.value);
-                }
-            }
+    }
+    Rectangle {
+        x: 1px + 32px;
+        width: 52px;
+        transform-scale-x: 1 + 0.18 * root.k;
+        transform-scale-y: 1 + 0.18 * root.k;
+        Text {
+            text: root.value + root.unit;
+            color: Theme.text.mix(Theme.accent, 1 - root.k);
+            font-size: Theme.font-md;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        x: 1px + 32px + 52px;
+        y: 1px;
+        width: 32px;
+        height: 30px;
+        border-radius: Theme.radius-kbd;
+        background: up.has-hover ? Theme.input-hover : transparent;
+        animate background { duration: Theme.d-hover; easing: Ease.css; }
+        Icon { source: Icons.plus; width: 14px; height: 14px; tint: up.has-hover ? Theme.text : Theme.text-secondary; }
+        up := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Larger";
+            clicked => { root.step(1); }
         }
     }
 }
 
-// One row of a group: label (and help text) on the left, the control(s) on the right.
+// One row of a group card: label (and help text) on the left, the control(s) at the right. At least 62 px, 11 px
+// above and below; `rule` draws the line that parts it from the row above.
 export component SetRow inherits Rectangle {
     in property <string> label;
     in property <string> tip;
+    in property <color> tip-color: Theme.muted;
     // A divider line above the row.
     in property <bool> rule;
-    // The label sits at the top instead of centred (rows whose control is tall).
-    in property <bool> label-top;
-    height: max(64px, line.preferred-height);
-    if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    // The label is a file name: in the monospace face.
+    in property <bool> mono;
+    height: max(Theme.settings-row-min, line.preferred-height);
+    if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
     line := HorizontalLayout {
         padding-left: 18px;
         padding-right: 18px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 16px;
-        VerticalLayout {
-            alignment: root.label-top ? LayoutAlignment.start : LayoutAlignment.center;
-            spacing: 4px;
-            horizontal-stretch: 1;
-            Text { text: root.label; color: Theme.text; font-size: 13.5px; font-weight: 600; wrap: word-wrap; }
-            if root.tip != "": Text { text: root.tip; color: Theme.muted; font-size: Theme.font-sm; wrap: word-wrap; }
-        }
+        padding-top: root.rule ? 12px : 11px;
+        padding-bottom: 11px;
+        spacing: 18px;
         VerticalLayout {
             alignment: center;
+            spacing: 1px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.label;
+                color: Theme.text;
+                font-size: root.mono ? Theme.font-md : Theme.font-base;
+                font-family: root.mono ? Theme.mono : Theme.sans;
+                height: root.mono ? 20.8px : 20.3px;
+                vertical-alignment: center;
+            }
+            if root.tip != "": Text { min-height: 17.4px; text: root.tip; color: root.tip-color; font-size: Theme.font-sm; wrap: word-wrap; vertical-alignment: center; line-height-factor: 1.065; }
+        }
+        // Centred, rounded down to a whole pixel from the top as the browser paints the board's controls.
+        Rectangle {
             horizontal-stretch: 0;
-            @children
+            width: ctl.preferred-width;
+            ctl := HorizontalLayout {
+                y: ceil((parent.height - self.preferred-height) / 2 / 1px) * 1px;
+                height: self.preferred-height;
+                spacing: 8px;
+                @children
+            }
         }
     }
 }
@@ -207,41 +254,277 @@ export component SetRow inherits Rectangle {
 // A SetRow whose control is a switch.
 component ToggleRow inherits SetRow {
     in-out property <bool> on <=> sw.on;
+    in property <bool> enabled: true;
     callback toggled(bool);
-    sw := Sw { toggled(v) => { root.toggled(v); } }
+    sw := Sw { enabled: root.enabled; toggled(v) => { root.toggled(v); } }
 }
 
-// A titled group card holding SetRows.
-export component SetSection inherits VerticalLayout {
+// A row whose label sits over its content (a field pair, the scheme cards, the preview), 12 px apart.
+component SetBlock inherits Rectangle {
+    in property <string> label;
+    // The label's line: 20 or 21 px, so the content under it starts on a whole pixel where the board's does.
+    in property <length> label-height: 20px;
+    in property <bool> rule;
+    height: col.preferred-height;
+    if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
+    col := VerticalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: root.rule ? 12px : 11px;
+        padding-bottom: 11px;
+        spacing: 12px;
+        if root.label != "": Text { height: root.label-height; text: root.label; color: Theme.text; font-size: Theme.font-base; vertical-alignment: center; }
+        @children
+    }
+}
+
+// A group: its heading (none when `title` is empty) over a card holding SetRows. It rises in from 8 px lower, `step`
+// times 40 ms after the page shows.
+export component SetSection inherits Rectangle {
     in property <string> title;
-    spacing: 10px;
-    max-width: Theme.settings-content-width;
-    Text { text: root.title; color: Theme.text; font-size: 15px; font-weight: 600; }
-    Rectangle {
-        height: rows.preferred-height + 2px;
-        border-radius: Theme.radius-card;
-        border-width: 1px;
-        border-color: Theme.line;
-        background: Theme.card;
-        drop-shadow-color: Theme.card-shadow;
-        drop-shadow-blur: 3px;
-        drop-shadow-offset-y: 1px;
-        rows := VerticalLayout {
-            padding-top: 1px;
-            padding-bottom: 1px;
-            @children
+    // The heading's line: 20 or 21 px, so the card under it starts on the whole pixel the board's does.
+    in property <length> title-height: 20px;
+    // A note under the card, after an info icon.
+    in property <string> hint;
+    in property <int> step: 1;
+    property <float> enter;
+    animate enter { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-rise-step * root.step; }
+    init => { root.enter = 1; }
+    height: col.preferred-height;
+    opacity: root.enter;
+    col := VerticalLayout {
+        y: (1 - root.enter) * 8px;
+        width: parent.width;
+        spacing: 10px;
+        if root.title != "": HorizontalLayout {
+            padding-left: 2px;
+            Text { height: root.title-height; text: root.title; color: Theme.text; font-size: Theme.font-base; font-weight: 600; vertical-alignment: center; }
+        }
+        Rectangle {
+            height: rows.preferred-height;
+            border-radius: Theme.radius-card;
+            border-width: 1px;
+            border-color: Theme.settings-card-border;
+            background: Theme.settings-card;
+            drop-shadow-color: Theme.settings-card-shadow;
+            drop-shadow-blur: 3px;
+            drop-shadow-offset-y: 1px;
+            rows := VerticalLayout {
+                padding: 1px;
+                @children
+            }
+        }
+        if root.hint != "": HorizontalLayout {
+            padding-top: 4px;
+            spacing: 6px;
+            VerticalLayout { alignment: center; Icon { source: Icons.info; width: 13px; height: 13px; tint: Theme.dim; } }
+            Text { height: 17px; text: root.hint; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; horizontal-stretch: 1; }
         }
     }
 }
 
-// The page: the section picked in the sidebar (`Prefs.section`), centred.
+// The page's header (title, and a sub-line on some pages) with the 22 px under it; it rises in as the page shows.
+component SetHead inherits Rectangle {
+    in property <string> title;
+    in property <string> sub;
+    property <float> enter;
+    animate enter { duration: Theme.d-rise; easing: Ease.out; }
+    init => { root.enter = 1; }
+    property <length> head: root.sub != "" ? 49px : 28px;
+    height: root.head + 22px;
+    opacity: root.enter;
+    PageHeader {
+        y: (1 - root.enter) * 8px;
+        width: parent.width;
+        height: root.head;
+        title: root.title;
+        sub: root.sub;
+    }
+}
+
+// The monospace face's advance per em (a text's measured width is not its advance sum): Cascadia Mono 1200 / 2048,
+// the bundled Geist Mono 0.6.
+global MonoFace {
+    out property <float> advance: Theme.mono == "Cascadia Mono" ? 1200 / 2048 : 0.6;
+}
+
+// One run of a monospace sample line: `text` in `ink`, starting `at` characters in.
+component Run inherits Text {
+    in property <int> at;
+    in property <length> advance;
+    in property <color> ink;
+    // Whole pixels, rounded up: the board draws a run at its exact offset, which lands its ink a little right of where
+    // the app, snapping the origin down, would put it.
+    x: ceil(root.at * root.advance / 1px) * 1px;
+    color: root.ink;
+    font-family: Theme.mono;
+    vertical-alignment: center;
+}
+
+// A colour scheme to pick: a sample of it, its name and a check while it is the one in use. Hover lifts it 1 px.
+component SchemeCard inherits Rectangle {
+    in property <ThemeChip> scheme;
+    in property <bool> on;
+    callback picked();
+    property <length> adv: 10.5px * MonoFace.advance;
+    height: 1px + 6px + 62px + 27px + 6px + 1px;
+    card := Rectangle {
+        y: ta.has-hover ? -1px : 0px;
+        animate y { duration: Theme.d-settle; easing: Ease.out; }
+        width: parent.width;
+        height: parent.height;
+        border-radius: Theme.radius-card-sm;
+        border-width: 1px;
+        border-color: root.on ? Theme.accent : Theme.card-border;
+        background: ta.has-hover ? Theme.hover : Theme.inset;
+        animate background, border-color { duration: Theme.d-press; easing: Ease.css; }
+        // The picked card's second accent line, just outside its edge.
+        if root.on: Rectangle {
+            x: -1px;
+            y: -1px;
+            width: parent.width + 2px;
+            height: parent.height + 2px;
+            border-radius: Theme.radius-card-sm + 1px;
+            border-width: 1px;
+            border-color: Theme.accent;
+        }
+        Rectangle {
+            x: 7px;
+            y: 7px;
+            width: parent.width - 14px;
+            height: 62px;
+            border-radius: Theme.radius-btn;
+            background: root.scheme.swatch;
+            clip: true;
+            Rectangle {
+                x: 9px;
+                y: 7px;
+                width: parent.width - 18px;
+                height: 15.225px;
+                Run { at: 0; advance: root.adv; ink: root.scheme.green; text: "user@host"; font-size: 10.5px; }
+                Run { at: 9; advance: root.adv; ink: root.scheme.fg; text: ":"; font-size: 10.5px; }
+                Run { at: 10; advance: root.adv; ink: root.scheme.blue; text: "~"; font-size: 10.5px; }
+                Run { at: 11; advance: root.adv; ink: root.scheme.fg; text: "$ ls"; font-size: 10.5px; }
+            }
+            Rectangle {
+                x: 9px;
+                y: 7px + 15.225px;
+                width: parent.width - 18px;
+                height: 15.225px;
+                Run { at: 0; advance: root.adv; ink: root.scheme.blue; text: "src"; font-size: 10.5px; }
+                Run { at: 4; advance: root.adv; ink: root.scheme.yellow; text: "build.sh"; font-size: 10.5px; }
+                Run { at: 13; advance: root.adv; ink: root.scheme.fg; text: "notes.md"; font-size: 10.5px; }
+            }
+            Rectangle {
+                x: 9px;
+                y: 7px + 2 * 15.225px;
+                width: parent.width - 18px;
+                height: 15.225px;
+                Run { at: 0; advance: root.adv; ink: root.scheme.dim; text: "# ready"; font-size: 10.5px; }
+            }
+        }
+        Text {
+            x: 7px + 4px;
+            y: 7px + 62px + 7px;
+            height: 18px;
+            text: root.scheme.name;
+            color: Theme.text-body;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            x: parent.width - 7px - 4px - self.width;
+            y: 7px + 62px + 8px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: Theme.accent;
+            transform-scale-x: root.on ? 1.0 : 0.0;
+            transform-scale-y: self.transform-scale-x;
+            animate transform-scale-x { duration: Theme.d-settle; easing: Ease.out; }
+            Path {
+                x: 2.7px;
+                y: 2.15px;
+                width: 11px;
+                height: 11px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: "M 20 6 L 9 17 L 4 12";
+                stroke: Theme.on-accent;
+                stroke-width: 1.375px;
+                stroke-line-cap: round;
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        accessible-role: radio-button;
+        accessible-label: root.scheme.name;
+        accessible-checked: root.on;
+        clicked => { root.picked(); }
+    }
+}
+
+// The terminal sample in the scheme, font size and face chosen above.
+component TermPreview inherits Rectangle {
+    in property <ThemeChip> scheme;
+    in property <length> size;
+    property <length> font-size: root.size;
+    animate font-size { duration: Theme.d-overlay; easing: Ease.css; }
+    property <color> fg: root.scheme.fg;
+    animate fg { duration: Theme.d-drawer; easing: Ease.css; }
+    property <length> lh: root.font-size * 1.55;
+    property <length> adv: root.font-size * MonoFace.advance;
+    // On whole pixels, as the browser paints the board's box.
+    height: round((1px + 14px + 4 * root.lh + 14px + 1px) / 1px) * 1px;
+    border-radius: Theme.radius-card-sm;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: root.scheme.swatch;
+    animate background { duration: Theme.d-drawer; easing: Ease.css; }
+    clip: true;
+    Rectangle {
+        x: 17px;
+        y: 15px;
+        height: root.lh;
+        Run { at: 0; advance: root.adv; ink: root.scheme.green; text: "root@ovh-relay"; font-size: root.font-size; }
+        Run { at: 14; advance: root.adv; ink: root.fg; text: ":"; font-size: root.font-size; }
+        Run { at: 15; advance: root.adv; ink: root.scheme.blue; text: "~"; font-size: root.font-size; }
+        Run { at: 16; advance: root.adv; ink: root.fg; text: "# systemctl status caddy"; font-size: root.font-size; }
+    }
+    Rectangle {
+        x: 17px;
+        y: 15px + root.lh;
+        height: root.lh;
+        Run { at: 0; advance: root.adv; ink: root.scheme.green; text: "●"; font-size: root.font-size; }
+        Run { at: 2; advance: root.adv; ink: root.fg; text: "caddy.service - Caddy"; font-size: root.font-size; }
+    }
+    Rectangle {
+        x: 17px;
+        y: 15px + 2 * root.lh;
+        height: root.lh;
+        Run { at: 5; advance: root.adv; ink: root.fg; text: "Active:"; font-size: root.font-size; }
+        Run { at: 13; advance: root.adv; ink: root.scheme.green; text: "active (running)"; font-size: root.font-size; }
+        Run { at: 30; advance: root.adv; ink: root.fg; text: "since Mon 2026-12-08 08:02:17 UTC"; font-size: root.font-size; }
+    }
+    Rectangle {
+        x: 17px;
+        y: 15px + 3 * root.lh;
+        height: root.lh;
+        Run { at: 0; advance: root.adv; ink: root.scheme.dim; text: "# 0 O o il1| {} [] => != ->  ~/.config"; font-size: root.font-size; }
+    }
+}
+
+// The page: the section picked in the sidebar (`Prefs.section`), left-aligned in a column at most 820 px wide, on the
+// main card.
 export component SettingsPage inherits Rectangle {
     property <int> section: Prefs.section;
     // Leaves Settings.
     callback back();
     property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About", "Backup"];
-    // The token field shows what is typed.
-    property <bool> show-token;
+    property <[string]> subs: ["", "", "Optional · your own altor-server, which only ever sees encrypted data", "", "", "Move your vault between Local, Self-hosted and Altor Cloud, or keep a copy offline"];
+    // Sync was switched on here: the server fields stay open while it is checked, also when that fails.
+    property <bool> sync-open;
     property <int> wanted: Prefs.open-section;
     // Back or Escape: leave Settings, then let the vault page republish its title-bar crumb (the page rewrote it
     // for the section).
@@ -265,7 +548,6 @@ export component SettingsPage inherits Rectangle {
         Nav.crumb = root.names[root.section];
         keys.focus();
     }
-    background: Theme.app-bg;
     keys := FocusScope {
         width: parent.width;
         height: parent.height;
@@ -276,349 +558,352 @@ export component SettingsPage inherits Rectangle {
             }
             return reject;
         }
-    HorizontalLayout {
-        Rectangle {
-            horizontal-stretch: 1;
-            VerticalLayout {
-        // Content is at most 880px wide and centred; narrower windows keep a 40px margin.
-        padding-left: max(40px, (root.width - Theme.settings-content-width) / 2);
-        padding-right: max(40px, (root.width - Theme.settings-content-width) / 2);
-        padding-top: 36px;
-        spacing: 26px;
-        Text { text: root.names[root.section]; color: Theme.text; font-size: 26px; font-weight: 600; }
-        Rectangle {
-            vertical-stretch: 1;
-            flick := Flickable {
-                width: parent.width;
-                height: parent.height;
-                content-height: col.preferred-height;
-                col := VerticalLayout {
-                    width: flick.width;
-                    padding-right: 12px;
-                    padding-bottom: 60px;
-                    spacing: 28px;
-                    alignment: start;
-                    if root.section == 0: SetSection {
-                        title: "Terminal text";
-                        SetRow {
-                            label: "Font";
-                            tip: "A new font applies the next time Altor Shell starts";
-                            Sel {
-                                sid: "font";
-                                label: Prefs.font-family;
-                                open => { Prefs.font-open(); }
-                            }
-                        }
-                        SetRow {
-                            rule: true;
-                            label: "Text size";
-                            Stepper {
-                                value <=> Prefs.font-size;
-                                changed(v) => { Prefs.font-size-picked(v); }
-                            }
-                        }
-                        SetRow {
-                            rule: true;
-                            label: "Colour scheme";
-                            HorizontalLayout {
-                                spacing: 6px;
-                                for t in Prefs.themes: Rectangle {
-                                    property <bool> on: t.name == Prefs.terminal-theme;
-                                    height: 28px;
-                                    width: chip.preferred-width;
-                                    border-radius: Theme.radius-pill;
-                                    border-width: 1px;
-                                    border-color: on ? Theme.accent.with-alpha(0.45) : Theme.line;
-                                    background: on ? Theme.accent.with-alpha(0.1) : cta.has-hover ? Theme.hover : transparent;
-                                    animate background { duration: Theme.d-hover; }
-                                    chip := HorizontalLayout {
-                                        padding-left: 10px;
-                                        padding-right: 10px;
-                                        spacing: 6px;
-                                        Rectangle {
-                                            width: 12px;
-                                            Rectangle {
-                                                y: (parent.height - self.height) / 2;
-                                                width: 12px;
-                                                height: 12px;
-                                                border-radius: 3px;
-                                                background: t.swatch;
-                                                border-width: 1px;
-                                                border-color: Theme.control-border;
-                                            }
-                                        }
-                                        Text { text: t.name; color: on ? Theme.text : Theme.text-secondary; font-size: 12px; vertical-alignment: center; }
-                                    }
-                                    cta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        accessible-role: radio-button;
-                                        accessible-label: t.name;
-                                        accessible-checked: on;
-                                        clicked => {
-                                            Prefs.terminal-theme = t.name;
-                                            Prefs.terminal-theme-picked(t.name);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ToggleRow {
-                            rule: true;
-                            label: "Select text to copy";
-                            tip: "Copies as soon as you finish selecting";
-                            on <=> Prefs.select-to-copy;
-                            toggled(v) => { Prefs.toggle-picked("select_to_copy", v); }
-                        }
-                        ToggleRow {
-                            rule: true;
-                            label: "Right-click to paste";
-                            on <=> Prefs.right-click-paste;
-                            toggled(v) => { Prefs.toggle-picked("right_click_paste", v); }
-                        }
-                        SetRow {
-                            rule: true;
-                            label: "Parallel file transfers";
-                            tip: "Files copied at once per connection in the Files view";
-                            Stepper {
-                                lo: 1;
-                                hi: 8;
-                                value <=> Prefs.sftp-parallel;
-                                changed(v) => { Prefs.sftp-parallel-picked(v); }
-                            }
+    flick := Flickable {
+        width: parent.width;
+        height: parent.height;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            x: 32px;
+            width: min(Theme.settings-content-width, flick.width - 64px);
+            padding-top: 28px;
+            padding-bottom: 48px;
+            alignment: start;
+            if root.section == 0: VerticalLayout {
+                SetHead { title: root.names[0]; }
+                SetSection {
+                    title: "Terminal text";
+                    SetRow {
+                        label: "Font";
+                        tip: "A new font applies the next time Altor Shell starts";
+                        Sel {
+                            sid: "font";
+                            label: Prefs.font-family;
+                            open => { Prefs.font-open(); }
                         }
                     }
-                    if root.section == 1: SetSection {
-                        title: "Behaviour";
-                        ToggleRow {
-                            label: "Confirm before pasting several lines";
-                            on <=> Prefs.confirm-paste;
-                            toggled(v) => { Prefs.toggle-picked("confirm_multiline_paste", v); }
-                        }
-                        ToggleRow {
-                            rule: true;
-                            label: "Reconnect when a connection drops";
-                            tip: "Up to 10 tries, a little longer apart each time.";
-                            on <=> Prefs.autoreconnect;
-                            toggled(v) => { Prefs.toggle-picked("autoreconnect", v); }
-                        }
-                        if Prefs.show-option-as-alt: ToggleRow {
-                            rule: true;
-                            label: "Use Option as Alt";
-                            on <=> Prefs.option-as-alt;
-                            toggled(v) => { Prefs.toggle-picked("option_as_alt", v); }
+                    SetRow {
+                        rule: true;
+                        label: "Text size";
+                        tip: "Ctrl + scroll changes it in a terminal";
+                        Stepper {
+                            unit: " px";
+                            value <=> Prefs.font-size;
+                            changed(v) => { Prefs.font-size-picked(v); }
                         }
                     }
-                    if root.section == 2: SetSection {
-                        title: "Sync · optional, your own altor-server, server only sees encrypted data";
-                        SetRow {
-                            label: "Status";
-                            tip: Prefs.sync-last-error;
-                            HorizontalLayout {
-                                spacing: 12px;
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    if Prefs.sync-spinning: Rectangle {
-                                        width: 12px;
-                                        Spinner { y: (parent.height - self.height) / 2; size: 12px; }
-                                    }
-                                    if !Prefs.sync-spinning: Rectangle {
-                                        width: 7px;
-                                        StatusDot { y: (parent.height - self.height) / 2; tone: Prefs.sync-tone; }
-                                    }
-                                    Text {
-                                        text: Prefs.sync-status;
-                                        color: Prefs.sync-tone == Tone.neutral ? Theme.muted : ToneColor.ink(Prefs.sync-tone);
-                                        font-size: 12.5px;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Btn { small: true; label: "Sync now"; enabled: Prefs.sync-on; clicked => { Prefs.sync-now(); } }
-                                }
-                            }
-                        }
-                        SetRow {
-                            rule: true;
-                            label: "Enable";
-                            tip: "Turning it off stops sync on this device only; the server and token stay saved.";
-                            Sw {
-                                on <=> Prefs.sync-enabled;
-                                toggled(v) => { Prefs.sync-enable(v, Prefs.sync-url, Prefs.sync-token); }
-                            }
-                        }
-                        SetRow {
-                            rule: true;
-                            label: "Server URL";
-                            Field {
-                                width: 260px;
-                                placeholder: "https://sync.example.com";
-                                enabled: !Prefs.sync-busy;
-                                text <=> Prefs.sync-url;
-                                accepted(text) => { Prefs.sync-save(text, Prefs.sync-token); }
-                            }
-                        }
-                        SetRow {
-                            rule: true;
-                            label: "Access token";
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Field {
-                                    width: 260px;
-                                    password: !root.show-token;
-                                    placeholder: Prefs.sync-token-saved ? "Saved · type a new one to replace it" : "Token from altor-server init";
-                                    enabled: !Prefs.sync-busy;
-                                    text <=> Prefs.sync-token;
-                                    accepted(text) => { Prefs.sync-save(Prefs.sync-url, text); }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Btn {
-                                        kind: 3;
-                                        small: true;
-                                        label: root.show-token ? "Hide" : "Show";
-                                        clicked => { root.show-token = !root.show-token; }
-                                    }
-                                }
-                            }
-                        }
-                        SetRow {
-                            rule: true;
-                            label: "Test connection";
-                            tip: "Checks the server answers and accepts the token. Nothing is uploaded.";
-                            HorizontalLayout {
-                                spacing: 8px;
-                                if Prefs.sync-busy: Rectangle {
-                                    width: 14px;
-                                    Spinner { y: (parent.height - self.height) / 2; }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Btn { small: true; label: "Test connection"; enabled: !Prefs.sync-busy; clicked => { Prefs.sync-test(Prefs.sync-url, Prefs.sync-token); } }
-                                }
-                            }
-                        }
-                        if Prefs.sync-note != "": HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            padding-bottom: 10px;
-                            Text {
-                                text: Prefs.sync-note;
-                                color: Prefs.sync-note-tone == Tone.neutral ? Theme.muted : ToneColor.ink(Prefs.sync-note-tone);
-                                font-size: 12px;
-                                wrap: word-wrap;
-                            }
-                        }
-                        // The server holds another vault: nothing is synced. Leaving the card alone is the cancel.
-                        if Prefs.sync-mismatch: VerticalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            padding-top: 4px;
-                            padding-bottom: 12px;
-                            Rectangle {
-                                height: other-vault.preferred-height;
-                                border-radius: Theme.radius-card;
-                                border-width: 1px;
-                                border-color: Theme.danger.with-alpha(0.35);
-                                background: Theme.danger.with-alpha(0.07);
-                                other-vault := VerticalLayout {
-                                    padding-top: 12px;
-                                    padding-bottom: 12px;
-                                    padding-left: 14px;
-                                    padding-right: 14px;
-                                    spacing: 8px;
-                                    Text { text: "This server holds a different vault"; color: Theme.danger; font-size: Theme.font-md; font-weight: 600; wrap: word-wrap; }
-                                    Text {
-                                        text: "Sync stopped so the two vaults do not mix. Replace this device's vault with the server's; the current one is kept as a backup file.";
-                                        color: Theme.text-secondary;
-                                        font-size: 12.5px;
-                                        wrap: word-wrap;
-                                    }
-                                    HorizontalLayout {
-                                        alignment: start;
-                                        Btn { kind: 2; label: "Replace this device's vault…"; clicked => { Prefs.sync-replace(); } }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if root.section == 3: SetSection {
-                        title: "Vault access";
-                        SetRow {
-                            label: "Master password";
-                            tip: "Opens the vault. It never leaves this device and cannot be recovered.";
-                            Btn { label: "Change master password…"; clicked => { Prefs.change-password(); } }
-                        }
-                        ToggleRow {
-                            rule: true;
-                            label: "Remember on this device";
-                            tip: "Keeps the vault key in " + VaultUi.keychain + " so Altor Shell opens without the password. Other apps running as you can read it there. Lock always asks for the password.";
-                            on <=> VaultUi.remember;
-                            toggled(v) => { Prefs.remember-picked(v); }
-                        }
-                    }
-                    if root.section == 4: Rectangle {
-                        max-width: Theme.settings-content-width;
-                        height: card.preferred-height;
-                        border-radius: Theme.radius-group;
-                        border-width: 1px;
-                        border-color: Theme.line;
-                        background: Theme.card-raised;
-                        card := HorizontalLayout {
-                            padding: 14px;
-                            padding-left: 16px;
-                            padding-right: 16px;
-                            spacing: 14px;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 38px;
-                                    height: 38px;
-                                    border-radius: 10px;
-                                    background: @linear-gradient(135deg, Theme.accent 0%, Theme.violet 100%);
-                                    Text { text: "AS"; color: Theme.on-accent; font-size: Theme.font-md; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
+                    SetBlock {
+                        rule: true;
+                        label: "Colour scheme";
+                        label-height: 21px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            for t in Prefs.themes: SchemeCard {
                                 horizontal-stretch: 1;
-                                spacing: 2px;
+                                scheme: t;
+                                on: t.name == Prefs.terminal-theme;
+                                picked => {
+                                    Prefs.terminal-theme = t.name;
+                                    Prefs.terminal-theme-picked(t.name);
+                                }
+                            }
+                        }
+                    }
+                    SetBlock {
+                        rule: true;
+                        label: "Preview";
+                        TermPreview { scheme: Prefs.scheme; size: Prefs.font-size * 1px; }
+                    }
+                }
+            }
+            if root.section == 1: VerticalLayout {
+                SetHead { title: root.names[1]; }
+                SetSection {
+                    title: "Behaviour";
+                    ToggleRow {
+                        label: "Select text to copy";
+                        tip: "Copies as soon as you finish selecting";
+                        on <=> Prefs.select-to-copy;
+                        toggled(v) => { Prefs.toggle-picked("select_to_copy", v); }
+                    }
+                    ToggleRow {
+                        rule: true;
+                        label: "Right-click to paste";
+                        on <=> Prefs.right-click-paste;
+                        toggled(v) => { Prefs.toggle-picked("right_click_paste", v); }
+                    }
+                    ToggleRow {
+                        rule: true;
+                        label: "Confirm before pasting several lines";
+                        tip: "Stops a pasted script from running line by line";
+                        on <=> Prefs.confirm-paste;
+                        toggled(v) => { Prefs.toggle-picked("confirm_multiline_paste", v); }
+                    }
+                    ToggleRow {
+                        rule: true;
+                        label: "Reconnect when a connection drops";
+                        tip: "Tries again for a minute, then waits for you";
+                        on <=> Prefs.autoreconnect;
+                        toggled(v) => { Prefs.toggle-picked("autoreconnect", v); }
+                    }
+                    if Prefs.show-option-as-alt: ToggleRow {
+                        rule: true;
+                        label: "Use Option as Alt";
+                        tip: "macOS only";
+                        on <=> Prefs.option-as-alt;
+                        toggled(v) => { Prefs.toggle-picked("option_as_alt", v); }
+                    }
+                    // Elsewhere the setting does nothing: shown off and disabled.
+                    if !Prefs.show-option-as-alt: ToggleRow {
+                        rule: true;
+                        label: "Use Option as Alt";
+                        tip: "macOS only";
+                        enabled: false;
+                        on: false;
+                    }
+                }
+                Rectangle { height: 26px; }
+                SetSection {
+                    step: 2;
+                    title: "Files";
+                    title-height: 21px;
+                    SetRow {
+                        label: "Parallel file transfers";
+                        tip: "Files copied at once per connection in the Files view";
+                        Stepper {
+                            lo: 1;
+                            hi: 8;
+                            value <=> Prefs.sftp-parallel;
+                            changed(v) => { Prefs.sftp-parallel-picked(v); }
+                        }
+                    }
+                }
+            }
+            if root.section == 2: VerticalLayout {
+                SetHead { title: root.names[2]; sub: root.subs[2]; }
+                SetSection {
+                    SetRow {
+                        label: "Enable sync";
+                        tip: "Keep hosts, keys and rules the same on every device";
+                        Sw {
+                            on <=> Prefs.sync-enabled;
+                            toggled(v) => {
+                                if v { root.sync-open = true; }
+                                Prefs.sync-enable(v, Prefs.sync-url, Prefs.sync-token);
+                            }
+                        }
+                    }
+                }
+                // The server and the danger zone fold away while sync is off and nothing is set up.
+                Collapse {
+                    open: root.sync-open || Prefs.sync-enabled || Prefs.sync-url != "" || Prefs.sync-token-saved || Prefs.sync-mismatch;
+                    VerticalLayout {
+                        padding-top: 26px;
+                        spacing: 26px;
+                        SetSection {
+                            step: 2;
+                            title: "Server";
+                            SetBlock {
                                 HorizontalLayout {
-                                    alignment: start;
-                                    spacing: 6px;
-                                    Text { text: "Altor Shell"; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
-                                    Text { text: Prefs.version; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                                    spacing: 12px;
+                                    FieldLabel {
+                                        horizontal-stretch: 1;
+                                        text: "Server URL";
+                                        Field {
+                                            mono: true;
+                                            placeholder: "https://sync.example.net";
+                                            enabled: !Prefs.sync-busy;
+                                            text <=> Prefs.sync-url;
+                                            accepted(text) => { Prefs.sync-save(text, Prefs.sync-token); }
+                                        }
+                                    }
+                                    FieldLabel {
+                                        horizontal-stretch: 1;
+                                        text: "Access token";
+                                        Field {
+                                            mono: true;
+                                            password: true;
+                                            revealable: true;
+                                            placeholder: Prefs.sync-token-saved ? "Saved · type a new one to replace it" : "Token from altor-server init";
+                                            enabled: !Prefs.sync-busy;
+                                            text <=> Prefs.sync-token;
+                                            accepted(text) => { Prefs.sync-save(Prefs.sync-url, text); }
+                                        }
+                                    }
                                 }
-                                Text { text: "MIT License · open source"; color: Theme.muted; font-size: 12px; }
                             }
-                            VerticalLayout {
-                                alignment: center;
+                            SetRow {
+                                rule: true;
+                                label: "Status";
+                                tip: Prefs.sync-status;
+                                tip-color: Prefs.sync-tone == Tone.danger || Prefs.sync-tone == Tone.warn ? ToneColor.ink(Prefs.sync-tone) : Theme.muted;
                                 Btn {
-                                    kind: 4;
-                                    small: true;
-                                    label: "Third-party notices";
-                                    clicked => { Prefs.open-notices(); }
+                                    label: "Test connection";
+                                    icon: Icons.plug;
+                                    icon-size: 14px;
+                                    busy: Prefs.sync-busy;
+                                    clicked => { Prefs.sync-test(Prefs.sync-url, Prefs.sync-token); }
+                                }
+                                Btn {
+                                    kind: 1;
+                                    label: Prefs.sync-spinning ? "Syncing…" : "Sync now";
+                                    icon: Icons.retry;
+                                    icon-size: 14px;
+                                    busy: Prefs.sync-spinning;
+                                    enabled: Prefs.sync-on;
+                                    clicked => { Prefs.sync-now(); }
                                 }
                             }
-                            // Its own height (logo, version and link lines), so the card grows around it instead of it spilling out.
-                            VerticalLayout {
-                                alignment: center;
-                                AboutSlint { width: 160px; }
+                            // The last failure, and the outcome of a save or a test.
+                            if Prefs.sync-last-error != "" || Prefs.sync-note != "": VerticalLayout {
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                padding-bottom: 12px;
+                                spacing: 4px;
+                                if Prefs.sync-last-error != "": Text { text: Prefs.sync-last-error; color: Theme.dim; font-size: Theme.font-sm; wrap: word-wrap; }
+                                if Prefs.sync-note != "": Text {
+                                    text: Prefs.sync-note;
+                                    color: Prefs.sync-note-tone == Tone.neutral ? Theme.muted : ToneColor.ink(Prefs.sync-note-tone);
+                                    font-size: Theme.font-sm;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        SetSection {
+                            step: 3;
+                            title: "Danger zone";
+                            // A server holding another vault stops sync; replacing is how to take its vault.
+                            SetRow {
+                                label: "Replace this device's vault…";
+                                tip: Prefs.sync-mismatch ? "This server holds a different vault, so sync stopped. Replace takes it; the current one is kept as a backup file." : "Takes the server's vault; the current one is kept as a backup file";
+                                tip-color: Prefs.sync-mismatch ? Theme.danger : Theme.muted;
+                                Btn { kind: 2; label: "Replace…"; clicked => { Prefs.sync-replace(); } }
                             }
                         }
                     }
                 }
             }
-            ScrollThumb {
-                x: parent.width - 8px;
-                height: parent.height;
-                viewport: flick.height;
-                content: flick.content-height;
-                offset: -flick.content-y;
+            if root.section == 3: VerticalLayout {
+                SetHead { title: root.names[3]; }
+                SetSection {
+                    title: "Vault access";
+                    SetRow {
+                        label: "Master password";
+                        tip: "Opens the vault. It never leaves this device and cannot be recovered.";
+                        Btn { label: "Change master password…"; clicked => { Prefs.change-password(); } }
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Remember on this device";
+                        tip: "Skip the password when Altor Shell starts";
+                        Sel {
+                            sid: "remember";
+                            label: VaultUi.remember ? Prefs.remember-for : "Never";
+                            open => { Prefs.remember-open(); }
+                        }
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Lock now";
+                        tip: "Closes every connection and locks the vault";
+                        Btn { label: "Lock"; icon: Icons.lock; icon-size: 14px; clicked => { Prefs.lock-now(); } }
+                    }
+                }
+            }
+            if root.section == 4: VerticalLayout {
+                SetHead { title: root.names[4]; }
+                SetSection {
+                    HorizontalLayout {
+                        padding: 22px;
+                        spacing: 18px;
+                        Rectangle {
+                            width: 56px;
+                            height: 56px;
+                            border-radius: 14px;
+                            background: @linear-gradient(145deg, Theme.accent.with-alpha(0.25) 0%, Theme.accent.with-alpha(0.08) 100%);
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.3);
+                            Icon { source: Icons.termsq; width: 28px; height: 28px; tint: Theme.accent; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { height: 26px; text: "Altor Shell"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+                            Text { height: 19px; text: "Version " + Prefs.version + " · MIT License · open source"; color: Theme.muted; font-size: Theme.font-md; vertical-alignment: center; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Btn { label: "Third-party notices"; clicked => { Prefs.open-notices(); } }
+                        }
+                    }
+                }
+                // Slint's royalty-free licence asks for this attribution in the app.
+                HorizontalLayout {
+                    padding-top: 16px;
+                    alignment: start;
+                    AboutSlint { width: 160px; }
+                }
+            }
+            if root.section == 5: BackupSection {
+                SetHead { title: root.names[5]; sub: root.subs[5]; }
+                SetSection {
+                    title: "Backup file";
+                    SetRow {
+                        label: "Export backup";
+                        tip: "An encrypted .altorbackup file with your hosts, keys, known hosts and forwards";
+                        Btn { label: "Export…"; icon: Icons.download; icon-size: 14px; clicked => { BackupBridge.open-export(false); } }
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Restore backup";
+                        tip: "Add the items of a backup to this vault, or replace this vault with it";
+                        Btn { label: "Restore…"; icon: Icons.upload; icon-size: 14px; clicked => { BackupBridge.open-restore(); } }
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Last export";
+                        tip: BackupBridge.last-export != "" ? BackupBridge.last-export : "Never exported from this device";
+                    }
+                }
+                Rectangle { height: 26px; }
+                SetSection {
+                    step: 2;
+                    title: "Old vaults kept on this device";
+                    hint: "These files still hold your keys, encrypted with their old password. Delete them once you no longer need them.";
+                    for v[i] in BackupBridge.old-vaults: SetRow {
+                        rule: i > 0;
+                        mono: true;
+                        label: v.name;
+                        tip: v.desc + " · opens with its old master password";
+                        Btn {
+                            label: "Restore from it…";
+                            clicked => {
+                                BackupBridge.open-restore();
+                                BackupBridge.restore-pick-old(v.name);
+                            }
+                        }
+                        IconButton {
+                            icon: Icons.trash;
+                            icon-size: 14px;
+                            tint: Theme.danger;
+                            accessible-role: button;
+                            accessible-label: "Delete " + v.name;
+                            clicked => { BackupBridge.delete-old-vault(v.name); }
+                        }
+                    }
+                    if BackupBridge.old-vaults.length == 0: SetRow {
+                        label: "None";
+                        tip: "When this device switches to another vault, the old one is kept here";
+                    }
+                }
             }
         }
-            }
-        }
+    }
+    ScrollThumb {
+        x: parent.width - 8px;
+        height: parent.height;
+        viewport: flick.height;
+        content: flick.content-height;
+        offset: -flick.content-y;
     }
     }
 }

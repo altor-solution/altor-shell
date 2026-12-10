@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use altor_shell_core::vault::{KIND_FORWARD, KIND_GROUP, KIND_HOST, KIND_KEY, KIND_KNOWN_HOST};
+use altor_shell_core::{settings, store, sync};
 use slint::{ComponentHandle, ModelRc, Timer, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
-use crate::{App, BackupBridge, BackupFile, BackupIncludes, BackupKindRow, BackupStatus, OldVault, Ov, overlay};
+use crate::{App, BackupBridge, BackupCounts, BackupFile, BackupIncludes, BackupKindRow, BackupStatus, OldVault, Ov, files, overlay, vault_ui};
 
 /// Debug builds simulate the seams that are not built yet; release builds refuse them.
 pub(crate) const PREVIEW: bool = cfg!(debug_assertions);
@@ -70,7 +72,6 @@ pub(crate) struct KindRow {
 
 /// A vault file a replace kept on this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "read by the Backup page's old-vault list")]
 pub(crate) struct OldVaultInfo {
     pub name: String,
     pub path: PathBuf,
@@ -80,7 +81,6 @@ pub(crate) struct OldVaultInfo {
 
 /// The last export made from this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "`at` is read by the Backup page's last-export line")]
 pub(crate) struct LastExport {
     pub file: PathBuf,
     pub items: usize,
@@ -216,6 +216,7 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
             }
         }
     });
+    b.on_password_score(|password| password_score(password.as_str()));
     b.on_delete_old_vault({
         let ctx = ctx.clone();
         move |name| {
@@ -247,6 +248,7 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
 pub(crate) fn open_export(ctx: &Rc<AppCtx>, locked: bool) {
     let Some(ui) = ctx.app.upgrade() else { return };
     let b = ui.global::<BackupBridge>();
+    b.set_counts(live_counts());
     b.set_export_locked(locked);
     b.set_export_status(status(false, ""));
     overlay::show_modal(&ui, "backup-export");
@@ -270,10 +272,26 @@ pub(crate) fn open_restore(ctx: &Rc<AppCtx>) {
     overlay::show_modal(&ui, "backup-restore");
 }
 
+/// Item counts of the vault for the Include boxes, from its plaintext metadata (so also while it is locked).
+fn live_counts() -> BackupCounts {
+    let Some(counts) = vault_ui::live_counts() else { return BackupCounts::default() };
+    let n = |kind: &str| count(counts.get(kind).copied().unwrap_or(0));
+    BackupCounts { hosts: n(KIND_HOST), keys: n(KIND_KEY), known_hosts: n(KIND_KNOWN_HOST), forwards: n(KIND_FORWARD), groups: n(KIND_GROUP) }
+}
+
+/// A file is being dragged over the window: the drop zone lights up while the Restore dialog waits for a file.
+#[allow(dead_code, reason = "called by the window hook once it routes hovered files here")]
+pub(crate) fn os_hover(ctx: &Rc<AppCtx>, over: bool) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let waiting = ui.global::<Ov>().get_modal() == "backup-restore" && ui.global::<BackupBridge>().get_restore_step() == 0;
+    ui.global::<BackupBridge>().set_drop_over(over && waiting);
+}
+
 /// A file dropped on the window: taken as the backup to restore while the Restore dialog waits for one. Returns
 /// whether it was taken.
 pub(crate) fn on_dropped_file(ctx: &Rc<AppCtx>, path: &Path) -> bool {
     let Some(ui) = ctx.app.upgrade() else { return false };
+    ui.global::<BackupBridge>().set_drop_over(false);
     if ui.global::<Ov>().get_modal() != "backup-restore" || ui.global::<BackupBridge>().get_restore_step() != 0 {
         return false;
     }
@@ -304,6 +322,23 @@ pub(crate) fn check_backup_password(password: &str, confirm: &str, use_master: b
     Ok(())
 }
 
+/// How strong a password looks, as the meter shows it: 0 empty, else 1 to 4 — a point each for 8 and 12 characters,
+/// for mixing upper and lower case, and for mixing digits and symbols.
+pub(crate) fn password_score(password: &str) -> i32 {
+    if password.is_empty() {
+        return 0;
+    }
+    let len = password.chars().count();
+    let has = |f: fn(char) -> bool| password.chars().any(f);
+    let points = [
+        len >= 8,
+        len >= 12,
+        has(char::is_uppercase) && has(char::is_lowercase),
+        has(|c| c.is_ascii_digit()) && has(|c| !c.is_alphanumeric() && c != '_'),
+    ];
+    points.iter().filter(|p| **p).count().max(1) as i32
+}
+
 fn file_info(path: &Path) -> BackupFileInfo {
     let name = file_name_of(path);
     let is_vault = !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("altorbackup"));
@@ -312,7 +347,11 @@ fn file_info(path: &Path) -> BackupFileInfo {
 
 /// Takes `path` as the file to restore and moves the dialog to its password step.
 fn choose_file(ui: &App, path: &Path) {
-    let info = file_info(path);
+    let mut info = file_info(path);
+    // An old vault of this device: what the Backup page says of it.
+    if let Some(old) = old_vaults().into_iter().find(|v| v.path == path) {
+        info.meta = old_vault_desc(&old, now_secs());
+    }
     let b = ui.global::<BackupBridge>();
     b.set_restore_file(BackupFile { name: info.name.as_str().into(), meta: info.meta.as_str().into(), is_vault: info.is_vault });
     b.set_restore_status(status(false, ""));
@@ -420,19 +459,33 @@ fn submit_apply(ui: &App, mode: RestoreMode) {
     });
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn secs_of(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// "Replaced Dec 8 · 32.0 KB": when the vault was set aside and its size (its item count is unknown while locked).
+fn old_vault_desc(v: &OldVaultInfo, now: u64) -> String {
+    format!("Replaced {} · {}", files::format_modified(secs_of(v.replaced_at), now, 0), files::format_size(v.size))
+}
+
 /// Puts the old vault list and the last export line on the Backup page.
 fn refresh_old_vaults(ui: &App) {
-    let rows: Vec<OldVault> = old_vaults().iter().map(|v| OldVault { name: v.name.as_str().into(), desc: Default::default() }).collect();
+    let now = now_secs();
+    let rows: Vec<OldVault> = old_vaults().iter().map(|v| OldVault { name: v.name.as_str().into(), desc: old_vault_desc(v, now).into() }).collect();
     let b = ui.global::<BackupBridge>();
     b.set_old_vaults(ModelRc::new(VecModel::from(rows)));
     b.set_last_export(last_export_text().into());
 }
 
-/// "21 items · altor-backup-2026-12-10.altorbackup", or "" when nothing was exported.
+/// "Today 00:35 · 21 items · altor-backup-2026-12-10.altorbackup", or "" when nothing was exported.
 fn last_export_text() -> String {
     let Some(last) = last_export() else { return String::new() };
     let name = file_name_of(&last.file);
-    format!("{} items · {name}", last.items)
+    format!("{} · {} items · {name}", files::format_modified(secs_of(last.at), now_secs(), 0), last.items)
 }
 
 /// Runs `done` with `result`: after `delay` on the event loop in a preview (while the window exists), at once
@@ -504,9 +557,25 @@ fn apply_restore_with(preview: bool, _preview_id: u64, mode: RestoreMode) -> Res
     Ok(RestoreDone { added: 9, copies: 1, already: 11, replaced: mode == RestoreMode::Replace })
 }
 
-/// Old vault files kept on this device. None are listed yet.
+/// The directory the vault database lives in: beside the settings file.
+fn data_dir() -> Option<PathBuf> {
+    settings::default_path()?.parent().map(Path::to_path_buf)
+}
+
+/// Old vault files kept on this device: the copy a replace leaves beside the vault database (`altor.db.bak`).
 pub(crate) fn old_vaults() -> Vec<OldVaultInfo> {
-    Vec::new()
+    data_dir().map(|dir| old_vaults_in(&dir)).unwrap_or_default()
+}
+
+/// The old vault files in `dir`: only the one name a replace writes there, never any other file.
+fn old_vaults_in(dir: &Path) -> Vec<OldVaultInfo> {
+    let path = sync::backup_path(&store::db_path(dir));
+    let Ok(meta) = std::fs::metadata(&path) else { return Vec::new() };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let replaced_at = meta.modified().unwrap_or(UNIX_EPOCH);
+    vec![OldVaultInfo { name: file_name_of(&path), path, replaced_at, size: meta.len() }]
 }
 
 /// The path of the old vault file `name`; only a name `old_vaults` lists has one.
@@ -514,12 +583,25 @@ pub(crate) fn old_vault_file(name: &str) -> Option<PathBuf> {
     old_vaults().into_iter().find(|v| v.name == name).map(|v| v.path)
 }
 
-/// Deletes the old vault file `name`; any name `old_vaults` does not list is refused.
+/// Deletes the old vault file `name` and the files SQLite keeps beside it; any name `old_vaults` does not list is
+/// refused.
 pub(crate) fn delete_old_vault(name: &str) -> Result<(), String> {
-    if old_vault_file(name).is_none() {
+    let Some(dir) = data_dir() else { return Err(format!("{name} is not an old vault on this device")) };
+    delete_old_vault_in(&dir, name)
+}
+
+fn delete_old_vault_in(dir: &Path, name: &str) -> Result<(), String> {
+    let Some(old) = old_vaults_in(dir).into_iter().find(|v| v.name == name) else {
         return Err(format!("{name} is not an old vault on this device"));
+    };
+    std::fs::remove_file(&old.path).map_err(|e| e.to_string())?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sibling = old.path.as_os_str().to_owned();
+        sibling.push(suffix);
+        // Absent is the normal case.
+        let _ = std::fs::remove_file(PathBuf::from(sibling));
     }
-    not_built()
+    Ok(())
 }
 
 /// The last export made from this device while the app runs.
@@ -530,6 +612,93 @@ pub(crate) fn last_export() -> Option<LastExport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh directory under the system temp dir, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!("altor-backup-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn touch(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_backup_password_needs_ten_characters_typed_the_same_twice() {
+        assert!(check_backup_password("123456789", "123456789", false).is_err(), "nine characters");
+        assert!(check_backup_password("correct horse", "correct hors", false).is_err(), "the two differ");
+        assert_eq!(check_backup_password("correct horse", "correct horse", false), Ok(()));
+    }
+
+    #[test]
+    fn using_the_master_password_needs_no_backup_password() {
+        assert_eq!(check_backup_password("", "", true), Ok(()));
+    }
+
+    #[test]
+    fn the_strength_meter_grows_with_length_and_mix() {
+        assert_eq!(password_score(""), 0);
+        assert_eq!(password_score("abc"), 1);
+        assert_eq!(password_score("abcdefgh"), 1);
+        assert_eq!(password_score("abcdefghijkl"), 2);
+        assert_eq!(password_score("Abcdefghijkl"), 3);
+        assert_eq!(password_score("Abcdefghij1!"), 4);
+    }
+
+    #[test]
+    fn the_old_vault_list_holds_only_the_copy_a_replace_left() {
+        let dir = TempDir::new("list");
+        assert!(old_vaults_in(&dir.0).is_empty(), "nothing kept yet");
+        dir.touch("altor.db");
+        dir.touch("altor.db.bak-wal");
+        dir.touch("other.bak");
+        assert!(old_vaults_in(&dir.0).is_empty(), "the vault and unrelated files are not old vaults");
+        dir.touch("altor.db.bak");
+        let found = old_vaults_in(&dir.0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "altor.db.bak");
+        assert_eq!(found[0].size, 1);
+    }
+
+    #[test]
+    fn deleting_an_old_vault_removes_it_and_its_sqlite_files_only() {
+        let dir = TempDir::new("delete");
+        let vault = dir.touch("altor.db");
+        let bak = dir.touch("altor.db.bak");
+        let siblings = ["altor.db.bak-wal", "altor.db.bak-shm", "altor.db.bak-journal"].map(|n| dir.touch(n));
+        let other = dir.touch("notes.bak");
+        assert_eq!(delete_old_vault_in(&dir.0, "altor.db.bak"), Ok(()));
+        assert!(!bak.exists());
+        assert!(siblings.iter().all(|s| !s.exists()));
+        assert!(vault.exists() && other.exists(), "nothing else is touched");
+    }
+
+    #[test]
+    fn a_name_the_list_does_not_hold_is_never_deleted() {
+        let dir = TempDir::new("refuse");
+        let vault = dir.touch("altor.db");
+        let bak = dir.touch("altor.db.bak");
+        let other = dir.touch("notes.bak");
+        for name in ["altor.db", "../altor.db", "notes.bak", "altor.db.bak-wal", "", bak.to_str().unwrap()] {
+            assert!(delete_old_vault_in(&dir.0, name).is_err(), "{name:?} is refused");
+        }
+        assert!(vault.exists() && bak.exists() && other.exists(), "nothing was deleted");
+    }
 
     #[test]
     fn release_builds_never_report_a_backup_or_restore_that_did_not_happen() {
