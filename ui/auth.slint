@@ -2,6 +2,7 @@ import { Theme, Ease } from "theme.slint";
 import { Icon, Icons, IconButton } from "primitives.slint";
 import { Btn, Sw, Avatar, DashedFrame } from "controls.slint";
 import { VaultUi } from "vault-unlock.slint";
+import { Ov } from "state.slint";
 
 // The three ways a device holds its vault; one tab each on the lock screen.
 export enum AuthMode { local, self-hosted, cloud }
@@ -206,7 +207,7 @@ component AuthLabel inherits HorizontalLayout {
 }
 
 // A text input (`.inp`, 34 px): soft fill, a 1 px edge with a stronger bottom stroke that turns into a 2 px accent
-// line while focused. `lead`: a dim glyph inside its left end. A password gets an eye button; `mark` 1 / 2 shows a
+// line while focused. `lead`: a muted glyph inside its left end. A password gets an eye button; `mark` 1 / 2 shows a
 // green tick or a red cross at the right end instead.
 component AuthInput inherits Rectangle {
     in-out property <string> text <=> input.text;
@@ -231,7 +232,9 @@ component AuthInput inherits Rectangle {
     init => { root.id = AuthFocus.next; AuthFocus.next += 1; }
     property <bool> has-focus: input.has-focus;
     changed has-focus => { if root.has-focus { AuthFocus.owner = root.id; } }
-    out property <bool> focused: Theme.still ? AuthFocus.owner == root.id : input.has-focus;
+    // Only while the lock screen holds the keys: a dialog opened over it (export) takes them, and the field under its
+    // scrim shows unfocused.
+    out property <bool> focused: (Theme.still ? AuthFocus.owner == root.id : input.has-focus) && Ov.modal == "";
     property <bool> shown;
     property <bool> trail: (root.password && root.revealable) || root.mark != 0;
     // Text starts after the 1 px edge and 11 px of padding (32 with a lead glyph); 36 px are kept for an end button.
@@ -295,8 +298,9 @@ component AuthInput inherits Rectangle {
             mouse-cursor: MouseCursor.text;
             clicked => { input.focus(); }
         }
-        // The glyph sits 2 px under the middle, where the boards' inline icon lands.
-        if root.lead.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2 + 2px; source: root.lead; width: 14px; height: 14px; tint: Theme.dim; }
+        // The glyph sits 2 px under the middle, where the boards' inline icon lands, in the board's muted (its lock
+        // screen's `.lead` rule colours this glyph as well as the sub-line).
+        if root.lead.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2 + 2px; source: root.lead; width: 14px; height: 14px; tint: Theme.muted; }
         input := TextInput {
             x: root.pad-left;
             width: parent.width - root.pad-left - root.pad-right;
