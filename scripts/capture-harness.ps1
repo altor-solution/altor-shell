@@ -312,6 +312,7 @@ function Capture([string]$page, [string]$theme, [string]$png) {
 
 $bad = @()
 $late = $false
+$captureLock = New-Object System.Threading.Mutex($false, 'Global\altor-shell-visual-capture')
 foreach ($theme in ($Themes -split '[,\s]+' | Where-Object { $_ })) {
     foreach ($page in $pageList) {
         $png = Join-Path $Out "$page-$theme.png"
@@ -319,7 +320,13 @@ foreach ($theme in ($Themes -split '[,\s]+' | Where-Object { $_ })) {
         # A capture whose window lost the foreground while it settled or was grabbed is taken again, up to $Tries times;
         # the last one stands, marked inactive.
         for ($try = 1; $try -le $Tries; $try++) {
+            # One capture at a time on this machine: every capture raises its window to the foreground, so two gate runs
+            # (other worktrees) would take it from each other.
+            $held = $false
+            try { $held = $captureLock.WaitOne([TimeSpan]::FromMinutes(15)) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+            if (-not $held) { Write-Host "warning: another capture held the machine-wide capture lock for 15 min; capturing anyway" }
             try { $lines = Capture $page $theme $png } catch { Write-Host "FAIL $page $theme $_"; if ("$_" -like 'frame late*') { $late = $true }; break }
+            finally { if ($held) { $captureLock.ReleaseMutex() } }
             if (-not $script:lost -or $try -eq $Tries) { $lines; break }
             Write-Host "$page $theme lost the foreground while captured: capturing again ($($try + 1)/$Tries)"
             Remove-Item -Force -ErrorAction SilentlyContinue $files
