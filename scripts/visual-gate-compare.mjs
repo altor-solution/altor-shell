@@ -166,9 +166,10 @@ function textBoxesIn(textBoxes, area, w, h, aa) {
  * Boxes whose ink differs: missing on one side, its bounding box off, or its colour. Text: an edge may be `inkBox` px
  * off, a left or right edge `inkBoxPerPx` px more per px of ink width (text measures longer runs a little differently
  * in Slint); colour within `inkColour`. Icons and `aa` rects are shapes: every edge within `iconInkBox`, the centre
- * within `iconInkCentre`, colour within `iconInkColour`.
+ * within `iconInkCentre`, colour within `iconInkColour`. An icon box is judged against `iconMock` when given (the
+ * board rasterized on the CPU, as the app rasterizes its icons), every other box against `mock`.
  */
-function inkFails(mock, app, boxes, th) {
+function inkFails(mock, app, boxes, th, iconMock) {
   const fails = [];
   // Each judged text and icon box's own rect: the widening of a one-character box reaches into its neighbour's glyph,
   // which the neighbour's box judges. `aa` rects lie over shapes, not glyphs: they neither own nor give up pixels.
@@ -176,7 +177,7 @@ function inkFails(mock, app, boxes, th) {
   for (const { raw } of boxes) if (raw) fillMask(cover, mock.width, raw, 1);
   for (const { t, r, raw } of boxes) {
     const own = raw ? { cover, raw } : null;
-    const m = inkOf(mock, r, own), p = inkOf(app, r, own);
+    const m = inkOf(t.kind === 'icon' && iconMock ? iconMock : mock, r, own), p = inkOf(app, r, own);
     let reason = null;
     if (!m.ink && !p.ink) continue;
     if (!m.ink || !p.ink) {
@@ -200,7 +201,8 @@ function inkFails(mock, app, boxes, th) {
 
 /**
  * Compares a static scene. `opts`: `textBoxes` (mockup DOM boxes `{x, y, w, h, text, kind?}`), `masks` (`{rect}`),
- * `aa` (`{rect}` judged as an icon box), `region` (list of rects; none = whole image), `tolerance`, `clusterMin`,
+ * `aa` (`{rect}` judged as an icon box), `iconMock` (the same mockup frame rasterized on the CPU: the reference of
+ * the icon boxes' ink), `region` (list of rects; none = whole image), `tolerance`, `clusterMin`,
  * `totalMax` (percent of compared pixels), `inkBox` (px), `inkBoxPerPx`, `inkColour` (per channel), `iconInkBox`,
  * `iconInkCentre`, `iconInkColour`. Returns the verdict, the failures and a diff image.
  */
@@ -230,7 +232,7 @@ export function compareStatic(mock, app, opts) {
   const failing = all.filter((c) => c.count >= clusterMin);
   const totalPct = compared ? (diffPixels / compared) * 100 : 0;
 
-  const textFails = inkFails(mock, app, boxes, opts);
+  const textFails = inkFails(mock, app, boxes, opts, opts.iconMock);
 
   const reasons = [];
   if (failing.length) reasons.push(`${failing.length} pixel cluster(s) of >= ${clusterMin}px`);
@@ -270,15 +272,15 @@ export function compareStatic(mock, app, opts) {
 /**
  * Compares one motion frame by 8x8 cell means. `opts`: `region`, `masks`, `motionTolerance` (per channel mean),
  * `motionThreshold` (percent of compared cells allowed to differ), and as for a static scene `textBoxes` (the
- * frame's mockup DOM boxes), `aa` and the ink thresholds: text, icon and `aa` pixels leave the cell means and are
- * judged by ink.
+ * frame's mockup DOM boxes), `aa`, `iconMock` and the ink thresholds: text, icon and `aa` pixels leave the cell means
+ * and are judged by ink.
  */
 export function compareCells(mock, app, opts) {
   checkSizes(mock, app);
   const { width: w, height: h } = mock;
   const area = areaMask(w, h, opts.region, opts.masks);
   const boxes = textBoxesIn(opts.textBoxes, area, w, h, opts.aa);
-  const textFails = boxes.length ? inkFails(mock, app, boxes, opts) : [];
+  const textFails = boxes.length ? inkFails(mock, app, boxes, opts, opts.iconMock) : [];
   for (const { r } of boxes) fillMask(area, w, r, 0);
   const image = shade(mock, area);
   const cells = [];

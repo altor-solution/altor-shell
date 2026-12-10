@@ -202,16 +202,18 @@ async function waitForFile(file, ms) {
 /**
  * Starts headless Chrome with a throwaway profile. Call `close()` in a `finally`. Text is rasterised in grayscale
  * (`--disable-lcd-text`) as the app's Skia renderer draws it: with subpixel AA the board's "Keychain" ink carried a
- * mean |ΔR−ΔB| of 61 (max 125) against the app's 2.9, and with the switch 2.7.
+ * mean |ΔR−ΔB| of 61 (max 125) against the app's 2.9, and with the switch 2.7. `cpuRaster`: the page is rasterized
+ * on the CPU (`--disable-gpu-rasterization`), as the app rasterizes its icons; otherwise identical.
  */
-export async function launchChrome({ chromePath } = {}) {
+export async function launchChrome({ chromePath, cpuRaster = false } = {}) {
   const exe = chromePath || process.env.CHROME_PATH || DEFAULT_CHROME;
   if (!fs.existsSync(exe)) throw new Error(`Chrome not found at ${exe} (set --chrome or CHROME_PATH)`);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'altor-visual-gate-chrome-'));
   const proc = spawn(exe, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     `--window-size=${WIDTH},${HEIGHT}`, '--force-device-scale-factor=1', '--hide-scrollbars',
-    '--force-color-profile=srgb', '--disable-lcd-text', '--no-first-run', '--no-default-browser-check', 'about:blank',
+    '--force-color-profile=srgb', '--disable-lcd-text', '--no-first-run', '--no-default-browser-check',
+    ...(cpuRaster ? ['--disable-gpu-rasterization'] : []), 'about:blank',
   ], { stdio: 'ignore' });
   let exited = false;
   proc.on('exit', () => { exited = true; });
@@ -423,7 +425,7 @@ const LEG_MARK_JS = '(() => { window.__vgPre = new Set(document.getAnimations())
  */
 const seekLegJs = (t) => `(() => {
   const now = document.timeline.currentTime, start = window.__vgStart;
-  const leg = document.getAnimations().filter((a) => !window.__vgPre.has(a));
+  const leg = document.getAnimations().filter((a) => !window.__vgPre.has(a) && a.animationName !== 'pulse');
   for (const a of leg) if (!start.has(a)) start.set(a, a.startTime ?? now);
   const first = Math.min(...leg.map((a) => start.get(a)));
   for (const a of leg) { a.pause(); a.currentTime = Math.max(0, ${Number(t)} - (start.get(a) - first)); }
@@ -442,6 +444,28 @@ const RESUME_LEG_JS = `(() => {
   return true;
 })()`;
 
+/**
+ * Where a motion frame holds the status pulse rings (ms into their loop): past 70 % of both the 2.4 s and the 2.2 s
+ * loop, where they have faded out. The screenshot harness holds the app's rings at the same time (`Theme.pulse-clock`,
+ * ui/theme.slint). Held at their first keyframe instead (opacity .7), the two renderers' rings differed by 14-23
+ * levels in six 8x8 cells of the sidebar and widened the avatar monograms' ink by 6 px; the rings at rest are judged in
+ * every still capture.
+ */
+export const PULSE_PIN_MS = 2000;
+
+/**
+ * Holds the status pulse rings (`.dot.on::after`, `.st.on i::after`, keyframes `pulse`) at `PULSE_PIN_MS`, and starts
+ * any ring a leg adds there too: the rings loop for ever, so a slowed frame caught them at whatever phase the page's
+ * clock had reached and the app's at another. A leg's seek leaves them alone.
+ */
+export const PIN_PULSE_JS = `(() => {
+  const s = document.createElement('style');
+  s.textContent = '.dot.on::after,.st.on i::after{animation-play-state:paused!important;animation-delay:-${PULSE_PIN_MS}ms!important}';
+  document.head.appendChild(s);
+  for (const a of document.getAnimations()) if (a.animationName === 'pulse') { a.pause(); a.currentTime = 0; }
+  return true;
+})()`;
+
 /** Captures a motion scene slowed down: `{frames: [{leg, pct, ms, image, seek, textBoxes}], region}`. */
 export async function captureMotion(browser, mockup, scene) {
   const { cdp } = browser;
@@ -450,6 +474,7 @@ export async function captureMotion(browser, mockup, scene) {
   const { sid, close } = await openScene(cdp, mockup, scene, { slow: true });
   try {
     await evaluate(cdp, sid, FINISH_ANIMATIONS_JS, 'finish entry animations');
+    await evaluate(cdp, sid, PIN_PULSE_JS, 'pin the pulse rings');
     const region = await resolveRegion(cdp, sid, scene.region);
     const frames = [];
     const tEnter = performance.now();

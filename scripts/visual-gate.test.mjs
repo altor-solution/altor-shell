@@ -10,8 +10,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cloneImage, decodePng, encodePng, makeImage } from './visual-gate-png.mjs';
 import { TEXT_INFLATE, compareCells, compareStatic } from './visual-gate-compare.mjs';
 import { runMotionCheck } from './motion-check.mjs';
-import { LEG_GAP_MS, TEXT_BOXES_JS, launchChrome, motionFrames } from './visual-gate-cdp.mjs';
-import { applyRequests, captureArgs, checkInventory, exitCode, loadManifest, parseRequests, regressions } from './visual-gate.mjs';
+import { LEG_GAP_MS, PIN_PULSE_JS, PULSE_PIN_MS, TEXT_BOXES_JS, launchChrome, motionFrames } from './visual-gate-cdp.mjs';
+import { applyRequests, captureArgs, captureClock, checkInventory, exitCode, loadManifest, parseRequests, regressions } from './visual-gate.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULTS = { tolerance: 6, clusterMin: 6, totalMax: 0.02, inkBox: 1, inkBoxPerPx: 0, inkColour: 10, iconInkBox: 0, iconInkCentre: 0.5, iconInkColour: 10, motionTolerance: 10, motionThreshold: 0.5 };
@@ -151,6 +151,44 @@ test('an icon is judged by its ink: other edge anti-aliasing passes, a 1 or 2 px
   assert.ok(r3.textFails.some((f) => f.kind === 'icon'), JSON.stringify(r3.textFails));
 });
 
+test('an icon is judged against the CPU-rasterized board, text against the default one; a real icon change still fails', () => {
+  // The default board's GPU raster draws the icon's strokes 20 levels darker than the CPU raster the app matches, and
+  // the CPU raster draws the word 10 levels lighter than the default board the text thresholds were measured on.
+  const iconBox = { x: 300, y: 60, w: 12, h: 12, text: 'icon', kind: 'icon' };
+  const wordBox = { x: 100, y: 200, w: 44, h: 14, text: 'word' };
+  const strokes = [1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1];
+  const draw = ({ iconAt = 300, stroke = [200, 204, 210], text = [228, 230, 234], glyph = 'ring' } = {}) => {
+    const img = page();
+    if (glyph === 'ring') {
+      rect(img, iconAt, 60, 12, 2, stroke); rect(img, iconAt, 70, 12, 2, stroke); rect(img, iconAt, 60, 2, 12, stroke); rect(img, iconAt + 10, 60, 2, 12, stroke);
+    } else {
+      // Another glyph in the same box: an "L".
+      rect(img, iconAt, 60, 2, 12, stroke); rect(img, iconAt, 70, 12, 2, stroke);
+    }
+    strokes.forEach((on, i) => { if (on) rect(img, 100 + i * 4, 201, 2, 12, text); });
+    return img;
+  };
+  const gpu = draw({ stroke: [180, 184, 190] });
+  const cpu = draw({ text: [238, 240, 244] });
+  const opts = { ...SHIPPED, textBoxes: [iconBox, wordBox], iconMock: cpu };
+  const app = draw();
+  const plain = compareStatic(gpu, app, { ...opts, iconMock: undefined });
+  assert.ok(plain.textFails.some((f) => f.kind === 'icon' && /ink colour/.test(f.reason)), 'against the GPU board the icon differs');
+  const r1 = compareStatic(gpu, app, opts);
+  assert.equal(r1.pass, true, r1.reasons.join('; ') + JSON.stringify(r1.textFails));
+  const r2 = compareStatic(gpu, draw({ text: [238, 240, 244] }), opts);
+  assert.ok(r2.textFails.some((f) => f.text === 'word' && /ink colour/.test(f.reason)), 'text is still judged against the GPU board');
+  const moved = compareStatic(gpu, draw({ iconAt: 302 }), opts);
+  assert.ok(moved.textFails.some((f) => f.kind === 'icon' && /ink box/.test(f.reason)), JSON.stringify(moved.textFails));
+  const tinted = compareStatic(gpu, draw({ stroke: [208, 212, 218] }), opts);
+  assert.ok(tinted.textFails.some((f) => f.kind === 'icon' && /ink colour/.test(f.reason)), JSON.stringify(tinted.textFails));
+  const other = compareStatic(gpu, draw({ glyph: 'L' }), opts);
+  assert.ok(other.textFails.some((f) => f.kind === 'icon'), JSON.stringify(other.textFails));
+  // Motion frames judge their icons the same way.
+  assert.equal(compareCells(gpu, app, opts).textFails.length, 0);
+  assert.ok(compareCells(gpu, draw({ iconAt: 302 }), opts).textFails.some((f) => f.kind === 'icon'));
+});
+
 test('text whose colour is 8 levels off fails', () => {
   const box = { x: 100, y: 200, w: 44, h: 14, text: 'word' };
   const mock = page();
@@ -277,6 +315,62 @@ test('text boxes: text under an opaque layer is dropped; text under a scrim or a
   } finally {
     await browser.close();
   }
+});
+
+test('the board holds its pulse rings faded out at one time of their loop, also one added later, and leaves other loops running', async () => {
+  const dir = tmpdir();
+  const file = path.join(dir, 'page.html');
+  fs.writeFileSync(file, `<!doctype html><style>@keyframes pulse{0%{transform:scale(1);opacity:.7}70%,100%{transform:scale(2.1);opacity:0}}
+@keyframes spin{to{transform:rotate(360deg)}}
+.dot,.st i{position:relative;display:inline-block;width:8px;height:8px}
+.dot.on::after{content:"";position:absolute;inset:-2.5px;border:2px solid green;animation:pulse 2.4s ease-out infinite}
+.st.on i::after{content:"";position:absolute;inset:-3px;border:1.5px solid green;animation:pulse 2.2s ease-out infinite}
+.spin{display:inline-block;width:8px;height:8px;animation:spin .8s linear infinite}</style>
+<body><span class="dot on"></span><span class="spin"></span><span class="st on" id="st"></span></body>`);
+  const browser = await launchChrome();
+  try {
+    const { cdp } = browser;
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await cdp.send('Page.enable', {}, sessionId);
+    const loaded = cdp.once('Page.loadEventFired', sessionId);
+    await cdp.send('Page.navigate', { url: pathToFileURL(file).href }, sessionId);
+    await loaded;
+    const run = async (expression) => (await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId)).result.value;
+    await run('new Promise((r) => setTimeout(() => r(true), 300))');
+    await run(PIN_PULSE_JS);
+    await run(`(() => { document.getElementById('st').appendChild(document.createElement('i')); return true; })()`);
+    await run('new Promise((r) => setTimeout(() => r(true), 300))');
+    const state = await run(`document.getAnimations().map((a) => { const c = a.effect.getComputedTiming();
+      return { name: a.animationName, state: a.playState, t: Math.round(c.progress * c.duration), opacity: getComputedStyle(a.effect.target, a.effect.pseudoElement).opacity }; })`);
+    const pulses = state.filter((a) => a.name === 'pulse');
+    assert.equal(pulses.length, 2, JSON.stringify(state));
+    for (const p of pulses) assert.deepEqual([p.state, p.t, p.opacity], ['paused', PULSE_PIN_MS, '0'], JSON.stringify(state));
+    assert.equal(state.find((a) => a.name === 'spin').state, 'running');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('the app holds its pulse rings at the time the gate holds the board\'s, and only when the harness pins them', () => {
+  const theme = fs.readFileSync(path.join(DIR, '..', 'ui', 'theme.slint'), 'utf8');
+  const m = theme.match(/out property <duration> pulse-clock: pulse-pinned \? (\d+)ms : clock;/);
+  assert.ok(m, 'pulse-clock missing in ui/theme.slint');
+  assert.equal(Number(m[1]), PULSE_PIN_MS);
+  assert.match(theme, /in property <bool> pulse-pinned;/, 'the pin is off unless set');
+});
+
+test("a capture's time limit leaves out its wait for another run's capture lock", () => {
+  const clock = captureClock(0);
+  clock.line('foreground: already', 1000);
+  assert.equal(clock.used(5000), 5000);
+  clock.line('capture lock: waiting', 6000);
+  assert.equal(clock.used(600000), 6000, 'the wait is not counted while it lasts');
+  clock.line('capture lock: held', 606000);
+  assert.equal(clock.used(616000), 16000);
+  // A "held" with no wait before it changes nothing.
+  clock.line('capture lock: held (abandoned)', 617000);
+  assert.equal(clock.used(620000), 20000);
 });
 
 test('text boxes: text half under an opaque card keeps its uncovered part only, the card keeps its own text', async () => {
