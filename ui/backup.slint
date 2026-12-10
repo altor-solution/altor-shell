@@ -278,11 +278,13 @@ export component BackupExportDialog inherits FocusScope {
                 HorizontalLayout {
                     padding-left: 13px;
                     padding-right: 13px;
-                    padding-top: 11px;
+                    // A pixel less than the board's 11 above the text, and a pitch near its 18.75 px: both lines on the
+                    // pixel rows the board's land on.
+                    padding-top: 10px;
                     padding-bottom: 11px;
                     spacing: 10px;
                     VerticalLayout {
-                        padding-top: 1px;
+                        padding-top: 2px;
                         alignment: start;
                         Icon { source: Icons.triangle-alert; width: 15px; height: 15px; tint: Theme.callout-warn-text; }
                     }
@@ -292,7 +294,7 @@ export component BackupExportDialog inherits FocusScope {
                         color: Theme.callout-warn-text;
                         font-size: 12.5px;
                         wrap: word-wrap;
-                        line-height-factor: 1.13;
+                        line-height-factor: 1.16;
                     }
                 }
             }
@@ -326,33 +328,43 @@ component RestoreSteps inherits HorizontalLayout {
         HorizontalLayout {
             horizontal-stretch: 0;
             spacing: 6px;
-            Rectangle {
+            slot := Rectangle {
                 width: 18px;
                 height: 18px;
-                border-radius: 9px;
-                background: i == root.step ? Theme.accent : i < root.step ? Theme.ok-tint : Theme.card-border;
-                if i >= root.step: Text {
-                    text: i + 1;
-                    color: i == root.step ? Theme.on-accent : Theme.muted;
-                    font-size: Theme.font-xs;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                if i < root.step: Path {
-                    x: 3.5px;
-                    y: 3.5px;
-                    width: 11px;
-                    height: 11px;
-                    viewbox-width: 24;
-                    viewbox-height: 24;
-                    commands: "M 20 6 L 9 17 L 4 12";
-                    stroke: Theme.ok;
-                    stroke-width: 1.375px;
-                    stroke-line-cap: round;
+                // On the window's whole pixels, as the browser snaps the board's circles.
+                Rectangle {
+                    x: round(slot.absolute-position.x / 1px) * 1px - slot.absolute-position.x;
+                    y: round(slot.absolute-position.y / 1px) * 1px - slot.absolute-position.y;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: i == root.step ? Theme.accent : i < root.step ? Theme.ok-tint : Theme.card-border;
+                    if i >= root.step: Text {
+                        text: i + 1;
+                        color: i == root.step ? Theme.on-accent : Theme.muted;
+                        font-size: Theme.font-xs;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if i < root.step: Path {
+                        x: 3.5px;
+                        y: 3.5px;
+                        width: 11px;
+                        height: 11px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M 20 6 L 9 17 L 4 12";
+                        stroke: Theme.ok;
+                        stroke-width: 1.375px;
+                        stroke-line-cap: round;
+                    }
                 }
             }
             Text {
+                // The board's widths of the fixed labels (12 px, 600 for the current step), so the circles land where
+                // its row puts them.
+                width: i == root.step ? [18.688px, 51.141px, 38.172px][i] : [17.953px, 49.547px, 36.703px][i];
                 text: name;
                 color: i == root.step ? Theme.text : Theme.dim;
                 font-size: Theme.font-sm;
@@ -371,6 +383,9 @@ component RestoreSteps inherits HorizontalLayout {
 // "Change" back to the first step.
 component RestoreFileCard inherits Rectangle {
     in property <BackupFile> file;
+    // The tile's top inside the card: 12 or 13 px, the whole pixel the board's lands on (its card sits at another
+    // fraction of a pixel on each step).
+    in property <length> tile-top: 12px;
     callback change();
     height: 59px;
     border-radius: Theme.radius-card-sm;
@@ -386,9 +401,13 @@ component RestoreFileCard inherits Rectangle {
             Rectangle {
                 width: 34px;
                 height: 34px;
-                border-radius: Theme.radius-card-sm;
-                background: Theme.warn-tint;
-                Icon { source: root.file.is-vault ? Icons.lock : Icons.archive; width: 16px; height: 16px; tint: Theme.warn; }
+                Rectangle {
+                    y: root.tile-top - (root.height - 34px) / 2;
+                    height: 34px;
+                    border-radius: Theme.radius-card-sm;
+                    background: Theme.warn-tint;
+                    Icon { source: root.file.is-vault ? Icons.lock : Icons.archive; width: 16px; height: 16px; tint: Theme.warn; }
+                }
             }
         }
         VerticalLayout {
@@ -446,8 +465,8 @@ component ReviewRow inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         spacing: 8px;
-        Text { horizontal-stretch: 1; text: root.kind-row.kind; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; }
-        Text { width: 60px; text: root.kind-row.in-file; color: Theme.text; font-size: Theme.font-md; horizontal-alignment: right; vertical-alignment: center; }
+        Text { horizontal-stretch: 1; text: root.kind-row.kind; color: Theme.text-body; font-size: Theme.font-md; vertical-alignment: center; }
+        Text { width: 60px; text: root.kind-row.in-file; color: Theme.text-body; font-size: Theme.font-md; horizontal-alignment: right; vertical-alignment: center; }
         Text {
             width: 60px;
             text: root.kind-row.new > 0 ? "+" + root.kind-row.new : "—";
@@ -460,7 +479,7 @@ component ReviewRow inherits Rectangle {
         Text {
             width: 100px;
             text: root.kind-row.already > 0 ? root.kind-row.already : "—";
-            color: root.kind-row.already > 0 ? Theme.text : Theme.faint;
+            color: root.kind-row.already > 0 ? Theme.text-body : Theme.faint;
             font-size: Theme.font-md;
             horizontal-alignment: right;
             vertical-alignment: center;
@@ -570,13 +589,17 @@ export component BackupRestoreDialog inherits FocusScope {
                                 }
                             }
                         }
+                        // The two lines on the pixel rows the board's land on: its 19.6 px title line, then the 12 px
+                        // line sitting on a 14 px strut under it.
                         VerticalLayout {
-                            alignment: center;
+                            alignment: start;
+                            padding-top: 17px;
+                            spacing: 1px;
                             horizontal-stretch: 1;
-                            Text { height: 20px; text: "Drop a backup file here"; color: Theme.text-body; font-size: 13.5px; font-weight: 600; vertical-alignment: center; }
-                            Text { height: 17px; text: ".altorbackup, or an old vault file such as altor.db.bak"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
+                            Text { height: 21px; text: "Drop a backup file here"; color: Theme.text-body; font-size: 13.5px; font-weight: 600; vertical-alignment: center; }
+                            Text { height: 18px; text: ".altorbackup, or an old vault file such as altor.db.bak"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
                         }
-                        VerticalLayout { alignment: center; Btn { small: true; label: "Browse…"; clicked => { BackupBridge.restore-browse(); } } }
+                        VerticalLayout { alignment: center; Btn { width: 75px; small: true; label: "Browse…"; clicked => { BackupBridge.restore-browse(); } } }
                     }
                 }
                 if root.step == 0 && BackupBridge.old-vaults.length > 0: VerticalLayout {
@@ -589,6 +612,7 @@ export component BackupRestoreDialog inherits FocusScope {
                     }
                 }
                 if root.step >= 1: RestoreFileCard {
+                    tile-top: root.step == 2 ? 13px : 12px;
                     file: root.file;
                     change => { root.to(0); }
                 }
