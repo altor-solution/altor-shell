@@ -715,9 +715,13 @@ export component Seg inherits Rectangle {
     // The track on whole window pixels, as the browser snaps the box; a caller may give the board's fractional width,
     // which the items and the thumb's step are shared out from.
     property <length> ax: root.absolute-position.x;
+    // Vertically too: a caller may place the Seg on a half pixel, as the board centres it; the boxes snap, the items'
+    // content (icons on whole pixels from there, labels) is laid out from the unsnapped position, as the browser does.
+    property <length> ay: root.absolute-position.y;
     Rectangle {
         x: round(root.ax / 1phx) * 1phx - root.ax;
         width: round((root.ax + root.width) / 1phx) * 1phx - round(root.ax / 1phx) * 1phx;
+        y: round(root.ay / 1phx) * 1phx - root.ay;
         border-radius: 7px;
         border-width: 1px;
         border-color: Theme.seg-border;
@@ -748,7 +752,7 @@ export component Seg inherits Rectangle {
     // box on whole pixels and moves it by `translateX(i * 100%)`, a fraction of a pixel included.
     thumb := Rectangle {
         x: root.snap(0) + root.current * root.cell;
-        y: root.inset;
+        y: round((root.ay + root.inset) / 1phx) * 1phx - root.ay;
         width: root.snap(1) - root.snap(0);
         height: root.height - 2 * root.inset;
         border-radius: 5px;

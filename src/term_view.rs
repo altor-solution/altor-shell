@@ -372,7 +372,11 @@ impl TermView {
         self.rh = (self.look.font_px * ROW_H_RATIO * self.scale).round() as i32;
         self.pad_x = (PAD_X * self.scale).round() as i32;
         self.pad_y = (PAD_Y * self.scale).round() as i32;
-        self.base = ((self.rh as f32 - self.font.natural_height()) / 2.0 + self.font.ascent).round() as i32;
+        // As the browser sets a line: ascent and descent rounded to whole pixels, the rest of the row shared out with
+        // the half above floored (13 px text in a 20 px row: baseline 14 px down, not 15).
+        let ascent = self.font.ascent.round() as i32;
+        let descent = (self.font.natural_height() - self.font.ascent).round() as i32;
+        self.base = ascent + (self.rh - ascent - descent).div_euclid(2);
     }
 
     /// Follows the surface: new logical size or scale factor. Resizes the shell to the cells that now fit.
@@ -1238,5 +1242,23 @@ mod tests {
         // The bar is in the text colour where it leaves the block and in the ground colour across it.
         let bar = (x..x + v.cw).find(|&bx| px(bx, y) == look.fg).expect("the bar above the block is drawn");
         assert_eq!((px(bar, y + 8), px(bar, y + 19)), (look.bg, look.fg));
+    }
+
+    #[test]
+    fn letters_stand_on_the_baseline_the_browser_gives_the_row() {
+        let (mut v, _sent, tx) = view_on_wire();
+        feed(&mut v, &tx, b"M");
+        let img = v.canvas.to_image().to_rgba8().unwrap();
+        let (x, y, bg) = (v.pad_x, v.pad_y, v.look.bg);
+        let inked = |row: i32| {
+            (x..x + v.cw).any(|cx| {
+                let p = img.as_slice()[row as usize * img.width() as usize + cx as usize];
+                [p.r, p.g, p.b] != bg
+            })
+        };
+        // 13 px text in a 20 px row: the browser puts the baseline 14 px below the row's top, so a capital's last row
+        // of ink is the 14th.
+        let last = (y..y + v.rh).filter(|&r| inked(r)).max().expect("the letter is drawn");
+        assert_eq!(last - y, 13);
     }
 }

@@ -350,13 +350,19 @@ export component TermHeader inherits Rectangle {
             }
         }
         if TermLink.files-capable: Rectangle {
-            // The board's width (171.31 px with Terminal picked, 170.17 with Files: the picked label is 600), on the
-            // whole pixels Chrome paints it at; Slint measures the labels wider.
-            width: root.view-index == 0 ? 172px : 171px;
+            // The board's width (the picked label is 600); the Seg puts its track on whole pixels itself and shares the
+            // fraction out to its items and the thumb's step. Slint measures the labels wider.
+            property <length> seg-w: root.view-index == 0 ? 171.313px : 170.172px;
+            // The board's key cap beside it is 71.359 px wide, drawn here 71: the switch ends that much further left.
+            width: self.seg-w + 0.359px;
             view-seg := Seg {
-                width: parent.width;
-                y: (parent.height - self.height) / 2;
+                x: 0px;
+                width: parent.seg-w;
+                // Centred above the header's 1 px bottom rule, as the board centres it (half a pixel higher).
+                y: (parent.height - 1px - self.height) / 2;
                 items: ["Terminal", "Files"];
+                // The board's label widths, the picked one at 600.
+                label-widths: root.view-index == 0 ? [50.344px, 24.969px] : [48.328px, 25.844px];
                 icons: [Icons.cmd, Icons.folder];
                 current <=> root.view-index;
                 selected(i) => { TermLink.set-files(i == 1); }
@@ -376,7 +382,9 @@ export component TermHeader inherits Rectangle {
         Rectangle {
             width: Theme.icon-btn;
             IconButton {
-                y: (parent.height - self.height) / 2;
+                // Centred above the header's 1 px bottom rule, as the board centres it (half a pixel higher): the 15 px
+                // icon lands on the board's pixel row. Only the hover fill shows the half pixel.
+                y: (parent.height - 1px - self.height) / 2;
                 icon: Icons.retry;
                 accessible-role: button;
                 accessible-label: "Reconnect";
