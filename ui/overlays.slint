@@ -103,12 +103,12 @@ export component MenuItemRow inherits Rectangle {
                     }
                 }
             }
-            // Submenu arrow or tick, in a 16 px column 6 px after what comes before it; a half-pixel centre across rounds
-            // down, where the browser draws the 13 px arrow.
+            // Submenu arrow or tick, centred in a 16 px column 6 px after what comes before it. The 13 px arrow's centre is
+            // half a pixel across: the browser rounds it up (796.5 to 797 in the host menu), as Slint draws an image.
             if r.submenu || r.check: Rectangle {
                 width: 22px;
                 Icon {
-                    x: 6px + floor((16px - self.width) / 2 / 1px) * 1px;
+                    x: 6px + (16px - self.width) / 2;
                     y: (parent.height - self.height) / 2;
                     source: r.submenu ? Icons.chevron-right : Icons.check;
                     width: r.submenu ? 13px : 14px;

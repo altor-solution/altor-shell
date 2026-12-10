@@ -693,6 +693,9 @@ export component BackupRestoreDialog inherits FocusScope {
                     label: "Back";
                     kind: 4;
                     icon: Icons.arrow-left;
+                    // The password step's dialog is centred at y 280.32 on the board (on 281 here): its footer sits
+                    // 0.33 px higher, where the browser rounds the arrow's 582.17 to 582, a pixel above the centred 9.5.
+                    icon-y: root.step == 1 ? 9px : 9.5px;
                     enabled: !root.busy;
                     clicked => { root.to(root.step - 1); }
                 }
