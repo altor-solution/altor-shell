@@ -1,23 +1,74 @@
-import { ListView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
-import { Btn, Banner, Card, Note, Tone, ListFilter, Avatar } from "controls.slint";
-import { Icon, Icons, IconButton } from "primitives.slint";
+import { Theme, Ease } from "theme.slint";
+import { Btn, Banner, Note, Tone, ListFilter, Badge, DialogFooter, PageHeader } from "controls.slint";
+import { Icon, Icons, IconButton, ScrollThumb } from "primitives.slint";
 import { Ov } from "state.slint";
 
-// One trusted host key as the table shows it: `hashed` rows carry the shortened `|1|salt…=` name instead of a host.
-export struct KnownRow { id: string, host: string, hashed: bool, key-type: string, fingerprint: string, added: string }
+// One trusted host key as the table shows it: `hashed` rows carry the shortened `|1|salt…=` name instead of a host;
+// `alias` is the saved host at that address, if any.
+export struct KnownRow { id: string, host: string, hashed: bool, key-type: string, fingerprint: string, added: string, alias: string }
 
-// One trusted key row of the list card, as a host row: the shield tile, the host with its key type, the fingerprint
-// line, when it was added, the delete button (shown on the hovered row) and the row's ⋯ menu.
+// Where the table's columns start, from the row's left edge: Host (at least 170 px, 1.2 shares), Key type 90 px,
+// Fingerprint (at least 170 px, 1.3 shares), Added 100 px and the row's actions 70 px, 14 px apart, 16 px in from the
+// left and 14 px from the right.
+global KnownCols {
+    pure public function share(w: length) -> length {
+        return max(0px, w - 30px - 260px - 4 * 14px) / 2.5;
+    }
+    pure public function host-w(w: length) -> length {
+        return max(170px, 1.2 * share(w));
+    }
+    pure public function type-x(w: length) -> length {
+        return 16px + host-w(w) + 14px;
+    }
+    pure public function fp-x(w: length) -> length {
+        return type-x(w) + 90px + 14px;
+    }
+    pure public function added-x(w: length) -> length {
+        return fp-x(w) + max(170px, 1.3 * share(w)) + 14px;
+    }
+    pure public function acts-x(w: length) -> length {
+        return added-x(w) + 100px + 14px;
+    }
+}
+
+// A line of table text, centred on the boards' 1.45 line; callers place it 1 px up: Slint sets Segoe UI 1 px lower in its
+// line than the browser.
+component Cell inherits Text {
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// One trusted key row of the table: host (with its saved host's name, or the "hashed" chip), key type chip,
+// fingerprint, when it was added and the ⋯ button that shows on hover. It rises in when the page opens (`stagger` is
+// its place) and folds away to the left when the entry is forgotten.
 component KnownListItem inherits Rectangle {
     in property <KnownRow> entry;
-    // The first row has no hairline over it.
-    in property <bool> first;
-    callback delete();
-    height: Theme.host-row-height;
-    background: ta.has-hover || del-ta.has-hover ? Theme.hover : transparent;
-    animate background { duration: Theme.d-hover; }
-    if !root.first: Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    in property <int> stagger;
+    in property <bool> rise;
+    in property <bool> leaving;
+    property <bool> up;
+    init => {
+        if !root.rise {
+            root.up = true;
+        }
+    }
+    Timer {
+        interval: 16ms;
+        running: !root.up;
+        triggered => { root.up = true; }
+    }
+    property <float> enter: root.up ? 1.0 : 0.0;
+    animate enter { duration: root.rise ? Theme.d-rise : 0ms; easing: Ease.out; delay: root.rise ? Theme.d-known-lead + Theme.d-known-step * root.stagger : 0ms; }
+    property <float> leave: root.leaving ? 1.0 : 0.0;
+    animate leave { duration: Theme.d-row-out; easing: Ease.out; }
+    property <bool> hovered: ta.has-hover;
+    property <float> acts-opacity: root.hovered ? 1.0 : 0.0;
+    animate acts-opacity { duration: Theme.d-row; easing: Ease.css; }
+    // 50 px with the hairline over it; folds to nothing as the entry leaves.
+    height: 50px * (1 - root.leave);
+    clip: true;
+    background: root.hovered ? Theme.text.with-alpha(0.035) : transparent;
+    animate background { duration: Theme.d-hover; easing: Ease.css; }
     ta := TouchArea {
         pointer-event(e) => {
             if Ov.is-menu-press(e) {
@@ -25,157 +76,323 @@ component KnownListItem inherits Rectangle {
             }
         }
     }
-    HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 12px;
-        spacing: 14px;
-        VerticalLayout {
-            alignment: center;
-            Avatar {
-                size: Theme.avatar-lg;
-                fill: root.entry.hashed ? Theme.avatar-slate-bg : Theme.ok-tint;
-                ink: root.entry.hashed ? Theme.avatar-slate-fg : Theme.ok;
-                icon: root.entry.hashed ? Icons.hash : Icons.shield;
-                icon-size: 17px;
+    Rectangle {
+        x: -10px * root.leave;
+        y: (1 - root.enter) * 8px;
+        width: parent.width;
+        height: 50px;
+        opacity: root.enter * (1 - root.leave);
+        Rectangle { y: 0px; height: 1px; background: Theme.line-table; }
+        // The host on its 12.5 px mono line with the name (or chip) under it, the pair centred in the row.
+        property <length> pair: root.entry.hashed ? 18.125px + 18.1px : 18.125px + 17.4px;
+        property <length> top: 1px + (49px - self.pair) / 2;
+        Cell {
+            x: 16px;
+            y: parent.top - 1px;
+            width: KnownCols.host-w(parent.width);
+            height: 18.125px;
+            text: root.entry.host;
+            color: root.entry.hashed ? Theme.muted : Theme.text;
+            font-size: 12.5px;
+            font-family: Theme.mono;
+        }
+        if !root.entry.hashed: Cell {
+            x: 16px;
+            y: parent.top + 18.125px - 1px;
+            width: KnownCols.host-w(parent.width);
+            height: 17.4px;
+            text: root.entry.alias;
+            color: Theme.muted;
+            font-size: 12px;
+        }
+        // The chip sits on the 12 px line it shares; 17 px tall, 10.5 px text.
+        if root.entry.hashed: Rectangle {
+            x: 16px;
+            y: floor((parent.top + 18.125px + 1.2px) / 1px) * 1px;
+            width: floor((hashed.preferred-width + 14px) / 1px) * 1px;
+            height: 17px;
+            border-radius: Theme.radius-kbd;
+            background: Theme.line;
+            hashed := Text {
+                y: -1px;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: "hashed";
+                color: Theme.text-secondary;
+                font-size: 10.5px;
+                font-weight: 600;
             }
         }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 3px;
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                Text { text: root.entry.host; color: Theme.text; font-size: 13.5px; font-weight: 600; vertical-alignment: center; overflow: elide; }
-                Rectangle {
-                    width: kt.preferred-width + 14px;
-                    height: 20px;
-                    border-radius: Theme.radius-btn;
-                    background: Theme.hover;
-                    kt := Text { x: 7px; text: root.entry.key-type; color: Theme.text-secondary; font-size: 11px; vertical-alignment: center; }
-                }
-                if root.entry.hashed: Text { text: "hashed"; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
-            }
-            Text { text: root.entry.fingerprint; color: Theme.dim; font-size: 11.5px; font-family: Theme.mono; overflow: elide; }
+        // The chip on whole pixels, its right edge where the browser rounds it to.
+        kt := Text { visible: false; text: root.entry.key-type; font-size: 11px; font-weight: 600; }
+        Badge {
+            x: round(KnownCols.type-x(parent.width) / 1px) * 1px;
+            y: 16px;
+            width: round((KnownCols.type-x(parent.width) + kt.preferred-width + 14px) / 1px) * 1px - self.x;
+            text: root.entry.key-type;
+            tone: Tone.neutral;
         }
-        Text { width: 96px; text: root.entry.added; color: Theme.dim; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
-        // Shown on the hovered row; its own hover counts, as the row's hover ends under it.
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 28px;
-                height: 28px;
-                border-radius: Theme.radius-control;
-                opacity: ta.has-hover || del-ta.has-hover ? 1.0 : 0.0;
-                background: del-ta.pressed ? Theme.btn-ghost-pressed : del-ta.has-hover ? Theme.btn-danger-hover : transparent;
-                animate opacity, background { duration: Theme.d-hover; }
-                Icon { source: Icons.trash; width: 15px; height: 15px; tint: del-ta.has-hover ? Theme.danger : Theme.text-secondary; }
-                del-ta := TouchArea {
-                    mouse-cursor: pointer;
-                    accessible-role: button;
-                    accessible-label: "Delete";
-                    clicked => { root.delete(); }
-                }
-            }
+        Cell {
+            x: KnownCols.fp-x(parent.width);
+            y: 1px + (49px - 17.4px) / 2 - 1px;
+            width: KnownCols.added-x(parent.width) - 14px - self.x;
+            height: 17.4px;
+            text: root.entry.fingerprint;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            font-family: Theme.mono;
         }
-        VerticalLayout {
-            alignment: center;
-            IconButton {
-                icon: Icons.more;
-                accessible-role: button;
-                accessible-label: "More";
-                clicked => { Ov.context-menu("known-host", root.entry.id, self.absolute-position.x, self.absolute-position.y + self.height); }
-            }
+        Cell {
+            x: KnownCols.added-x(parent.width);
+            y: 1px + (49px - 17.4px) / 2 - 1px;
+            width: 100px;
+            height: 17.4px;
+            text: root.entry.added;
+            color: Theme.muted;
+            font-size: 12px;
+        }
+        IconButton {
+            x: round((KnownCols.acts-x(parent.width) + 70px) / 1px) * 1px - self.width;
+            y: 10px;
+            icon: Icons.more;
+            icon-size: 16px;
+            opacity: root.acts-opacity;
+            accessible-role: button;
+            accessible-label: "More";
+            clicked => { Ov.context-menu("known-host", root.entry.id, self.absolute-position.x, self.absolute-position.y + self.height); }
         }
     }
 }
 
-// The Known Hosts page, laid out as the Hosts page: title and button, the list card, the hint line. It needs no
-// dialogs of its own: deleting asks through the text confirm. A long list scrolls inside the card.
+
+// The Known Hosts page: header with the import button, the filter, the table of trusted keys and the hint line. It
+// needs no dialogs but the key details: deleting asks through the text confirm.
 export component KnownHostsPage inherits Rectangle {
     init => { KnownHostsBridge.page-shown(); }
-    HorizontalLayout {
-        padding-left: 40px;
-        padding-right: 40px;
-        padding-top: 28px;
-        padding-bottom: 28px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            max-width: 880px;
-            alignment: start;
-            // Title, summary and the page's button.
-            HorizontalLayout {
-                spacing: 8px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: 4px;
-                    Text { text: "Known Hosts"; color: Theme.text; font-size: 22px; font-weight: 600; overflow: elide; }
-                    Text { text: KnownHostsBridge.count-text + " · host keys you trust"; color: Theme.muted; font-size: 12.5px; overflow: elide; }
+    // Rows made while the page is opening rise in; later ones (the list changed) are simply there.
+    property <bool> fresh: true;
+    Timer {
+        interval: Theme.d-rise * 4;
+        running: root.fresh;
+        triggered => { root.fresh = false; }
+    }
+    property <bool> up;
+    Timer {
+        interval: 16ms;
+        running: !root.up;
+        triggered => { root.up = true; }
+    }
+    // The header, the filter and the table rise in one after the other.
+    property <float> head-in: root.up ? 1.0 : 0.0;
+    animate head-in { duration: Theme.d-rise; easing: Ease.out; }
+    property <float> bar-in: root.up ? 1.0 : 0.0;
+    animate bar-in { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-known-search; }
+    property <float> table-in: root.up ? 1.0 : 0.0;
+    animate table-in { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-known-table; }
+    fl := Flickable {
+        content-height: body.preferred-height;
+        body := VerticalLayout {
+            width: fl.width;
+            padding-left: 32px;
+            padding-right: 32px;
+            padding-top: 28px;
+            padding-bottom: 48px;
+            // The header (48.85 px and 22 px under it, rounded so the filter and table below start on the whole
+            // pixels the browser draws them at).
+            Rectangle {
+                height: 71px;
+                PageHeader {
+                    y: (1 - root.head-in) * 8px;
+                    width: parent.width;
+                    height: 48.85px;
+                    opacity: root.head-in;
+                    title: "Known Hosts";
+                    chip: KnownHostsBridge.count-text;
+                    sub: "Server keys you have trusted. A changed key stops the connection.";
                 }
-                Btn { kind: 0; label: "Import ~/.ssh/known_hosts"; icon: Icons.download; icon-size: 14px; clicked => { KnownHostsBridge.import-clicked(); } }
+                // The page's button at the header's right edge (the header's own action slot shares the free width
+                // with the title); its width as the browser draws the board's, on whole pixels.
+                Btn {
+                    x: parent.width - self.width;
+                    y: (1 - root.head-in) * 8px;
+                    width: 214px;
+                    opacity: root.head-in;
+                    kind: 0;
+                    label: "Import ~/.ssh/known_hosts";
+                    icon: Icons.download;
+                    icon-size: 15px;
+                    clicked => { KnownHostsBridge.import-clicked(); }
+                }
             }
             if KnownHostsBridge.banner != "": VerticalLayout {
-                padding-top: 20px;
+                padding-bottom: 14px;
                 Banner {
                     text: KnownHostsBridge.banner;
                     tone: Tone.ok;
                     icon: Icons.check;
                 }
             }
-            // List header: count and filter.
-            HorizontalLayout {
-                padding-top: 24px;
-                padding-bottom: 12px;
-                spacing: 10px;
-                height: 24px + Theme.control-height + 12px;
-                Text { text: "Entries"; color: Theme.text; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
-                Text { text: KnownHostsBridge.rows.length; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
-                Rectangle { horizontal-stretch: 1; }
+            Rectangle {
+                height: 32px + 10px;
                 ListFilter {
-                    placeholder: "Filter by host";
+                    x: 0px;
+                    y: (1 - root.bar-in) * 8px;
+                    width: 280px;
+                    opacity: root.bar-in;
+                    placeholder: "Filter by host or fingerprint";
                     accessible-name: "Filter known hosts";
                     text <=> KnownHostsBridge.query;
                     edited(text) => { KnownHostsBridge.filter-edited(text); }
                 }
             }
-            if KnownHostsBridge.rows.length > 0: Card {
-                clip: true;
-                vertical-stretch: 1;
-                preferred-height: KnownHostsBridge.rows.length * Theme.host-row-height + 2px;
-                max-height: KnownHostsBridge.rows.length * Theme.host-row-height + 2px;
-                ListView {
-                    x: 1px;
-                    y: 1px;
-                    width: parent.width - 2px;
-                    height: parent.height - 2px;
-                    for row[i] in KnownHostsBridge.rows: KnownListItem {
-                        entry: row;
-                        first: i == 0;
-                        delete => { KnownHostsBridge.delete-clicked(row.id); }
+            table := Rectangle {
+                height: rows.preferred-height;
+                Rectangle {
+                    y: (1 - root.table-in) * 8px;
+                    opacity: root.table-in;
+                    border-radius: Theme.radius-card;
+                    background: Theme.card;
+                    border-width: 1px;
+                    border-color: Theme.card-border;
+                    clip: true;
+                    rows := VerticalLayout {
+                        padding: 1px;
+                        // The column heads on their darker band.
+                        Rectangle {
+                            height: 36px;
+                            background: Theme.table-head;
+                            Cell { x: 16px; y: 9.3px - 1px; height: 17.4px; text: "Host"; color: Theme.muted; font-size: 12px; font-weight: 600; }
+                            Cell { x: KnownCols.type-x(parent.width); y: 9.3px - 1px; height: 17.4px; text: "Key type"; color: Theme.muted; font-size: 12px; font-weight: 600; }
+                            Cell { x: KnownCols.fp-x(parent.width); y: 9.3px - 1px; height: 17.4px; text: "Fingerprint"; color: Theme.muted; font-size: 12px; font-weight: 600; }
+                            Cell { x: KnownCols.added-x(parent.width); y: 9.3px - 1px; height: 17.4px; text: "Added"; color: Theme.muted; font-size: 12px; font-weight: 600; }
+                        }
+                        for row[i] in KnownHostsBridge.rows: KnownListItem {
+                            entry: row;
+                            stagger: i;
+                            rise: root.fresh;
+                            leaving: KnownHostsBridge.leaving == row.id;
+                        }
+                        if KnownHostsBridge.rows.length == 0: Rectangle {
+                            height: 1px + 48px + 18.85px + 48px;
+                            Rectangle { y: 0px; height: 1px; background: Theme.line-table; }
+                            Text {
+                                y: 1px + 48px - 1px;
+                                height: 18.85px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                text: KnownHostsBridge.filtered ? "No entry matches." : "No known hosts yet. Hosts you trust on first connect, and entries you import, are listed here.";
+                                color: Theme.muted;
+                                font-size: 13px;
+                            }
+                        }
                     }
                 }
             }
-            if KnownHostsBridge.rows.length == 0: Note {
-                text: KnownHostsBridge.filtered ? "No known host matches your search." : "No known hosts yet. Hosts you trust on first connect, and entries you import, are listed here.";
-            }
-            VerticalLayout {
-                padding-top: 14px;
-                Text {
+            // The hint under the table, 14 px down.
+            Rectangle {
+                height: 14px + 17.4px;
+                Icon { x: 0px; y: 14px + 2px; width: 13px; height: 13px; source: Icons.info; tint: Theme.dim; }
+                Cell {
+                    x: 13px + 6px;
+                    y: 14px - 1px;
+                    height: 17.4px;
+                    width: parent.width - self.x;
                     text: "Deleting an entry makes the next connection to that host ask you to trust it again.";
-                    color: Theme.faint;
+                    color: Theme.dim;
                     font-size: 12px;
-                    wrap: word-wrap;
                 }
             }
         }
-        // The list stops at its max width; this takes the rest.
-        Rectangle { horizontal-stretch: 1; }
+    }
+    ScrollThumb {
+        x: parent.width - 8px;
+        height: parent.height;
+        viewport: fl.height;
+        content: fl.content-height;
+        offset: -fl.content-y;
     }
 }
 
-// Dialogs mounted while Ov.modal is "known-hosts". The page has none.
+// One line of the key details card: the name at the left, the value in mono at the right.
+component DetailRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> first;
+    height: 44px;
+    if !root.first: Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
+    Cell { x: 18px; y: (44px - 17.4px) / 2 - 1px; width: parent.width / 2; height: 17.4px; text: root.label; color: Theme.muted; font-size: 12px; }
+    Cell {
+        x: parent.width - 18px - self.width;
+        y: (44px - 18.125px) / 2 - 1px;
+        width: parent.width / 2;
+        height: 18.125px;
+        horizontal-alignment: right;
+        text: root.value;
+        color: Theme.text;
+        font-size: 12.5px;
+        font-family: Theme.mono;
+    }
+}
+
+// The entry's key: host, type, fingerprint and when it was added, in a card; Close.
+component KeyDetailsDialog inherits FocusScope {
+    // Holds the focus for Esc; the board gives no button the focus.
+    init => { self.focus(); }
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            Ov.modal = "";
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        // 22 / 24 px inside the card's 1 px border, 16 px between the title and the card.
+        VerticalLayout {
+            padding-left: 1px + 24px;
+            padding-right: 1px + 24px;
+            padding-top: 1px + 22px;
+            padding-bottom: 22px;
+            spacing: 16px;
+            Text { height: 24px; text: "Host key"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+            Rectangle {
+                border-radius: Theme.radius-card;
+                background: Theme.settings-card;
+                border-width: 1px;
+                border-color: Theme.settings-card-border;
+                drop-shadow-offset-y: 1px;
+                drop-shadow-blur: 3px;
+                drop-shadow-color: Theme.settings-card-shadow;
+                VerticalLayout {
+                    padding: 1px;
+                    DetailRow { first: true; label: "Host"; value: KnownHostsBridge.det-host; }
+                    DetailRow { label: "Type"; value: KnownHostsBridge.det-type; }
+                    DetailRow { label: "Fingerprint"; value: KnownHostsBridge.det-fingerprint; }
+                    DetailRow { label: "Added"; value: KnownHostsBridge.det-added; }
+                }
+            }
+        }
+        DialogFooter {
+            // The board's button width as the browser draws it, on whole pixels.
+            Btn {
+                width: 62px;
+                kind: 0;
+                label: "Close";
+                clicked => { Ov.modal = ""; }
+            }
+        }
+    }
+}
+
+// Dialogs mounted while Ov.modal is "known-hosts": the key details of an entry.
 export component KnownHostsDialogs inherits Rectangle {
+    preferred-height: box.preferred-height;
+    min-height: box.min-height;
+    box := VerticalLayout {
+        KeyDetailsDialog { }
+    }
 }
 
 // Set from Rust.
@@ -192,5 +409,11 @@ export global KnownHostsBridge {
     callback filter-edited(string);
     callback page-shown();
     callback import-clicked();
-    callback delete-clicked(string);
+    // A forgotten entry's row (its id) folds away before the list drops it.
+    in property <string> leaving;
+    // The key details dialog: the entry's host, key type, fingerprint and when it was added.
+    in property <string> det-host;
+    in property <string> det-type;
+    in property <string> det-fingerprint;
+    in property <string> det-added;
 }
