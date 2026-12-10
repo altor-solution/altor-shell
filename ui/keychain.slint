@@ -358,6 +358,8 @@ component KeyDrawer inherits FocusScope {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
+                // Slint sets Segoe UI 1 px lower in its line than the browser: the two lines 1 px up.
+                padding-bottom: 2px;
                 Text { height: 22px; text: KeysBridge.sel-title; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; overflow: elide; }
                 Text { height: 17.4px; text: KeysBridge.sel-sub; color: Theme.muted; font-size: 12px; vertical-alignment: center; overflow: elide; }
             }
@@ -550,6 +552,7 @@ export component KeychainPage inherits Rectangle {
                             height: 48.85px;
                             opacity: header.enter;
                             title: "Keychain";
+                            title-width: 81.125px;
                             chip: KeysBridge.count-text;
                             chip-tone: Tone.warn;
                             sub: "SSH keys kept encrypted in your vault";
@@ -716,7 +719,8 @@ component GenerateKeyDialog inherits FocusScope {
             VerticalLayout {
                 spacing: 7px;
                 DrawerLabel { text: "Type"; }
-                Seg { fill: true; items: ["Ed25519 · recommended", "RSA 4096"]; current <=> KeysBridge.gen-kind; }
+                // The board's label widths (the picked one at 600).
+                Seg { fill: true; items: ["Ed25519 · recommended", "RSA 4096"]; current <=> KeysBridge.gen-kind; label-widths: KeysBridge.gen-kind == 0 ? [144.703px, 54.672px] : [140.734px, 56.703px]; }
             }
             VerticalLayout {
                 spacing: 7px;

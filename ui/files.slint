@@ -842,11 +842,15 @@ component XferRowItem inherits Rectangle {
         padding-left: 16px;
         padding-right: 16px;
         spacing: 12px;
-        IconSlot {
+        // The board's 20 px column with the glyph at its start.
+        Rectangle {
             width: 20px;
-            source: root.finished ? Icons.check : data.direction == 1 ? Icons.download : data.direction == 0 ? Icons.upload : Icons.file;
-            size: 14px;
-            tint: root.finished ? Theme.ok : data.failed ? Theme.danger : Theme.accent;
+            IconSlot {
+                x: 0px;
+                source: root.finished ? Icons.check : data.direction == 1 ? Icons.download : data.direction == 0 ? Icons.upload : Icons.file;
+                size: 14px;
+                tint: root.finished ? Theme.ok : data.failed ? Theme.danger : Theme.accent;
+            }
         }
         Text {
             horizontal-stretch: 1;
@@ -934,7 +938,8 @@ component XferList inherits Rectangle {
             Text { text: FilesBridge.xfer-rows.length; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
             if FilesBridge.xfer-failed > 0: Btn { small: true; kind: 4; label: "Retry failed"; clicked => { FilesBridge.xfer-retry-failed(); } }
-            Btn { small: true; kind: 4; label: "Clear finished"; clicked => { FilesBridge.xfer-clear(); } }
+            // The board's width, on whole pixels.
+            Btn { width: 101px; small: true; kind: 4; label: "Clear finished"; clicked => { FilesBridge.xfer-clear(); } }
         }
         ListView {
             height: min(FilesBridge.xfer-rows.length * 34px, 280px - 47px);
@@ -1013,7 +1018,9 @@ component XferBar inherits Rectangle {
         }
         VerticalLayout {
             alignment: center;
+            // The board's widths, on whole pixels.
             Btn {
+                width: FilesBridge.xfer-open ? 103px : 108px;
                 small: true;
                 kind: 4;
                 label: FilesBridge.xfer-open ? "Hide transfers" : "Show transfers";
@@ -1023,6 +1030,7 @@ component XferBar inherits Rectangle {
         VerticalLayout {
             alignment: center;
             Btn {
+                width: root.running ? 78px : 101px;
                 small: true;
                 kind: 4;
                 label: root.running ? "Cancel all" : "Clear finished";

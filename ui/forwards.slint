@@ -111,8 +111,9 @@ component RuleStatus inherits HorizontalLayout {
     dot-cell := Rectangle {
         width: 7px;
         Rectangle {
-            // Centred in the line, on the whole pixel the browser draws it at.
-            y: round((dot-cell.absolute-position.y + (dot-cell.height - self.height) / 2) / 1px) * 1px - dot-cell.absolute-position.y;
+            // Centred in the line, on the whole pixel the browser draws it at. A centre at .5 here lies just under .5 on
+            // the board (its layout runs in truncated 1/64 px units) and rounds down there: it is taken one unit lower.
+            y: round((dot-cell.absolute-position.y + (dot-cell.height - self.height) / 2) / 1px - 1 / 64) * 1px - dot-cell.absolute-position.y;
             width: 7px;
             height: 7px;
             border-radius: 3.5px;
@@ -365,7 +366,11 @@ component ForwardDrawer inherits FocusScope {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
-                Text { height: 22px; text: ForwardsBridge.ed-title; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                // Slint sets Segoe UI 1 px lower in its line than the browser (the state's text has the same lift).
+                Rectangle {
+                    height: 22px;
+                    Text { x: 0px; y: -1px; width: parent.width; height: parent.height; text: ForwardsBridge.ed-title; color: Theme.text; font-size: 16px; font-weight: 600; vertical-alignment: center; overflow: elide; }
+                }
                 if root.is-new: Text { height: 17.4px; text: "Not saved yet"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
                 if !root.is-new: RuleStatus {
                     height: 17.4px;
@@ -404,7 +409,13 @@ component ForwardDrawer inherits FocusScope {
                 VerticalLayout {
                     spacing: 7px;
                     FormLine { text: "Type"; }
-                    Seg { fill: true; items: ["Local", "Remote", "Dynamic"]; current <=> ForwardsBridge.ed-kind; }
+                    // The board's label widths (the picked one at 600).
+                    Seg {
+                        fill: true;
+                        items: ["Local", "Remote", "Dynamic"];
+                        current <=> ForwardsBridge.ed-kind;
+                        label-widths: [self.current == 0 ? 30.422px : 29.516px, self.current == 1 ? 45.5px : 44.219px, self.current == 2 ? 51.328px : 49.734px];
+                    }
                     Text {
                         // 17.4 px rounded down: the fields below then start on whole pixels.
                         height: 17px;
@@ -586,6 +597,7 @@ export component ForwardsPage inherits Rectangle {
                         height: 48.85px;
                         opacity: root.head-in;
                         title: "Port Forwarding";
+                        title-width: 146.391px;
                         chip: ForwardsBridge.running + " running";
                         chip-tone: ForwardsBridge.running > 0 ? Tone.ok : Tone.neutral;
                         chip-dot: true;
