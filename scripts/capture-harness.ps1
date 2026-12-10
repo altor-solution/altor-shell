@@ -19,7 +19,8 @@ keyring.
   -Pointer     x,y[,down]: once the page has settled the harness moves the pointer there (window logical pixels),
                the left button held with "down" (ALTOR_POINTER)
   -Frames      comma-separated ms: capture a motion page at these offsets from the moment its transition fires,
-               each multiplied by -MotionScale, as <page>-<theme>-f<ms>.png (ALTOR_MOTION_MARK); -Wait is not used
+               each multiplied by -MotionScale, as <page>-<theme>-f<ms>.png (ALTOR_MOTION_MARK); -Wait is not used;
+               each frame's output line gives how late its grab began and how long the grab took (wall ms)
   -MotionScale every transition of the app runs this many times slower (ALTOR_MOTION_SCALE)
 
 A page that a scene of scripts/visual-gate.scenes.json marks "fresh" launches as a first run: with ALTOR_NO_SEED=1
@@ -129,7 +130,9 @@ function GrabFrames($p, [IntPtr]$h, $crop, [string]$mark, [string]$label) {
         while ((NowMs) -lt $due) { }
         $late = (NowMs) - $due
         if ($late -gt $FrameLateMs) { throw "frame late: $label f$ms captured $late ms after its time" }
-        $shots += , @($ms, (Grab $h $crop.Window))
+        $bmp = Grab $h $crop.Window
+        # How late the grab began and how long PrintWindow took, both wall ms: written into the capture output.
+        $shots += , @($ms, $bmp, $late, ((NowMs) - $due - $late))
     }
     , $shots
 }
@@ -190,6 +193,16 @@ function Capture([string]$page, [string]$theme, [string]$png) {
             Start-Sleep -Milliseconds 300
         }
         $crop = CropOf $h
+        # A motion page is cropped as soon as its window exists, which can be before it has a size (a 0x0 client rect
+        # that Clone then refuses): ask again on a refreshed handle until it has one.
+        for ($i = 0; $i -lt 50 -and ($crop.W -le 0 -or $crop.H -le 0); $i++) {
+            if ($p.HasExited) { throw "app exited with code $($p.ExitCode)" }
+            Start-Sleep -Milliseconds 100
+            $p.Refresh()
+            if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $h = $p.MainWindowHandle }
+            $crop = CropOf $h
+        }
+        if ($crop.W -le 0 -or $crop.H -le 0) { throw "window client area still $($crop.W)x$($crop.H) after 5 s" }
         $where = "at $($crop.Window.L),$($crop.Window.T) dpi $([W]::GetDpiForWindow($h))"
         if ($frameList.Count) {
             # Frames are grabbed first and encoded afterwards, so encoding never delays the next frame.
@@ -197,7 +210,7 @@ function Capture([string]$page, [string]$theme, [string]$png) {
             foreach ($s in $shots) {
                 $file = $png -replace '\.png$', "-f$($s[0]).png"
                 Save $s[1] $crop $file
-                "$file $($crop.W)x$($crop.H) $where"
+                "$file $($crop.W)x$($crop.H) $where late $($s[2]) ms grab $($s[3]) ms"
             }
         } else {
             Save (Grab $h $crop.Window) $crop $png
