@@ -46,6 +46,9 @@ export component Btn inherits Rectangle {
     in property <bool> small;
     in property <bool> large;
     in property <length> icon-size: 13px;
+    // Top of the icon in the button: centred, or where the board draws it (the browser rounds the glyph's fractional
+    // place in its layout, which a button snapped to whole pixels no longer has).
+    in property <length> icon-y: (root.height - root.icon-size) / 2;
     // The icon in the accent colour while the label keeps the text colour (a secondary button's action glyph).
     in property <bool> accent-icon;
     in property <bool> enabled: true;
@@ -161,7 +164,16 @@ export component Btn inherits Rectangle {
                 transform-rotation: Theme.reduced-motion || Theme.still ? 0deg : mod(Theme.clock / 1ms, 800) * 0.45deg;
             }
         }
-        if icon.width > 0 && !root.busy: IconSlot { source: root.icon; size: root.icon-size; tint: root.accent-icon && root.live ? Theme.accent : root.ink; }
+        if icon.width > 0 && !root.busy: Rectangle {
+            width: root.icon-size;
+            Icon {
+                y: root.icon-y;
+                source: root.icon;
+                width: root.icon-size;
+                height: root.icon-size;
+                tint: root.accent-icon && root.live ? Theme.accent : root.ink;
+            }
+        }
         if label != "": Text {
             text: root.label;
             color: root.ink;
@@ -932,18 +944,21 @@ export component Banner inherits Rectangle {
 }
 
 // A 1 px dashed outline (Slint borders are solid), drawn as the browser draws a rounded 1 px `dashed` border: 3 px
-// dashes along the rounded outline's centre line, from the left end of the top side clockwise, the 2 px gap stretched
+// dashes measured along the outline's outer edge, from the left end of the top side clockwise, the 2 px gap stretched
 // so the closed outline holds a whole number of dashes (Blink's dash 3 / gap 2, best gap for a closed path). Straight
-// runs are rectangles; the parts of dashes that fall on the corners are arcs of one path.
+// runs are rectangles; the parts of dashes that fall on the corners are arcs of one path, on the 1 px ring's centre.
 export component DashedFrame inherits Rectangle {
     in property <color> stroke;
     in property <length> radius: 10px;
-    // The centre line in px: corner radius, straight runs, quarter-arc length, and where each run starts along it.
+    // In px: corner radius, the drawn ring's centre radius, straight runs, a corner's length, where each run starts.
     property <float> r: root.radius / 1px;
     property <float> rc: max(0, root.r - 0.5);
     property <float> lh: max(0, root.width / 1px - 2 * root.r);
     property <float> lv: max(0, root.height / 1px - 2 * root.r);
-    property <float> arc: 3.14159265 / 2 * root.rc;
+    // Skia measures a corner (the outer edge's quarter circle) as one, two or four equal chords: it halves the curve
+    // until each piece bows out by at most 0.5 px. The dashes are spaced on that length: the board's keychain drop zone
+    // has its dashes on whole 5 px steps all round, which four 14.046 px corners give and the true arcs do not.
+    property <float> arc: root.r <= 2.41421 ? 1.414214 * root.r : root.r <= 7.1094 ? 1.530734 * root.r : 1.560723 * root.r;
     property <float> s-right: root.lh + root.arc;
     property <float> s-bottom: root.s-right + root.lv + root.arc;
     property <float> s-left: root.s-bottom + root.lh + root.arc;
@@ -1000,10 +1015,10 @@ export component DashedFrame inherits Rectangle {
     }
     // The point `s` along the outline on the corner arc that starts at `from`, centred at (cx, cy), from angle `start`.
     pure function arc-x(s: float, from: float, cx: float, start: float) -> float {
-        return cx + root.rc * cos((start + (s - from) / root.rc * 180 / 3.14159265) * 1deg);
+        return cx + root.rc * cos((start + (s - from) / root.arc * 90) * 1deg);
     }
     pure function arc-y(s: float, from: float, cy: float, start: float) -> float {
-        return cy + root.rc * sin((start + (s - from) / root.rc * 180 / 3.14159265) * 1deg);
+        return cy + root.rc * sin((start + (s - from) / root.arc * 90) * 1deg);
     }
     // The arc of dash `first + j` inside the corner arc starting at `from`, as path commands ("" when none).
     pure function piece(j: int, from: float, cx: float, cy: float, start: float) -> string {

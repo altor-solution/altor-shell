@@ -1654,6 +1654,8 @@ component AuthAside inherits Rectangle {
 component AuthModeCard inherits Rectangle {
     in property <AuthMode> mode;
     in property <bool> on;
+    // Where the boards' grid puts this card (a fraction of a pixel) minus where it is drawn, on whole pixels.
+    in property <length> grid-dx;
     callback picked;
     property <color> tile-color: root.on ? AuthLook.tint(root.mode) : Theme.hover;
     animate tile-color { duration: Theme.d-drawer; easing: Ease.css; }
@@ -1675,7 +1677,9 @@ component AuthModeCard inherits Rectangle {
         height: 34px;
         border-radius: 8px;
         background: root.tile-color;
-        Icon { width: 17px; height: 17px; source: AuthLook.icon(root.mode); tint: root.icon-ink; }
+        // Centred on the grid's card, not the drawn one: the browser paints the tile on whole pixels but places the
+        // glyph from the fractional layout (Self-hosted at 823.16 lands on 823, centring on the drawn tile gives 824).
+        Icon { x: (34px - 17px) / 2 + root.grid-dx; width: 17px; height: 17px; source: AuthLook.icon(root.mode); tint: root.icon-ink; }
     }
     HorizontalLayout {
         x: 58px;
@@ -1763,6 +1767,7 @@ component AuthModes inherits Rectangle {
     animate opacity { duration: Theme.d-drawer; easing: Ease.css; }
     for m[i] in [AuthMode.local, AuthMode.self-hosted, AuthMode.cloud]: AuthModeCard {
         x: round(i * (root.cw + 8px) / 1px) * 1px;
+        grid-dx: i * (root.cw + 8px) - self.x;
         width: round((i * (root.cw + 8px) + root.cw) / 1px) * 1px - self.x;
         y: round(root.absolute-position.y / 1px) * 1px - root.absolute-position.y;
         height: round((root.absolute-position.y + root.height) / 1px) * 1px - round(root.absolute-position.y / 1px) * 1px;
