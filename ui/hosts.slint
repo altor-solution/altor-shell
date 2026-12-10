@@ -1,6 +1,6 @@
 import { Theme, Tint, Ease } from "theme.slint";
 import { Icon, IconSlot, Icons, IconButton, ScrollThumb } from "primitives.slint";
-import { Btn, Field, Seg, Sw, Note, DialogFooter, Tone, ToneColor, PickBox, SectionTitle, DrawerSlot, DrawerFooter, Avatar, NavRow, NavIndicator, DragGhost, Badge, PageHeader } from "controls.slint";
+import { Btn, Field, Seg, Sw, Note, DialogFooter, Tone, ToneColor, PickBox, SectionTitle, DrawerSlot, DrawerFooter, Avatar, NavRow, NavIndicator, DragGhost, Badge, PageHeader, ListFilter } from "controls.slint";
 import { Ov } from "state.slint";
 
 // One row of the Hosts page's group column. `kind`: 0 every host, 1 a group, 2 the hosts without a group; `depth` is a
@@ -295,10 +295,19 @@ component DrawerField inherits VerticalLayout {
 
 // A quiet hint box: an info glyph and the text (the children), 12.5 px lines 18.75 high.
 component InfoCallout inherits Rectangle {
-    border-radius: 7px;
-    background: Theme.card;
-    border-width: 1px;
-    border-color: Theme.line;
+    // The box on the whole pixels the browser snaps it to; the content keeps the layout's place.
+    property <length> ax: self.absolute-position.x;
+    property <length> ay: self.absolute-position.y;
+    Rectangle {
+        x: round(root.ax / 1px) * 1px - root.ax;
+        y: round(root.ay / 1px) * 1px - root.ay;
+        width: round((root.ax + root.width) / 1px) * 1px - round(root.ax / 1px) * 1px;
+        height: round((root.ay + root.height) / 1px) * 1px - round(root.ay / 1px) * 1px;
+        border-radius: 7px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.line;
+    }
     HorizontalLayout {
         padding-left: 13px;
         padding-right: 13px;
@@ -346,9 +355,9 @@ component HostDrawer inherits FocusScope {
     VerticalLayout {
         // Header.
         HorizontalLayout {
-            // The board's 20 + 42 + 16.
+            // The board's 20 + 42 + 16; 22 px in from the drawer's hairline.
             height: 78px;
-            padding-left: 22px;
+            padding-left: 1px + 22px;
             padding-right: 16px;
             padding-top: 20px;
             padding-bottom: 16px;
@@ -370,6 +379,8 @@ component HostDrawer inherits FocusScope {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
+                // Slint sets Segoe UI 1 px lower in its line than the browser: the two lines 1 px up.
+                padding-bottom: 2px;
                 Text {
                     height: 22px;
                     text: HostsBridge.ed-new ? "New host" : HostsBridge.ed-label != "" ? HostsBridge.ed-label : HostsBridge.ed-address;
@@ -382,6 +393,8 @@ component HostDrawer inherits FocusScope {
                 HorizontalLayout {
                     height: 17.39px;
                     alignment: start;
+                    // The board's `.s` is a flex row: 6 px between the state and the system.
+                    spacing: 6px;
                     if HostsBridge.ed-new: Text { text: "Not saved yet"; color: Theme.muted; font-size: Theme.font-sm; vertical-alignment: center; }
                     // The tab state, in its tone while it is worth noticing; then the system.
                     if !HostsBridge.ed-new: Text {
@@ -391,7 +404,7 @@ component HostDrawer inherits FocusScope {
                         vertical-alignment: center;
                     }
                     if !HostsBridge.ed-new && HostsBridge.ed-detail != "": Text {
-                        text: "\u{a0}· " + HostsBridge.ed-detail;
+                        text: "· " + HostsBridge.ed-detail;
                         color: Theme.muted;
                         font-size: Theme.font-sm;
                         vertical-alignment: center;
@@ -428,7 +441,7 @@ component HostDrawer inherits FocusScope {
             content-height: form.preferred-height;
             form := VerticalLayout {
                 width: fl.width;
-                padding-left: 22px;
+                padding-left: 1px + 22px;
                 padding-right: 22px;
                 padding-top: 4px;
                 padding-bottom: 24px;
@@ -453,12 +466,17 @@ component HostDrawer inherits FocusScope {
                 VerticalLayout {
                     padding-top: 4px;
                     // 18 rather than its 18.84 line keeps the switch below on the whole pixel Chrome paints it at.
-                    SectionTitle { height: 18px; text: "Authentication"; }
+                    // The title is 16 of them (2 under it), so its hairline lands on the row the browser snaps the
+                    // board's to.
+                    padding-bottom: 2px;
+                    SectionTitle { height: 16px; text: "Authentication"; }
                 }
                 Seg {
                     fill: true;
                     items: ["Password", "Key", "Interactive"];
                     current <=> HostsBridge.ed-auth;
+                    // The board's label widths (the picked one at 600).
+                    label-widths: [self.current == 0 ? 55.391px : 53.672px, self.current == 1 ? 21.297px : 20.469px, self.current == 2 ? 62.297px : 59.75px];
                 }
                 if HostsBridge.ed-auth == 0: VerticalLayout {
                     spacing: 14px;
@@ -517,11 +535,13 @@ component HostDrawer inherits FocusScope {
                     }
                     InfoCallout {
                         Text { height: 18.75px; text: "Add the public key to the server's"; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+                        // The board's line box (19 px with the mono run in it) and its widths for the fixed path and
+                        // ". ", so the link starts where the browser puts it.
                         HorizontalLayout {
-                            height: 18.75px;
+                            height: 19px;
                             alignment: start;
-                            Text { text: "~/.ssh/authorized_keys"; color: Theme.text-secondary; font-family: Theme.mono; font-size: Theme.font-sm; vertical-alignment: center; }
-                            Text { text: ".\u{a0}"; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
+                            Text { width: 154.688px; text: "~/.ssh/authorized_keys"; color: Theme.text-secondary; font-family: Theme.mono; font-size: Theme.font-sm; vertical-alignment: center; }
+                            Text { width: 6.141px; text: "."; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; }
                             Text {
                                 text: "Copy public key";
                                 color: Theme.accent;
@@ -555,94 +575,46 @@ component HostDrawer inherits FocusScope {
                 if HostsBridge.ed-error != "": Note { text: HostsBridge.ed-error; tone: Tone.danger; }
             }
         }
-        DrawerFooter {
-            VerticalLayout {
-                alignment: center;
-                Btn {
-                    kind: 4;
-                    label: "Discard";
-                    enabled: HostsBridge.ed-dirty;
-                    clicked => {
-                        if HostsBridge.ed-new {
-                            HostsBridge.ed-close();
-                        } else {
-                            HostsBridge.ed-discard();
-                            root.discarded();
+        // Footer, inside the drawer's hairline. Button widths: the board's, on the whole pixels the browser paints
+        // them at.
+        VerticalLayout {
+            padding-left: 1px;
+            DrawerFooter {
+                VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        width: 74px;
+                        kind: 4;
+                        label: "Discard";
+                        enabled: HostsBridge.ed-dirty;
+                        clicked => {
+                            if HostsBridge.ed-new {
+                                HostsBridge.ed-close();
+                            } else {
+                                HostsBridge.ed-discard();
+                                root.discarded();
+                            }
                         }
                     }
                 }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            VerticalLayout {
-                alignment: center;
-                Btn { label: HostsBridge.ed-new ? "Add host" : "Save"; clicked => { HostsBridge.ed-save(); } }
-            }
-            if !HostsBridge.ed-new: VerticalLayout {
-                alignment: center;
-                Btn {
-                    kind: 1;
-                    label: "Connect";
-                    icon: Icons.play;
-                    icon-size: 12px;
-                    clicked => { HostsBridge.ed-connect(); }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    Btn { width: HostsBridge.ed-new ? 84px : 57px; label: HostsBridge.ed-new ? "Add host" : "Save"; clicked => { HostsBridge.ed-save(); } }
+                }
+                if !HostsBridge.ed-new: VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        width: 98px;
+                        kind: 1;
+                        label: "Connect";
+                        icon: Icons.play;
+                        icon-size: 12px;
+                        clicked => { HostsBridge.ed-connect(); }
+                    }
                 }
             }
         }
-    }
-}
-
-// The list's filter: a search glyph before the text, the input's bottom stroke turning accent and 2 px while focused.
-component HostsFilter inherits Rectangle {
-    in-out property <string> text;
-    callback edited(string);
-    width: 280px;
-    height: 32px;
-    // The fill and the bottom stroke, cut to the corners; the edge goes over them.
-    Rectangle {
-        border-radius: Theme.radius-input;
-        background: input.has-focus ? Theme.input-focus : box-ta.has-hover ? Theme.input-hover : Theme.input;
-        animate background { duration: Theme.d-hover; easing: Ease.css; }
-        clip: true;
-        Rectangle {
-            y: parent.height - 1px;
-            height: 1px;
-            background: input.has-focus ? Theme.accent : Theme.input-stroke-line;
-        }
-        if input.has-focus: Rectangle { y: parent.height - 2px; height: 1px; background: Theme.accent; }
-    }
-    Rectangle {
-        border-radius: Theme.radius-input;
-        border-width: 1px;
-        border-color: Theme.input-border;
-    }
-    Icon { x: 10px; y: (parent.height - self.height) / 2; source: Icons.search; width: 14px; height: 14px; tint: Theme.dim; }
-    // The whole box shows the hover fill; a press beside the text focuses it.
-    box-ta := TouchArea {
-        mouse-cursor: MouseCursor.text;
-        clicked => { input.focus(); }
-        input := TextInput {
-            x: 33px;
-            width: parent.width - 44px;
-            height: parent.height;
-            vertical-alignment: center;
-            single-line: true;
-            color: Theme.text;
-            font-size: Theme.font-base;
-            selection-background-color: Theme.selection;
-            accessible-label: "Filter hosts";
-            text <=> root.text;
-            edited => { root.edited(self.text); }
-        }
-    }
-    if input.text == "": Text {
-        x: 33px;
-        width: parent.width - 44px;
-        height: parent.height;
-        text: "Filter by name, address or user";
-        color: Theme.faint;
-        font-size: Theme.font-base;
-        vertical-alignment: center;
-        overflow: elide;
     }
 }
 
@@ -650,7 +622,9 @@ component HostsFilter inherits Rectangle {
 component SortBox inherits Rectangle {
     in property <string> label;
     callback open(length, length);
-    width: row.preferred-width;
+    // The board's width on the whole pixels the browser paints it at (its right edge is whole); the content keeps its
+    // place from the right.
+    width: round(row.preferred-width / 1px) * 1px;
     height: Theme.select-height-sm;
     border-radius: Theme.radius-btn;
     background: ta.has-hover ? Theme.select-hover : Theme.select-bg;
@@ -667,10 +641,19 @@ component SortBox inherits Rectangle {
         padding-left: 12px;
         padding-right: 11px;
         spacing: 8px;
+        alignment: end;
         HorizontalLayout {
-            // A no-break space: a plain one at the end would not count in the text's width.
-            Text { text: "Sort:\u{a0}"; color: Theme.muted; font-size: Theme.font-md; vertical-alignment: center; }
-            Text { text: root.label; color: Theme.text; font-size: Theme.font-md; vertical-alignment: center; }
+            // The board's `.v` is a flex row: 8 px between the two words; the words at the board's widths (both
+            // orders `src/hosts.rs` names), any other at Slint's measure.
+            spacing: 8px;
+            Text { width: 26.281px; text: "Sort:"; color: Theme.muted; font-size: Theme.font-md; vertical-alignment: center; }
+            Text {
+                width: root.label == "Name" ? 34.344px : root.label == "Recent" ? 38.766px : self.preferred-width;
+                text: root.label;
+                color: Theme.text;
+                font-size: Theme.font-md;
+                vertical-alignment: center;
+            }
         }
         VerticalLayout { alignment: center; Icon { source: Icons.chevron-down; width: 14px; height: 14px; tint: Theme.muted; } }
     }
@@ -710,11 +693,18 @@ component HostGroupHeading inherits Rectangle {
         width: row.preferred-width;
         height: 25.39px;
         opacity: root.enter;
-        border-radius: Theme.radius-control;
-        background: root.target ? Theme.drop-zone-target-bg : transparent;
-        animate background { duration: Theme.d-row; easing: Ease.css; }
-        border-width: 1px;
-        border-color: root.target ? Theme.accent : root.live ? Theme.drag-live-ring : transparent;
+        // The box on the whole pixels the browser snaps it to; the content keeps the layout's place.
+        Rectangle {
+            x: round(pill.absolute-position.x / 1px) * 1px - pill.absolute-position.x;
+            y: round(pill.absolute-position.y / 1px) * 1px - pill.absolute-position.y;
+            width: round((pill.absolute-position.x + pill.width) / 1px) * 1px - round(pill.absolute-position.x / 1px) * 1px;
+            height: round((pill.absolute-position.y + pill.height) / 1px) * 1px - round(pill.absolute-position.y / 1px) * 1px;
+            border-radius: Theme.radius-control;
+            background: root.target ? Theme.drop-zone-target-bg : transparent;
+            animate background { duration: Theme.d-row; easing: Ease.css; }
+            border-width: 1px;
+            border-color: root.target ? Theme.accent : root.live ? Theme.drag-live-ring : transparent;
+        }
         row := HorizontalLayout {
             padding-left: 8px;
             padding-right: 8px;
@@ -759,6 +749,21 @@ component HostListItem inherits Rectangle {
     property <bool> dragged;
     property <length> press-x;
     property <length> press-y;
+    // The board's `.chip` width for each system name `os_name` gives (11 px, 600, 7 px each side); `measured`
+    // for others.
+    pure function os-chip-width(os: string, measured: length) -> length {
+        if os == "Ubuntu" { return 51.594px; }
+        if os == "Debian" { return 49.406px; }
+        if os == "Alpine" { return 46.031px; }
+        if os == "CentOS" { return 51.375px; }
+        if os == "Fedora" { return 48.391px; }
+        if os == "Arch Linux" { return 66.656px; }
+        if os == "RHEL" { return 40.016px; }
+        if os == "macOS" { return 48.969px; }
+        if os == "Linux" { return 40.609px; }
+        if os == "Synology" { return 59.922px; }
+        return measured;
+    }
     // Hover reaches the row through its buttons, which sit inside its touch area.
     property <bool> hot: ta.has-hover;
     property <bool> show-acts: root.hot || root.item.selected;
@@ -806,18 +811,24 @@ component HostListItem inherits Rectangle {
         y: (1 - root.enter) * 8px;
         height: Theme.host-row-height;
         opacity: root.enter * (1 - root.leave);
-        border-radius: Theme.radius-card-sm;
-        background: root.item.selected ? Theme.host-row-sel : root.hot ? Theme.hover : transparent;
-        animate background { duration: Theme.d-hover; easing: Ease.css; }
-        border-width: 1px;
-        border-color: root.item.selected ? Theme.host-row-sel-ring : transparent;
-        animate border-color { duration: Theme.d-overlay; easing: Ease.css; }
+        // The fill, the ring and the flash on the whole pixels the browser snaps the row's box to; the content keeps
+        // the layout's place.
         Rectangle {
-            border-radius: parent.border-radius;
-            background: Theme.flash;
+            y: round(body.absolute-position.y / 1px) * 1px - body.absolute-position.y;
+            height: parent.height;
+            border-radius: Theme.radius-card-sm;
+            background: root.item.selected ? Theme.host-row-sel : root.hot ? Theme.hover : transparent;
+            animate background { duration: Theme.d-hover; easing: Ease.css; }
             border-width: 1px;
-            border-color: Theme.flash-ring;
-            opacity: root.flash-level(root.flash, root.flash-n);
+            border-color: root.item.selected ? Theme.host-row-sel-ring : transparent;
+            animate border-color { duration: Theme.d-overlay; easing: Ease.css; }
+            Rectangle {
+                border-radius: parent.border-radius;
+                background: Theme.flash;
+                border-width: 1px;
+                border-color: Theme.flash-ring;
+                opacity: root.flash-level(root.flash, root.flash-n);
+            }
         }
         ta := TouchArea {
             mouse-cursor: pointer;
@@ -897,9 +908,20 @@ component HostListItem inherits Rectangle {
                         spacing: 8px;
                         alignment: start;
                         Text { text: root.item.name; color: Theme.text; font-size: Theme.font-base; font-weight: 600; vertical-alignment: center; overflow: elide; }
-                        if root.item.os != "": VerticalLayout {
-                            alignment: center;
-                            Badge { text: root.item.os; tone: Tone.neutral; }
+                        // The system chip at the board's width for the names `os_name` gives, its edges on the whole
+                        // pixels the browser snaps them to; any other name at Slint's measure.
+                        if root.item.os != "": Rectangle {
+                            property <length> ax: self.absolute-position.x;
+                            property <length> ay: self.absolute-position.y;
+                            width: root.os-chip-width(root.item.os, natural.preferred-width);
+                            natural := Badge { visible: false; text: root.item.os; tone: Tone.neutral; }
+                            Badge {
+                                x: round(parent.ax / 1px) * 1px - parent.ax;
+                                y: round((parent.ay + (parent.height - self.height) / 2) / 1px) * 1px - parent.ay;
+                                width: round((parent.ax + parent.width) / 1px) * 1px - round(parent.ax / 1px) * 1px;
+                                text: root.item.os;
+                                tone: Tone.neutral;
+                            }
                         }
                     }
                     HorizontalLayout {
@@ -948,12 +970,16 @@ component HostListItem inherits Rectangle {
                         }
                         acts := HorizontalLayout {
                             x: parent.width - self.preferred-width + root.acts-x;
+                            // On the whole pixel the browser snaps the buttons' boxes to.
+                            y: round(parent.absolute-position.y / 1px) * 1px - parent.absolute-position.y;
                             width: self.preferred-width;
                             spacing: 2px;
                             opacity: root.acts-opacity;
                             VerticalLayout {
                                 alignment: center;
                                 Btn {
+                                    // The board's widths, on whole pixels.
+                                    width: root.item.has-tab ? 74px : 90px;
                                     small: true;
                                     label: root.item.has-tab ? "Open" : "Connect";
                                     icon: root.item.has-tab ? Icons.termsq : Icons.play;
@@ -1036,10 +1062,18 @@ export component HostsPage inherits Rectangle {
     property <length> target-y;
     // The picked row of the group column (-1 none), for its highlight.
     property <int> group-sel: -1;
-    // The group column gives way to the drawer: it narrows to its 1 px edge and fades out.
-    property <length> groups-width: HostsBridge.ed-open ? 1px : Theme.group-column-width;
+    // The group column gives way to the drawer: it narrows to its 1 px edge and fades out. It starts with the drawer's
+    // slide, which the drawer slot holds back a frame (16 ms) to build its content, so the list does not move first.
+    property <bool> groups-folded;
+    Timer {
+        interval: 16ms;
+        running: root.groups-folded != HostsBridge.ed-open;
+        triggered => { root.groups-folded = HostsBridge.ed-open; }
+    }
+    init => { root.groups-folded = HostsBridge.ed-open; }
+    property <length> groups-width: root.groups-folded ? 1px : Theme.group-column-width;
     animate groups-width { duration: Theme.d-drawer; easing: Ease.drawer; }
-    property <float> groups-opacity: HostsBridge.ed-open ? 0 : 1;
+    property <float> groups-opacity: root.groups-folded ? 0 : 1;
     animate groups-opacity { duration: Theme.d-swap; easing: Ease.css; }
     // The settle after a release, and when it is over the drop state is cleared for the next drag.
     property <bool> settling: HostsBridge.ghost-settling;
@@ -1194,11 +1228,11 @@ export component HostsPage inherits Rectangle {
                             spacing: 8px;
                             VerticalLayout {
                                 alignment: start;
-                                Btn { kind: 0; label: "Local terminal"; icon: Icons.termsq; icon-size: 15px; clicked => { HostsBridge.new-local(); } }
+                                Btn { width: 135px; kind: 0; label: "Local terminal"; icon: Icons.termsq; icon-size: 15px; clicked => { HostsBridge.new-local(); } }
                             }
                             VerticalLayout {
                                 alignment: start;
-                                Btn { kind: 1; label: "New host"; icon: Icons.plus; icon-size: 15px; clicked => { HostsBridge.new-host(""); } }
+                                Btn { width: 108px; kind: 1; label: "New host"; icon: Icons.plus; icon-size: 15px; clicked => { HostsBridge.new-host(""); } }
                             }
                             // Centred on the 32 px buttons.
                             VerticalLayout {
@@ -1215,17 +1249,24 @@ export component HostsPage inherits Rectangle {
                         }
                     }
                     Rectangle { height: 22px; }
-                    // Filter and sort.
-                    HorizontalLayout {
+                    // Filter and sort, their boxes on the whole pixel the browser snaps them to (the board's 143.844
+                    // paints at 144); the rows below keep the board's fractions.
+                    Rectangle {
                         height: 32px;
-                        HostsFilter {
-                            text <=> HostsBridge.query;
-                            edited(text) => { HostsBridge.filter-edited(text); }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                        VerticalLayout {
-                            alignment: center;
-                            SortBox { label: HostsBridge.sort-label; open(x, y) => { HostsBridge.sort-menu(x, y); } }
+                        HorizontalLayout {
+                            y: round(parent.absolute-position.y / 1px) * 1px - parent.absolute-position.y;
+                            height: 32px;
+                            ListFilter {
+                                placeholder: "Filter by name, address or user";
+                                accessible-name: "Filter hosts";
+                                text <=> HostsBridge.query;
+                                edited(text) => { HostsBridge.filter-edited(text); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            VerticalLayout {
+                                alignment: center;
+                                SortBox { label: HostsBridge.sort-label; open(x, y) => { HostsBridge.sort-menu(x, y); } }
+                            }
                         }
                     }
                     Rectangle { height: 10px; }
@@ -1264,21 +1305,33 @@ export component HostsPage inherits Rectangle {
                         spacing: 6px;
                         alignment: start;
                         VerticalLayout { alignment: center; Icon { source: Icons.info; width: 13px; height: 13px; tint: Theme.dim; } }
-                        Text {
+                        // The line and the key cap at the board's widths, so the cap sits where the browser puts it;
+                        // the cap's edges on the whole pixels the browser paints them at.
+                        Rectangle {
+                            width: 422.391px;
                             height: 17.39px;
-                            text: "Click a host to edit it · double-click to connect · drag it onto a group to move it ·";
-                            color: Theme.dim;
-                            font-size: Theme.font-sm;
-                            vertical-alignment: center;
+                            Text {
+                                x: 0px;
+                                width: self.preferred-width;
+                                height: parent.height;
+                                text: "Click a host to edit it · double-click to connect · drag it onto a group to move it ·";
+                                color: Theme.dim;
+                                font-size: Theme.font-sm;
+                                vertical-alignment: center;
+                            }
                         }
-                        VerticalLayout {
-                            alignment: center;
+                        Rectangle {
+                            width: 41.531px;
+                            property <length> ax: self.absolute-position.x;
+                            property <length> ay: self.absolute-position.y + (self.height - 16.5px) / 2;
                             Rectangle {
-                                height: 16.5px;
-                                width: kbd.preferred-width + 12px;
+                                x: round(parent.ax / 1px) * 1px - parent.ax;
+                                y: round(parent.ay / 1px) * 1px - parent.absolute-position.y;
+                                width: round((parent.ax + parent.width) / 1px) * 1px - round(parent.ax / 1px) * 1px;
+                                height: round((parent.ay + 16.5px) / 1px) * 1px - round(parent.ay / 1px) * 1px;
                                 border-radius: Theme.radius-kbd;
                                 background: Theme.keycap;
-                                kbd := Text { text: "Ctrl+K"; color: Theme.muted; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; }
+                                Text { text: "Ctrl+K"; color: Theme.muted; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
                         Text { height: 17.39px; text: "jumps to any host"; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; }
@@ -1343,8 +1396,9 @@ export component HostsPage inherits Rectangle {
 export component HostsDialogs inherits VerticalLayout {
     init => { name.focus-input(); }
     VerticalLayout {
-        padding-left: 24px;
-        padding-right: 24px;
+        // The sides inside the card's 1 px border, as the board's `.dlg-b` is.
+        padding-left: 1px + 24px;
+        padding-right: 1px + 24px;
         padding-top: 22px;
         padding-bottom: 22px;
         spacing: 16px;
@@ -1363,9 +1417,9 @@ export component HostsDialogs inherits VerticalLayout {
         if HostsBridge.gd-error != "": Note { text: HostsBridge.gd-error; tone: Tone.danger; }
     }
     DialogFooter {
-        if HostsBridge.gd-editing: Btn { label: "Delete group"; kind: 3; clicked => { HostsBridge.gd-delete(); } }
+        if HostsBridge.gd-editing: Btn { width: 108px; label: "Delete group"; kind: 3; clicked => { HostsBridge.gd-delete(); } }
         Rectangle { horizontal-stretch: 1; }
-        Btn { label: "Cancel"; kind: 4; clicked => { HostsBridge.gd-cancel(); } }
-        Btn { label: HostsBridge.gd-editing ? "Save" : "Create"; kind: 1; clicked => { HostsBridge.gd-save(); } }
+        Btn { width: 69px; label: "Cancel"; kind: 4; clicked => { HostsBridge.gd-cancel(); } }
+        Btn { width: HostsBridge.gd-editing ? 57px : 68px; label: HostsBridge.gd-editing ? "Save" : "Create"; kind: 1; clicked => { HostsBridge.gd-save(); } }
     }
 }

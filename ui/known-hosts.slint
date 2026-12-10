@@ -109,11 +109,12 @@ component KnownListItem inherits Rectangle {
         if root.entry.hashed: Rectangle {
             x: 16px;
             y: floor((parent.top + 18.125px + 1.2px) / 1px) * 1px;
-            width: floor((hashed.preferred-width + 14px) / 1px) * 1px;
+            // The board's 48.141 px, on the whole pixels the browser paints it at.
+            width: 48px;
             height: 17px;
             border-radius: Theme.radius-kbd;
             background: Theme.line;
-            hashed := Text {
+            Text {
                 y: -1px;
                 height: parent.height;
                 horizontal-alignment: center;
@@ -124,12 +125,15 @@ component KnownListItem inherits Rectangle {
                 font-weight: 600;
             }
         }
-        // The chip on whole pixels, its right edge where the browser rounds it to.
+        // The chip on whole pixels, its right edge where the browser rounds it to; the board's width for the key types
+        // `key_label` names, Slint's measure for others.
         kt := Text { visible: false; text: root.entry.key-type; font-size: 11px; font-weight: 600; }
+        property <length> kt-w: root.entry.key-type == "ED25519" ? 56.5px : root.entry.key-type == "ECDSA" ? 47.797px
+            : root.entry.key-type == "RSA" ? 34.234px : root.entry.key-type == "DSA" ? 35.266px : kt.preferred-width + 14px;
         Badge {
             x: round(KnownCols.type-x(parent.width) / 1px) * 1px;
             y: 16px;
-            width: round((KnownCols.type-x(parent.width) + kt.preferred-width + 14px) / 1px) * 1px - self.x;
+            width: round((KnownCols.type-x(parent.width) + parent.kt-w) / 1px) * 1px - self.x;
             text: root.entry.key-type;
             tone: Tone.neutral;
         }
@@ -208,6 +212,7 @@ export component KnownHostsPage inherits Rectangle {
                     height: 48.85px;
                     opacity: root.head-in;
                     title: "Known Hosts";
+                    title-width: 119.25px;
                     chip: KnownHostsBridge.count-text;
                     sub: "Server keys you have trusted. A changed key stops the connection.";
                 }
