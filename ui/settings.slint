@@ -3,7 +3,7 @@ import { Theme, Ease } from "theme.slint";
 import { Ov } from "state.slint";
 import { Icon, Icons, ScrollThumb, Collapse } from "primitives.slint";
 import { Btn, Field, Sw, Seg, Tone, ToneColor, PageHeader } from "controls.slint";
-import { VaultUi } from "vault-unlock.slint";
+import { VaultUi, FieldLabel } from "vault-unlock.slint";
 import { Nav } from "vault.slint";
 
 // A terminal theme the settings page offers: its name, its background (the swatch) and text colour, and the colours
@@ -36,9 +36,15 @@ export global Prefs {
     callback sftp-parallel-picked(int);
     callback terminal-theme-picked(string);
     callback toggle-picked(string, bool);
-    // Security: open the change-password dialog; keep or forget the vault key in the OS keychain.
+    // Security: open the change-password dialog.
     callback change-password();
-    callback remember-picked(bool);
+    // How long "Remember on this device" says the key is kept while it is on: a label this session only, the key itself
+    // stays in the OS keychain until it is turned off.
+    in-out property <string> remember-for: "For 7 days";
+    // The Remember list is about to open: fill Ov.sel-options.
+    callback remember-open();
+    // Lock now: close every connection and lock the vault.
+    callback lock-now();
     // About: open the third-party licence list shipped with the app.
     callback open-notices();
 
@@ -269,13 +275,6 @@ component SetBlock inherits Rectangle {
         if root.label != "": Text { height: root.label-height; text: root.label; color: Theme.text; font-size: Theme.font-base; vertical-alignment: center; }
         @children
     }
-}
-
-// A field's label over it (the children), 7 px apart, on a 19 px line so the field starts where the board's does.
-export component FieldLabel inherits VerticalLayout {
-    in property <string> text;
-    spacing: 7px;
-    Text { height: 19px; text: root.text; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
 }
 
 // A group: its heading (none when `title` is empty) over a card holding SetRows. It rises in from 8 px lower, `step`
@@ -783,65 +782,56 @@ export component SettingsPage inherits Rectangle {
                         tip: "Opens the vault. It never leaves this device and cannot be recovered.";
                         Btn { label: "Change master password…"; clicked => { Prefs.change-password(); } }
                     }
-                    ToggleRow {
+                    SetRow {
                         rule: true;
                         label: "Remember on this device";
-                        tip: "Keeps the vault key in " + VaultUi.keychain + " so Altor Shell opens without the password. Other apps running as you can read it there. Lock always asks for the password.";
-                        on <=> VaultUi.remember;
-                        toggled(v) => { Prefs.remember-picked(v); }
+                        tip: "Skip the password when Altor Shell starts";
+                        Sel {
+                            sid: "remember";
+                            label: VaultUi.remember ? Prefs.remember-for : "Never";
+                            open => { Prefs.remember-open(); }
+                        }
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Lock now";
+                        tip: "Closes every connection and locks the vault";
+                        Btn { label: "Lock"; icon: Icons.lock; icon-size: 14px; clicked => { Prefs.lock-now(); } }
                     }
                 }
             }
             if root.section == 4: VerticalLayout {
                 SetHead { title: root.names[4]; }
-                Rectangle {
-                    height: card.preferred-height;
-                    border-radius: Theme.radius-group;
-                    border-width: 1px;
-                    border-color: Theme.line;
-                    background: Theme.card-raised;
-                    card := HorizontalLayout {
-                        padding: 14px;
-                        padding-left: 16px;
-                        padding-right: 16px;
-                        spacing: 14px;
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 38px;
-                                height: 38px;
-                                border-radius: 10px;
-                                background: @linear-gradient(135deg, Theme.accent 0%, Theme.violet 100%);
-                                Text { text: "AS"; color: Theme.on-accent; font-size: Theme.font-md; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                            }
+                SetSection {
+                    HorizontalLayout {
+                        padding: 22px;
+                        spacing: 18px;
+                        Rectangle {
+                            width: 56px;
+                            height: 56px;
+                            border-radius: 14px;
+                            background: @linear-gradient(145deg, Theme.accent.with-alpha(0.25) 0%, Theme.accent.with-alpha(0.08) 100%);
+                            border-width: 1px;
+                            border-color: Theme.accent.with-alpha(0.3);
+                            Icon { source: Icons.termsq; width: 28px; height: 28px; tint: Theme.accent; }
                         }
                         VerticalLayout {
                             alignment: center;
                             horizontal-stretch: 1;
-                            spacing: 2px;
-                            HorizontalLayout {
-                                alignment: start;
-                                spacing: 6px;
-                                Text { text: "Altor Shell"; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
-                                Text { text: Prefs.version; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
-                            }
-                            Text { text: "MIT License · open source"; color: Theme.muted; font-size: 12px; }
+                            Text { height: 26px; text: "Altor Shell"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
+                            Text { height: 19px; text: "Version " + Prefs.version + " · MIT License · open source"; color: Theme.muted; font-size: Theme.font-md; vertical-alignment: center; }
                         }
                         VerticalLayout {
                             alignment: center;
-                            Btn {
-                                kind: 4;
-                                small: true;
-                                label: "Third-party notices";
-                                clicked => { Prefs.open-notices(); }
-                            }
-                        }
-                        // Its own height (logo, version and link lines), so the card grows around it instead of it spilling out.
-                        VerticalLayout {
-                            alignment: center;
-                            AboutSlint { width: 160px; }
+                            Btn { label: "Third-party notices"; clicked => { Prefs.open-notices(); } }
                         }
                     }
+                }
+                // Slint's royalty-free licence asks for this attribution in the app.
+                HorizontalLayout {
+                    padding-top: 16px;
+                    alignment: start;
+                    AboutSlint { width: 160px; }
                 }
             }
         }

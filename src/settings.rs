@@ -18,7 +18,7 @@ use crate::overlay;
 use crate::term_view::Look;
 use crate::text_raster::Fonts;
 use crate::vault_ui::{self, VaultCell};
-use crate::{App, MenuRow, Ov, Prefs, Shared, ThemeChip, Tone, app_mode, apply_theme};
+use crate::{App, MenuRow, Ov, Prefs, Shared, ThemeChip, Tone, VaultUi, app_mode, apply_theme};
 
 /// Id of the font list in the shared select.
 const FONT_SELECT: &str = "font";
@@ -29,6 +29,9 @@ const SCHEME_INKS: [(&str, [u32; 4]); 3] = [
     ("Altor Light", [0x0f7b0f, 0x005fb8, 0x9d5d00, 0x8e8e8e]),
     ("Solarized Dark", [0x859900, 0x268bd2, 0xb58900, 0x586e75]),
 ];
+/// Id of the Remember list in the shared select, and its choices: forget the key, or keep it for a while.
+const REMEMBER_SELECT: &str = "remember";
+const REMEMBER_FOR: [&str; 4] = ["Never", "For 1 day", "For 7 days", "For 30 days"];
 /// Index of the Sync pill on the page.
 const SYNC_SECTION: i32 = 2;
 
@@ -94,6 +97,11 @@ fn scheme_chip(t: &TerminalTheme) -> ThemeChip {
         yellow: rgb(inks[2]),
         dim: rgb(inks[3]),
     }
+}
+
+/// What the Remember select shows: "Never" while the key is not kept, else the duration picked.
+fn remember_label(ui: &App) -> String {
+    if ui.global::<VaultUi>().get_remember() { ui.global::<Prefs>().get_remember_for().to_string() } else { REMEMBER_FOR[0].to_owned() }
 }
 
 fn font_label(family: Option<&str>) -> String {
@@ -361,11 +369,37 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
             }
         }
     });
-    p.on_remember_picked({
+    p.on_remember_open({
         let weak = ui.as_weak();
-        move |on| {
-            if let Some(ui) = weak.upgrade() {
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let current = remember_label(&ui);
+            let rows: Vec<MenuRow> = REMEMBER_FOR
+                .iter()
+                .map(|&label| MenuRow { id: label.into(), label: label.into(), check: label == current, ..Default::default() })
+                .collect();
+            ui.global::<Ov>().set_sel_options(ModelRc::new(VecModel::from(rows)));
+        }
+    });
+    // "Never" forgets the key; a duration keeps it (the duration is only shown: the key stays until turned off).
+    overlay::on_sel_pick(REMEMBER_SELECT, {
+        let weak = ui.as_weak();
+        move |value| {
+            let Some(ui) = weak.upgrade() else { return };
+            let on = value != REMEMBER_FOR[0];
+            if on {
+                ui.global::<Prefs>().set_remember_for(value.into());
+            }
+            if on != ui.global::<VaultUi>().get_remember() {
                 vault_ui::set_remember(&ui, on);
+            }
+        }
+    });
+    p.on_lock_now({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.invoke_lock_vault();
             }
         }
     });

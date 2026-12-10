@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { Btn, Field, Spinner, DialogFooter } from "controls.slint";
+import { Btn, Field, DialogFooter } from "controls.slint";
 import { Ov } from "state.slint";
 
 // State of the vault gate: written by src/vault_ui.rs, read by the lock screens (auth.slint) and the dialog below.
@@ -40,6 +40,13 @@ export global VaultUi {
     callback setup-back();
 }
 
+// A field's label over it (the children), 7 px apart, on a 19 px line so the field starts where the board's does.
+export component FieldLabel inherits VerticalLayout {
+    in property <string> text;
+    spacing: 7px;
+    Text { height: 19px; text: root.text; color: Theme.text-body; font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+}
+
 // Settings → Security → Change master password: the current password, the new one twice. Only the vault key's
 // wrapping changes; items and the remembered key stay as they are.
 export component ChangePasswordDialog inherits FocusScope {
@@ -53,44 +60,50 @@ export component ChangePasswordDialog inherits FocusScope {
         return reject;
     }
     body := VerticalLayout {
+        // 22 / 24 px inside the card's 1 px edge, 16 px between the blocks; lines on whole pixels so each field
+        // starts where the board's does.
         VerticalLayout {
-            padding-left: 24px;
-            padding-right: 24px;
-            padding-top: 22px;
+            padding-left: 25px;
+            padding-right: 25px;
+            padding-top: 23px;
             padding-bottom: 22px;
-            spacing: 14px;
+            spacing: 16px;
             VerticalLayout {
                 spacing: 4px;
-                Text { text: "Change master password"; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; }
+                Text { height: 24px; text: "Change master password"; color: Theme.text; font-size: 18px; font-weight: 600; vertical-alignment: center; }
                 Text {
                     text: "Your hosts and keys stay as they are; only the password that opens the vault changes. It cannot be recovered.";
                     color: Theme.text-secondary;
-                    font-size: Theme.font-md;
+                    font-size: 13.5px;
                     wrap: word-wrap;
+                    line-height-factor: 1.085;
                 }
             }
-            old := Field {
-                label: "Current password";
-                password: true;
-                enabled: !VaultUi.cp-busy;
-                text <=> VaultUi.cp-old;
-                edited => { VaultUi.cp-error = ""; }
-                accepted => { fresh.focus-input(); }
-                init => { self.focus-input(); }
+            FieldLabel {
+                text: "Current password";
+                old := Field {
+                    password: true;
+                    enabled: !VaultUi.cp-busy;
+                    text <=> VaultUi.cp-old;
+                    edited => { VaultUi.cp-error = ""; }
+                    accepted => { fresh.focus-input(); }
+                    init => { self.focus-input(); }
+                }
             }
-            fresh := Field {
-                label: "New password";
-                password: true;
-                hint: "At least 8 characters.";
-                enabled: !VaultUi.cp-busy;
-                text <=> VaultUi.cp-new;
-                edited => { VaultUi.cp-error = ""; }
-                accepted => { again.focus-input(); }
+            FieldLabel {
+                text: "New password";
+                fresh := Field {
+                    password: true;
+                    enabled: !VaultUi.cp-busy;
+                    text <=> VaultUi.cp-new;
+                    edited => { VaultUi.cp-error = ""; }
+                    accepted => { again.focus-input(); }
+                }
+                Text { height: 17px; text: "At least 8 characters."; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
             }
-            VerticalLayout {
-                spacing: 6px;
+            FieldLabel {
+                text: "Confirm new password";
                 again := Field {
-                    label: "Confirm new password";
                     password: true;
                     invalid: VaultUi.cp-error != "";
                     enabled: !VaultUi.cp-busy;
@@ -100,19 +113,15 @@ export component ChangePasswordDialog inherits FocusScope {
                         if !VaultUi.cp-busy { VaultUi.change-password(VaultUi.cp-old, VaultUi.cp-new, VaultUi.cp-confirm); }
                     }
                 }
-                if VaultUi.cp-error != "": Text { text: VaultUi.cp-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+                if VaultUi.cp-error != "": Text { text: VaultUi.cp-error; color: Theme.danger; font-size: 12.5px; wrap: word-wrap; }
             }
         }
         DialogFooter {
-            if VaultUi.cp-busy: Rectangle {
-                width: 14px;
-                Spinner { y: (parent.height - self.height) / 2; }
-            }
-            Btn { label: "Cancel"; enabled: !VaultUi.cp-busy; clicked => { Ov.modal = ""; } }
+            Btn { label: "Cancel"; kind: 4; enabled: !VaultUi.cp-busy; clicked => { Ov.modal = ""; } }
             Btn {
                 label: "Change password";
                 kind: 1;
-                enabled: !VaultUi.cp-busy;
+                busy: VaultUi.cp-busy;
                 clicked => { VaultUi.change-password(VaultUi.cp-old, VaultUi.cp-new, VaultUi.cp-confirm); }
             }
         }
