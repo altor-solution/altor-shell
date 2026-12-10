@@ -697,6 +697,9 @@ export component Seg inherits Rectangle {
     in property <[image]> icons;
     in-out property <int> current;
     in property <bool> compact;
+    // The board's width of each item's label as it is drawn now (the picked one at 600), for fixed labels: the content
+    // is centred on it as the browser centres it. Left empty, Slint's own measure, which runs a little wider.
+    in property <[length]> label-widths;
     callback selected(int);
     // The track: the items, a 3 px inset and the hairline around them.
     height: (compact ? Theme.seg-item-height-sm : Theme.seg-item-height) + 2 * 3px + 2px;
@@ -709,10 +712,17 @@ export component Seg inherits Rectangle {
     preferred-width: measure.preferred-width + 2 * root.inset;
     max-width: fill ? 100000px : measure.preferred-width + 2 * root.inset;
     horizontal-stretch: fill ? 1 : 0;
-    border-radius: 7px;
-    border-width: 1px;
-    border-color: Theme.seg-border;
-    background: Theme.seg-track;
+    // The track on whole window pixels, as the browser snaps the box; a caller may give the board's fractional width,
+    // which the items and the thumb's step are shared out from.
+    property <length> ax: root.absolute-position.x;
+    Rectangle {
+        x: round(root.ax / 1phx) * 1phx - root.ax;
+        width: round((root.ax + root.width) / 1phx) * 1phx - round(root.ax / 1phx) * 1phx;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: Theme.seg-border;
+        background: Theme.seg-track;
+    }
     // Measures the items as they are drawn (text, icon, padding); never shown.
     Rectangle {
         visible: false;
@@ -730,24 +740,47 @@ export component Seg inherits Rectangle {
             }
         }
     }
-    // Left edge of item `i` on whole pixels, as the browser snaps a box: an item spans snap(i) to snap(i + 1).
+    // Left edge of item `i` on whole window pixels, as the browser snaps a box: an item spans snap(i) to snap(i + 1).
     pure function snap(i: int) -> length {
-        return round((root.inset + i * root.cell) / 1phx) * 1phx;
+        return round((root.ax + root.inset + i * root.cell) / 1phx) * 1phx - root.ax;
     }
-    // The thumb: a raised fill with a faint inner ring and a small shadow under it.
-    Rectangle {
-        x: root.snap(root.current);
+    // The thumb: a raised fill with a faint inner ring and a small shadow under it. The browser draws the first cell's
+    // box on whole pixels and moves it by `translateX(i * 100%)`, a fraction of a pixel included.
+    thumb := Rectangle {
+        x: root.snap(0) + root.current * root.cell;
         y: root.inset;
-        width: root.snap(root.current + 1) - root.snap(root.current);
+        width: root.snap(1) - root.snap(0);
         height: root.height - 2 * root.inset;
         border-radius: 5px;
         background: Theme.seg-on;
         border-width: 1px;
         border-color: Theme.seg-on-ring;
-        drop-shadow-offset-y: 1px;
-        drop-shadow-blur: 2px;
-        drop-shadow-color: Theme.seg-on-shadow;
         animate x { duration: Theme.d-sidebar; easing: Ease.out; }
+        // The shadow (0 1 2): Slint shapes a drop shadow by its element's alpha, so the see-through fill would cast
+        // almost none. An opaque copy of the thumb casts it instead, seen only through strips beside and under the
+        // thumb (its fill falls outside them), as CSS draws a box shadow only outside its box.
+        for strip in [
+            { x: -4px, y: 0px, w: 4px, h: thumb.height },
+            { x: thumb.width, y: 0px, w: 4px, h: thumb.height },
+            { x: -4px, y: thumb.height, w: thumb.width + 8px, h: 4px },
+        ]: Rectangle {
+            x: strip.x;
+            y: strip.y;
+            width: strip.w;
+            height: strip.h;
+            clip: true;
+            Rectangle {
+                x: -strip.x;
+                y: -strip.y;
+                width: thumb.width;
+                height: thumb.height;
+                border-radius: thumb.border-radius;
+                background: black;
+                drop-shadow-offset-y: 1px;
+                drop-shadow-blur: 2px;
+                drop-shadow-color: Theme.seg-on-shadow;
+            }
+        }
     }
     for item[i] in root.items: Rectangle {
         x: root.snap(i);
@@ -755,23 +788,29 @@ export component Seg inherits Rectangle {
         width: root.snap(i + 1) - root.snap(i);
         height: root.height - 2 * root.inset;
         property <bool> lit: i == root.current || ta.has-hover;
-        HorizontalLayout {
-            alignment: center;
-            spacing: 7px;
-            if root.icons[i].width > 0: IconSlot {
-                source: root.icons[i];
-                size: 13px;
-                tint: lit ? Theme.text : Theme.muted;
-                animate tint { duration: Theme.d-press; easing: Ease.css; }
-            }
-            Text {
-                text: item;
-                color: lit ? Theme.text : Theme.muted;
-                animate color { duration: Theme.d-press; easing: Ease.css; }
-                font-size: root.compact ? 12.5px : Theme.font-md;
-                font-weight: i == root.current ? 600 : 400;
-                vertical-alignment: center;
-            }
+        property <bool> iconed: root.icons[i].width > 0;
+        // The content (icon, 7 px, label) centred on the item's unsnapped box, as the browser lays it out.
+        property <length> label-w: i < root.label-widths.length ? root.label-widths[i] : label.preferred-width;
+        property <length> left: root.inset + i * root.cell + (root.cell - (self.iconed ? 13px + 7px : 0px) - self.label-w) / 2 - self.x;
+        if self.iconed: IconSlot {
+            // On whole window pixels, where the browser draws the icon.
+            x: round((parent.absolute-position.x + parent.left) / 1phx) * 1phx - parent.absolute-position.x;
+            height: parent.height;
+            source: root.icons[i];
+            size: 13px;
+            tint: lit ? Theme.text : Theme.muted;
+            animate tint { duration: Theme.d-press; easing: Ease.css; }
+        }
+        label := Text {
+            x: parent.left + (parent.iconed ? 13px + 7px : 0px);
+            width: self.preferred-width;
+            height: parent.height;
+            text: item;
+            color: lit ? Theme.text : Theme.muted;
+            animate color { duration: Theme.d-press; easing: Ease.css; }
+            font-size: root.compact ? 12.5px : Theme.font-md;
+            font-weight: i == root.current ? 600 : 400;
+            vertical-alignment: center;
         }
         ta := TouchArea { mouse-cursor: pointer; clicked => { root.current = i; root.selected(i); } }
     }
@@ -985,18 +1024,38 @@ export component Avatar inherits Rectangle {
     // The pulse: 2.4 s, the ring growing to 2.1x and fading out over the first 70 % (eased out), then gone.
     property <float> pulse-e: ease-out(min(1, mod(Theme.clock / 1ms, 2400) / 2400 / 0.7));
     property <bool> pulsing: root.dot && root.status == Tone.ok;
+    // The browser snaps each box it paints to the window's pixel grid (every edge rounded) while text stays where the
+    // layout put it: the tile, the dot and its ring each land on whole pixels; the monogram follows the unsnapped box.
+    property <length> ax: root.absolute-position.x;
+    property <length> ay: root.absolute-position.y;
+    pure function snap(v: length) -> length {
+        return round(v / 1phx) * 1phx;
+    }
+    // Where the dot's box starts: its right and bottom 3 px outside the tile.
+    property <length> dot-at: root.size - root.dot-size + 3px;
     width: root.size;
     height: root.size;
-    border-radius: root.radius;
-    background: root.placeholder ? Theme.placeholder-fill : root.fill;
-    if root.placeholder: DashedFrame { radius: root.radius; stroke: Theme.placeholder-border; }
-    if root.icon.width > 0: Icon {
-        source: root.icon;
-        width: root.icon-size;
-        height: root.icon-size;
-        tint: root.placeholder ? Theme.muted : root.ink;
+    Rectangle {
+        x: root.snap(root.ax) - root.ax;
+        y: root.snap(root.ay) - root.ay;
+        width: root.snap(root.ax + root.size) - root.snap(root.ax);
+        height: root.snap(root.ay + root.size) - root.snap(root.ay);
+        border-radius: root.radius;
+        background: root.placeholder ? Theme.placeholder-fill : root.fill;
+        if root.placeholder: DashedFrame { radius: root.radius; stroke: Theme.placeholder-border; }
+        if root.icon.width > 0: Icon {
+            source: root.icon;
+            width: root.icon-size;
+            height: root.icon-size;
+            tint: root.placeholder ? Theme.muted : root.ink;
+        }
     }
+    // The browser sets the monogram's glyphs 1 px higher than Slint centres them (measured on the boards' 20, 26, 30,
+    // 32, 36 and 42 px tiles at 11, 12 and 14 px); the 10 px bold "PS" of a local terminal already lines up.
     if root.icon.width == 0 && !root.placeholder: Text {
+        y: root.font-size > 10px ? -1px : 0px;
+        width: root.size;
+        height: root.size;
         text: root.monogram;
         color: root.ink;
         font-size: root.font-size;
@@ -1004,21 +1063,24 @@ export component Avatar inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
+    // The board's 2.5 px border in the surface's colour, which the browser draws 2 px wide.
     if root.dot: PulseDot {
-        x: root.size - root.dot-size + 3px;
-        y: root.size - root.dot-size + 3px;
+        x: root.snap(root.ax + root.dot-at) - root.ax;
+        y: root.snap(root.ay + root.dot-at) - root.ay;
         size: root.dot-size;
         tone: root.dot-color;
         pulse: root.status == Tone.warn;
-        border-width: 2.5px;
+        border-width: 2px;
         border-color: root.ring;
     }
-    // A still capture shows the ring at rest, as the boards' still frames do.
+    // A still capture shows the ring at rest, as the boards' still frames do. The ring's box is 2.5 px out from the
+    // dot's inner fill (`inset: -2.5px`), half a pixel outside the dot's own box, so it covers the dot's border all
+    // round but for a sliver.
     if root.pulsing && !Theme.reduced-motion: Rectangle {
-        x: root.size - root.dot-size + 3px;
-        y: root.size - root.dot-size + 3px;
-        width: root.dot-size;
-        height: root.dot-size;
+        x: root.snap(root.ax + root.dot-at - 0.5px) - root.ax;
+        y: root.snap(root.ay + root.dot-at - 0.5px) - root.ay;
+        width: root.snap(root.ax + root.dot-at + root.dot-size + 0.5px) - root.snap(root.ax + root.dot-at - 0.5px);
+        height: root.snap(root.ay + root.dot-at + root.dot-size + 0.5px) - root.snap(root.ay + root.dot-at - 0.5px);
         border-radius: self.width / 2;
         border-width: 2px;
         border-color: Theme.ok;
@@ -1096,17 +1158,21 @@ export component DialogFooter inherits Rectangle {
         border-bottom-right-radius: Theme.radius-overlay - 1px;
     }
     Rectangle { x: 1px; y: 0px; width: parent.width - 2px; height: 1px; background: Theme.dialog-rule; }
+    // Pinned to the top: left to itself, a box 1 px shorter than its parent is centred, half a pixel down.
     VerticalLayout {
         x: 1px;
+        y: 0px;
         width: parent.width - 2px;
         height: parent.height - 1px;
         padding-top: 1px;
         alignment: center;
+        // A spacer before the buttons takes the room left over, so they sit at the right; a child that stretches (a
+        // Back button's own row, as the board's `margin-right: auto`) takes it instead and stays at the left, 20 px in.
         HorizontalLayout {
-            padding-left: 20px;
+            padding-left: 20px - 8px;
             padding-right: 20px;
             spacing: 8px;
-            alignment: end;
+            Rectangle { horizontal-stretch: 0; }
             @children
         }
     }
@@ -1565,6 +1631,9 @@ export component PageHeader inherits HorizontalLayout {
     in property <string> chip;
     in property <Tone> chip-tone: Tone.neutral;
     in property <bool> chip-dot;
+    // The board's width of a fixed title: the chip goes where the browser puts it after that title. Left at 0, Slint's
+    // own measure of the title, which runs a little wider.
+    in property <length> title-width;
     spacing: 12px;
     VerticalLayout {
         horizontal-stretch: 1;
@@ -1577,10 +1646,11 @@ export component PageHeader inherits HorizontalLayout {
             title-text := Text { text: root.title; color: Theme.text; font-size: Theme.font-xl; font-weight: 600; vertical-alignment: center; overflow: elide; }
             // The chip on whole pixels, as the browser snaps its box: left edge and right edge each rounded.
             if root.chip != "": Rectangle {
-                // Where the row puts the chip, and its edges rounded there.
+                // Where the row puts the chip, where the browser puts it, and its edges rounded there.
                 property <length> at: title-text.preferred-width + 10px;
-                property <length> left: round(self.at / 1phx) * 1phx;
-                property <length> right: round((self.at + natural.width) / 1phx) * 1phx;
+                property <length> board-at: (root.title-width > 0px ? root.title-width : title-text.preferred-width) + 10px;
+                property <length> left: round(self.board-at / 1phx) * 1phx;
+                property <length> right: round((self.board-at + natural.width) / 1phx) * 1phx;
                 width: self.right - self.at;
                 natural := Badge { visible: false; text: root.chip; tone: root.chip-tone; dot: root.chip-dot; }
                 Badge {

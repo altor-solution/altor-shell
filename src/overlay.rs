@@ -70,6 +70,19 @@ const MENU_MARGIN: f32 = 8.0;
 const SUBMENU_GAP: f32 = -1.0;
 /// Width of a plain menu opened without one of its own.
 const MENU_W: f32 = 230.0;
+/// The board's widths of context menus whose every row is fixed text, keyed by those rows (label, note, key; a
+/// separator is all empty). Slint measures text up to a pixel wider than the browser, so such a menu sized from its
+/// rows would come out a pixel wider than the board's; a menu with any data in it (a count, an address) sizes itself.
+const BOARD_MENU_W: &[(&[(&str, &str, &str)], f32)] = &[(
+    &[
+        ("Copy fingerprint", "", ""),
+        ("Show key details", "", ""),
+        ("Create host from entry", "", ""),
+        ("", "", ""),
+        ("Forget key…", "asks again next time", ""),
+    ],
+    261.0,
+)];
 
 /// Where a menu opens: the trigger's bottom-left corner in logical px, or its bottom-right with `right`.
 #[derive(Clone, Copy)]
@@ -295,9 +308,12 @@ pub fn show_context_menu(ui: &App, x: f32, y: f32, items: Vec<Item>, on_pick: im
 /// Opens a menu of context-menu rows (icons, key caps, child menus) under a button: `anchor` is its bottom-left corner,
 /// or its bottom-right with `right`; the menu flips to the other side where the window has no room.
 pub fn show_item_menu(ui: &App, anchor: Anchor, items: Vec<Item>, on_pick: impl Fn(String) + 'static) {
-    let (rows, children) = items.into_iter().map(|item| (item.row, item.children)).unzip();
+    let (rows, children): (Vec<MenuRow>, Vec<Vec<MenuRow>>) = items.into_iter().map(|item| (item.row, item.children)).unzip();
+    let width = board_menu_width(&rows);
     open_menu(ui, rows, children, on_pick);
     let ov = ui.global::<Ov>();
+    // 0 lets the menu size itself from its rows.
+    ov.set_pop_w(width);
     ov.set_pop_context(true);
     ov.set_pop_x(anchor.x);
     ov.set_pop_y(anchor.y);
@@ -320,6 +336,17 @@ fn open_menu(ui: &App, rows: Vec<MenuRow>, children: Vec<Vec<MenuRow>>, on_pick:
     ov.set_sub_cur(-1);
     ov.set_pop_kb(false);
     ov.set_menu(ModelRc::new(VecModel::from(rows)));
+}
+
+/// The board's width of a context menu of `rows` when every row is fixed text the board draws (BOARD_MENU_W), else 0.
+fn board_menu_width(rows: &[MenuRow]) -> f32 {
+    BOARD_MENU_W
+        .iter()
+        .find(|(key, _)| {
+            key.len() == rows.len()
+                && key.iter().zip(rows).all(|((label, note, kbd), row)| row.label.as_str() == *label && row.note.as_str() == *note && row.kbd.as_str() == *kbd)
+        })
+        .map_or(0.0, |(_, width)| *width)
 }
 
 /// A row the keyboard can land on: not a separator or a heading, and not disabled.
@@ -515,6 +542,25 @@ mod tests {
         let rows = menu();
         assert_eq!(menu_step(&rows, 6, 1), 1, "past the bottom, back to the first pickable row");
         assert_eq!(menu_step(&rows, 1, -1), 6, "past the top (a heading), round to the last row");
+    }
+
+    /// Known Hosts' entry menu, for an entry with a host name and for a hashed one.
+    fn known_entry_menu(hashed: bool) -> Vec<MenuRow> {
+        let new_host = Item::new("new", "Create host from entry");
+        vec![
+            Item::new("fingerprint", "Copy fingerprint").row,
+            Item::new("details", "Show key details").row,
+            if hashed { new_host.disabled("name is hashed") } else { new_host }.row,
+            Item::separator().row,
+            Item::new("forget", "Forget key…").danger().note("asks again next time").row,
+        ]
+    }
+
+    #[test]
+    fn only_a_menu_of_the_boards_fixed_text_takes_a_fixed_width() {
+        assert!(board_menu_width(&known_entry_menu(false)) > 0.0, "every row is text the board draws");
+        assert_eq!(board_menu_width(&known_entry_menu(true)), 0.0, "one row differs: the menu sizes itself to its text");
+        assert_eq!(board_menu_width(&menu()), 0.0);
     }
 
     #[test]
