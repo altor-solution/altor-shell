@@ -265,20 +265,28 @@ async function captureApp(scene, appDir) {
   try {
     const out = path.join(tmp, 'png');
     const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', CAPTURE_SCRIPT, ...captureArgs(scene, { dataRoot: path.join(tmp, 'data'), out })];
+    let output;
     try {
-      await promisify(execFile)('powershell.exe', args, { encoding: 'utf8', timeout: CAPTURE_TIMEOUT_MS, windowsHide: true });
+      ({ stdout: output } = await promisify(execFile)('powershell.exe', args, { encoding: 'utf8', timeout: CAPTURE_TIMEOUT_MS, windowsHide: true }));
     } catch (e) {
       const said = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim().split(/\r?\n/).slice(-6).join(' | ');
       throw new Error(`app capture of ${scene.name} failed (${e.killed ? 'timed out' : `exit ${e.code}`})${said ? `: ${said}` : ''}`);
     }
     fs.mkdirSync(appDir, { recursive: true });
+    // The harness's own lines (window, and for a motion page each frame's lateness) kept beside the captures.
+    fs.writeFileSync(path.join(appDir, `${scene.name}.capture.txt`), output);
     const stem = `${scene.page}-dark`;
     for (const f of fs.readdirSync(out)) {
       if (f === `${stem}.png`) fs.copyFileSync(path.join(out, f), path.join(appDir, `${scene.name}.png`));
       else if (f.startsWith(`${stem}-f`) && f.endsWith('.png')) fs.copyFileSync(path.join(out, f), path.join(appDir, `${scene.name}${f.slice(stem.length)}`));
     }
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // The stopped app can hold a file of its data root a little longer (EPERM): a leftover temp folder is a warning.
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (e) {
+      console.warn(`visual-gate: warning: could not remove ${tmp}: ${e.code ?? e.message}`);
+    }
   }
 }
 
@@ -300,7 +308,7 @@ async function runScene(browser, mockup, scene, defaults, o, outDir) {
       writePng(path.join(dir, `${stem}-app.png`), app);
       writePng(path.join(dir, `${stem}-side.png`), sideBySide(f.image, app));
       writePng(path.join(dir, `${stem}-diff.png`), c.image);
-      res.frames.push({ leg: f.leg, pct: f.pct, ms: f.ms, pass: c.pass, reasons: c.reasons, cellPct: c.cellPct, cellsDiffer: c.cellsDiffer, cells: c.cells, textFails: c.textFails });
+      res.frames.push({ leg: f.leg, pct: f.pct, ms: f.ms, pass: c.pass, reasons: c.reasons, cellPct: c.cellPct, cellsDiffer: c.cellsDiffer, cells: c.cells, textFails: c.textFails, seek: f.seek });
     }
     const bad = res.frames.filter((f) => !f.pass);
     res.reasons = bad.map((f) => `${f.leg} ${f.pct}%: ${f.reasons.join('; ')}`);
@@ -420,7 +428,18 @@ async function selfTest(o, manifest) {
     const icons = await captureStatic(browser, mockup, scene, injectCss('svg.i{position:relative;left:2px}'));
     const block = shiftBlock(again.image, base.textBoxes);
     const tint = tintText(again.image, base.textBoxes);
-    // name, app image, expected verdict, and for a failure the text / icon failure that must be among the reasons.
+    // A card with its own bright label over the right half of a content line: the line keeps a box on its uncovered
+    // half, and an 8-level tint of that half's glyphs must fail on the line, not be outweighed by the card's label.
+    const line = base.textBoxes.find((b) => !b.kind && b.x >= 400 && b.y >= 150 && b.w > 100);
+    if (!line) throw new Error('self-test: no text line wider than 100 px in the content card');
+    const half = await captureStatic(browser, mockup, scene, `(() => { const d = document.createElement('div');
+      d.style.cssText = 'position:fixed;z-index:99;left:${line.x + Math.round(line.w / 2)}px;top:${line.y - 6}px;width:240px;height:${line.h + 12}px;background:#2b3038;color:#fff;font:600 14px sans-serif;padding:6px 4px;box-sizing:border-box;white-space:nowrap';
+      d.textContent = 'Include'; document.body.appendChild(d); return true; })()`);
+    const halfLine = half.textBoxes.filter((b) => b.text === line.text && b.x === line.x && b.y === line.y);
+    if (halfLine.length !== 1 || halfLine[0].w >= line.w) throw new Error(`self-test: the half-covered line "${line.text}" was not cut to its uncovered part`);
+    const halfTint = tintText(half.image, halfLine);
+    // name, app image, expected verdict, for a failure the text / icon failure that must be among the reasons, and the
+    // board capture compared against (default: base).
     const cases = [
       ['identical', again.image, true],
       ['card-margin-1px', margin.image, false],
@@ -428,13 +447,14 @@ async function selfTest(o, manifest) {
       [`block-8-levels@${block.at.join(',')}`, block.image, false],
       ['icons-2px', icons.image, false, (f) => f.kind === 'icon' && /ink box/.test(f.reason)],
       [`text-colour-8-levels "${tint.text}"`, tint.image, false, (f) => f.kind === 'text' && /ink colour/.test(f.reason)],
+      [`half-under-card-8-levels "${line.text}"`, halfTint.image, false, (f) => f.kind === 'text' && f.text === line.text.slice(0, 80) && /ink colour/.test(f.reason), half],
     ];
-    for (const [name, img, expectPass, why] of cases) {
-      const c = compareStatic(base.image, img, { ...manifest.defaults, textBoxes: base.textBoxes });
+    for (const [name, img, expectPass, why, board = base] of cases) {
+      const c = compareStatic(board.image, img, { ...manifest.defaults, textBoxes: board.textBoxes });
       const dir = path.join(outDir, 'self-test', name.replace(/[^\w.-]/g, '_'));
       fs.mkdirSync(dir, { recursive: true });
       writePng(path.join(dir, 'diff.png'), c.image);
-      writePng(path.join(dir, 'side.png'), sideBySide(base.image, img));
+      writePng(path.join(dir, 'side.png'), sideBySide(board.image, img));
       const ok = c.pass === expectPass && (!why || c.textFails.some(why));
       results.push({ name, kind: 'static', owner: 'self-test', dir, status: ok ? 'pass' : 'fail', diffPixels: c.diffPixels, failCount: c.failCount, clusters: c.clusters, textFails: c.textFails,
         reasons: ok ? [] : [`expected ${expectPass ? 'pass' : 'fail'}${why ? ' on its ink' : ''}, got ${c.pass ? 'pass' : 'fail'}${c.reasons.length ? ` (${c.reasons.join('; ')})` : ''}`] });

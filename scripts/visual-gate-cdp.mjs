@@ -8,6 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { decodePng } from './visual-gate-png.mjs';
+import { TEXT_INFLATE } from './visual-gate-compare.mjs';
 
 export const DEFAULT_CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 export const WIDTH = 1440;
@@ -31,10 +32,13 @@ export function timerWrapperSource(factor) {
 
 // Visible text as client rects: text nodes through Range.getClientRects, inputs through their content box, the board's
 // icons (`svg.i`, kind "icon") through their box, each clipped to the viewport and to every overflow-clipping ancestor.
-// A box is dropped when, hit-testing its centre and its corners (1 px in) with pointer-events forced on, a visible
-// opaque element (a solid background or an image) that is neither its element nor a descendant or ancestor of it lies
-// above each point: text under the lock screen, a menu, a dialog card or the drag ghost is not on screen. A box only
-// partly covered is kept, and see-through layers (a scrim, a ring, an empty container) are looked through.
+// A box is dropped when, hit-testing its centre, its corners and its edge middles (1 px in) with pointer-events forced
+// on, a visible opaque element (a solid background or an image) that is neither its element nor a descendant or
+// ancestor of it lies above each point: text under the lock screen, a menu, a dialog card or the drag ghost is not on
+// screen. A box only partly covered is cut to its largest uncovered part beside each covering element's rect (pulled
+// back TEXT_INFLATE px from it, so the widened box ends at the layer's edge and leaves no strip of cut glyphs to the
+// pixel compare), and probed again: page text half under a dialog card is judged on its own visible glyphs, not on the
+// card's. See-through layers (a scrim, a ring, an empty container) are looked through.
 export const TEXT_BOXES_JS = `(() => {
   const vw = innerWidth, vh = innerHeight, out = [];
   const clipOf = (el) => {
@@ -88,18 +92,38 @@ export const TEXT_BOXES_JS = `(() => {
   probe.textContent = '*{pointer-events:auto!important}';
   document.head.appendChild(probe);
   const opaque = (e) => /^rgb\\(/.test(getComputedStyle(e).backgroundColor) || /^(IMG|CANVAS|VIDEO)$/.test(e.tagName);
-  const covered = (el, x, y) => {
+  const coverOf = (el, x, y) => {
     for (const top of document.elementsFromPoint(x, y)) {
       if (!visible(top)) continue;
-      if (top === el || el.contains(top) || top.contains(el)) return false;
-      if (opaque(top)) return true;
+      if (top === el || el.contains(top) || top.contains(el)) return null;
+      if (opaque(top)) return top;
     }
-    return false;
+    return null;
   };
-  const keep = els.map(({ el, l, t, r, b }) => {
-    const dx = Math.min(1, (r - l) / 4), dy = Math.min(1, (b - t) / 4);
-    const points = [[(l + r) / 2, (t + b) / 2], [l + dx, t + dy], [r - dx, t + dy], [l + dx, b - dy], [r - dx, b - dy]];
-    return !points.every(([x, y]) => covered(el, x, y));
+  const gap = ${TEXT_INFLATE};
+  const keep = els.map((box, i) => {
+    let { l, t, r, b } = box;
+    for (let pass = 0; pass < 4; pass++) {
+      const dx = Math.min(1, (r - l) / 4), dy = Math.min(1, (b - t) / 4), mx = (l + r) / 2, my = (t + b) / 2;
+      const points = [[mx, my], [l + dx, t + dy], [r - dx, t + dy], [l + dx, b - dy], [r - dx, b - dy], [mx, t + dy], [mx, b - dy], [l + dx, my], [r - dx, my]];
+      const covers = points.map(([x, y]) => coverOf(box.el, x, y));
+      if (covers.every(Boolean)) return false;
+      if (!covers.some(Boolean)) break;
+      for (const c of new Set(covers.filter(Boolean))) {
+        const k = c.getBoundingClientRect();
+        const parts = [
+          { l, t, r: Math.min(r, k.left - gap), b }, { l: Math.max(l, k.right + gap), t, r, b },
+          { l, t, r, b: Math.min(b, k.top - gap) }, { l, t: Math.max(t, k.bottom + gap), r, b },
+        ].filter((p) => p.r - p.l >= 1 && p.b - p.t >= 1);
+        if (!parts.length) return false;
+        ({ l, t, r, b } = parts.reduce((m, p) => ((p.r - p.l) * (p.b - p.t) > (m.r - m.l) * (m.b - m.t) ? p : m)));
+      }
+    }
+    if (l !== box.l || t !== box.t || r !== box.r || b !== box.b) {
+      const x = Math.floor(l), y = Math.floor(t);
+      Object.assign(out[i], { x, y, w: Math.ceil(r) - x, h: Math.ceil(b) - y });
+    }
+    return true;
   });
   probe.remove();
   return out.filter((_, i) => keep[i]);
@@ -175,7 +199,11 @@ async function waitForFile(file, ms) {
   throw new Error(`Chrome did not write ${path.basename(file)} within ${ms} ms`);
 }
 
-/** Starts headless Chrome with a throwaway profile. Call `close()` in a `finally`. */
+/**
+ * Starts headless Chrome with a throwaway profile. Call `close()` in a `finally`. Text is rasterised in grayscale
+ * (`--disable-lcd-text`) as the app's Skia renderer draws it: with subpixel AA the board's "Keychain" ink carried a
+ * mean |ΔR−ΔB| of 61 (max 125) against the app's 2.9, and with the switch 2.7.
+ */
 export async function launchChrome({ chromePath } = {}) {
   const exe = chromePath || process.env.CHROME_PATH || DEFAULT_CHROME;
   if (!fs.existsSync(exe)) throw new Error(`Chrome not found at ${exe} (set --chrome or CHROME_PATH)`);
@@ -183,7 +211,7 @@ export async function launchChrome({ chromePath } = {}) {
   const proc = spawn(exe, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     `--window-size=${WIDTH},${HEIGHT}`, '--force-device-scale-factor=1', '--hide-scrollbars',
-    '--force-color-profile=srgb', '--no-first-run', '--no-default-browser-check', 'about:blank',
+    '--force-color-profile=srgb', '--disable-lcd-text', '--no-first-run', '--no-default-browser-check', 'about:blank',
   ], { stdio: 'ignore' });
   let exited = false;
   proc.on('exit', () => { exited = true; });
@@ -192,7 +220,13 @@ export async function launchChrome({ chromePath } = {}) {
       proc.kill();
       for (let i = 0; i < 40 && !exited; i++) await sleep(50);
     }
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // A Chrome child process can hold a profile file a little past exit (EPERM): a leftover temp folder is not a gate
+    // failure, so it is reported and the run goes on.
+    try {
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch (e) {
+      console.warn(`visual-gate: warning: could not remove Chrome's temp profile ${profile}: ${e.code ?? e.message}`);
+    }
   };
   try {
     const [port, wsPath] = (await waitForFile(path.join(profile, 'DevToolsActivePort'), 20000)).split(/\r?\n/);
@@ -384,7 +418,8 @@ const LEG_MARK_JS = '(() => { window.__vgPre = new Set(document.getAnimations())
 /**
  * Pauses the animations the leg started and sets each to the frame's time `t` (mockup ms into the leg), so the
  * screenshot shows the CSS state at exactly that time however late it lands. Animations started with the trigger are set
- * to `t`, any started later (by a page timer) to `t` less their delay after the first.
+ * to `t`, any started later (by a page timer) to `t` less their delay after the first. Returns the bookkeeping:
+ * `{now, first, anims: [{name, el, start, t, progress}]}` (timeline ms), kept with the frame in the report.
  */
 const seekLegJs = (t) => `(() => {
   const now = document.timeline.currentTime, start = window.__vgStart;
@@ -393,7 +428,8 @@ const seekLegJs = (t) => `(() => {
   const first = Math.min(...leg.map((a) => start.get(a)));
   for (const a of leg) { a.pause(); a.currentTime = Math.max(0, ${Number(t)} - (start.get(a) - first)); }
   window.__vgPaused = leg;
-  return leg.length;
+  const el = (a) => { const e = a.effect && a.effect.target; return e ? e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (typeof e.className === 'string' && e.className ? '.' + e.className.trim().split(/\\s+/).join('.') : '') : '?'; };
+  return { now, first, anims: leg.map((a) => ({ name: a.animationName || a.transitionProperty || a.id || '?', el: el(a), start: start.get(a), t: a.currentTime, progress: a.effect ? a.effect.getComputedTiming().progress : null })) };
 })()`;
 
 /** Lets the paused animations run on: one at or past its end finishes (its end handlers run), the rest play. */
@@ -406,7 +442,7 @@ const RESUME_LEG_JS = `(() => {
   return true;
 })()`;
 
-/** Captures a motion scene slowed down: `{frames: [{leg, pct, ms, image, textBoxes}], region}`. */
+/** Captures a motion scene slowed down: `{frames: [{leg, pct, ms, image, seek, textBoxes}], region}`. */
 export async function captureMotion(browser, mockup, scene) {
   const { cdp } = browser;
   const legs = motionFrames(scene);
@@ -429,9 +465,9 @@ export async function captureMotion(browser, mockup, scene) {
         if (wait > 0) await sleep(wait);
         const late = performance.now() - due;
         if (late > FRAME_LATE_MS) throw new Error(`frame late: ${scene.name} ${leg.leg} ${f.pct}% captured ${Math.round(late)} ms after its time`);
-        await evaluate(cdp, sid, seekLegJs((leg.dur * f.pct) / 100), `${scene.name} ${leg.leg} ${f.pct}% seek`);
+        const seek = await evaluate(cdp, sid, seekLegJs((leg.dur * f.pct) / 100), `${scene.name} ${leg.leg} ${f.pct}% seek`);
         const image = await screenshot(cdp, sid);
-        frames.push({ leg: leg.leg, pct: f.pct, ms: f.ms, image, textBoxes: await evaluate(cdp, sid, TEXT_BOXES_JS, `${scene.name} ${leg.leg} ${f.pct}% text boxes`) });
+        frames.push({ leg: leg.leg, pct: f.pct, ms: f.ms, image, seek, textBoxes: await evaluate(cdp, sid, TEXT_BOXES_JS, `${scene.name} ${leg.leg} ${f.pct}% text boxes`) });
         await evaluate(cdp, sid, RESUME_LEG_JS, `${scene.name} ${leg.leg} ${f.pct}% resume`);
       }
     }

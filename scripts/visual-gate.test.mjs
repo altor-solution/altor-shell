@@ -8,7 +8,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cloneImage, decodePng, encodePng, makeImage } from './visual-gate-png.mjs';
-import { compareCells, compareStatic } from './visual-gate-compare.mjs';
+import { TEXT_INFLATE, compareCells, compareStatic } from './visual-gate-compare.mjs';
 import { runMotionCheck } from './motion-check.mjs';
 import { LEG_GAP_MS, TEXT_BOXES_JS, launchChrome, motionFrames } from './visual-gate-cdp.mjs';
 import { applyRequests, captureArgs, checkInventory, exitCode, loadManifest, parseRequests, regressions } from './visual-gate.mjs';
@@ -230,6 +230,35 @@ test('text boxes: text under an opaque layer is dropped; text under a scrim or a
     const r = await cdp.send('Runtime.evaluate', { expression: TEXT_BOXES_JS, returnByValue: true }, sessionId);
     const got = r.result.value.map((b) => `${b.kind ?? 'text'}:${b.text}`).sort();
     assert.deepEqual(got, ['icon:icon', 'text:dimmed', 'text:free', 'text:ringed']);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('text boxes: text half under an opaque card keeps its uncovered part only, the card keeps its own text', async () => {
+  const dir = tmpdir();
+  const file = path.join(dir, 'page.html');
+  fs.writeFileSync(file, `<!doctype html><body style="margin:0;background:#242930;color:#fff;font:14px sans-serif">
+<div id="page" style="position:absolute;left:20px;top:100px;white-space:nowrap">Add the items of a backup to this vault</div>
+<div style="position:fixed;left:150px;top:80px;width:300px;height:80px;background:#2b3038"><span style="position:absolute;left:10px;top:22px">Include</span></div>
+</body>`);
+  const browser = await launchChrome();
+  try {
+    const { cdp } = browser;
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await cdp.send('Page.enable', {}, sessionId);
+    const loaded = cdp.once('Page.loadEventFired', sessionId);
+    await cdp.send('Page.navigate', { url: pathToFileURL(file).href }, sessionId);
+    await loaded;
+    const r = await cdp.send('Runtime.evaluate', { expression: TEXT_BOXES_JS, returnByValue: true }, sessionId);
+    const page = r.result.value.find((b) => b.text.startsWith('Add the items'));
+    assert.ok(page, 'the half-covered line keeps a box');
+    assert.equal(page.x, 20);
+    // Widened by TEXT_INFLATE on the compare side, it must still end before the card's left edge (150).
+    assert.ok(page.x + page.w + TEXT_INFLATE <= 150, JSON.stringify(page));
+    assert.ok(page.w > 60, JSON.stringify(page));
+    assert.ok(r.result.value.some((b) => b.text === 'Include'), 'the card text keeps its own box');
   } finally {
     await browser.close();
   }
