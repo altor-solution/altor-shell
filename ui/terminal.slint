@@ -337,8 +337,11 @@ export component TermHeader inherits Rectangle {
             }
         }
         if TermLink.files-capable: Rectangle {
-            width: view-seg.preferred-width;
+            // The board's width (171.31 px with Terminal picked, 170.17 with Files: the picked label is 600), on the
+            // whole pixels Chrome paints it at; Slint measures the labels wider.
+            width: root.view-index == 0 ? 172px : 171px;
             view-seg := Seg {
+                width: parent.width;
                 y: (parent.height - self.height) / 2;
                 items: ["Terminal", "Files"];
                 icons: [Icons.cmd, Icons.folder];
@@ -349,6 +352,9 @@ export component TermHeader inherits Rectangle {
         if TermLink.files-capable: Rectangle {
             width: 6px + view-key.width;
             view-key := KeyCap {
+                // The board's cap (71.36 px, painted 71): Slint measures the label 1 px wider, which put the switch
+                // 1 px left of the board's.
+                width: 71px;
                 x: 6px;
                 y: (parent.height - self.height) / 2;
                 text: "Ctrl+Shift+F";
