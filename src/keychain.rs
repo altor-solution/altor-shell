@@ -31,7 +31,7 @@ struct KeyEntry {
     public: String,
     fingerprint: String,
     encrypted: bool,
-    used_by: Vec<(HostId, String)>,
+    used_by: Vec<(HostId, String, String)>,
 }
 
 /// A key waiting in the import dialog for the label and, when needed, the passphrase.
@@ -162,7 +162,7 @@ pub fn install(ctx: &Rc<AppCtx>) {
             let host = STATE.with(|s| {
                 let s = s.borrow();
                 let entry = s.entries.iter().find(|e| Some(&e.id) == s.selected.as_ref())?;
-                entry.used_by.get(usize::try_from(i).ok()?).map(|(id, _)| id.clone())
+                entry.used_by.get(usize::try_from(i).ok()?).map(|(id, _, _)| id.clone())
             });
             if let Some(host) = host {
                 ctx.set_page(Page::Hosts);
@@ -382,16 +382,16 @@ fn entries_of(vault: &UnlockedVault) -> Vec<KeyEntry> {
     entries
 }
 
-/// The hosts that sign in with this key, as (id, label), ordered by label.
-fn hosts_referencing(vault: &UnlockedVault, key_id: &str) -> Vec<(HostId, String)> {
-    let mut hosts: Vec<(HostId, String)> = vault
+/// The hosts that sign in with this key, as (id, label, os), ordered by label.
+fn hosts_referencing(vault: &UnlockedVault, key_id: &str) -> Vec<(HostId, String, String)> {
+    let mut hosts: Vec<(HostId, String, String)> = vault
         .items()
         .filter_map(|item| match &item.data {
-            ItemData::Host(h) if h.key_id.as_deref() == Some(key_id) => Some((item.id.clone(), h.label.clone())),
+            ItemData::Host(h) if h.key_id.as_deref() == Some(key_id) => Some((item.id.clone(), h.label.clone(), h.os.clone())),
             _ => None,
         })
         .collect();
-    hosts.sort_by_cached_key(|(id, label)| (label.to_lowercase(), id.clone()));
+    hosts.sort_by_cached_key(|(id, label, _)| (label.to_lowercase(), id.clone()));
     hosts
 }
 
@@ -405,7 +405,7 @@ enum DeleteOutcome {
 
 /// Deletes the key unless a host uses it.
 fn delete_key(vault: &mut UnlockedVault, id: &str) -> DeleteOutcome {
-    let used: Vec<String> = hosts_referencing(vault, id).into_iter().map(|(_, label)| label).collect();
+    let used: Vec<String> = hosts_referencing(vault, id).into_iter().map(|(_, label, _)| label).collect();
     if !used.is_empty() {
         return DeleteOutcome::InUse(used);
     }
@@ -453,8 +453,14 @@ fn show_detail(ctx: &Rc<AppCtx>) {
                 b.set_sel_label(e.label.as_str().into());
                 b.set_sel_public(e.public.as_str().into());
                 b.set_sel_fingerprint(short_fingerprint(&e.fingerprint).into());
-                let used: Vec<KeyHostChip> =
-                    e.used_by.iter().map(|(_, label)| KeyHostChip { name: label.as_str().into(), ..Default::default() }).collect();
+                let used: Vec<KeyHostChip> = e
+                    .used_by
+                    .iter()
+                    .map(|(_, label, os)| {
+                        let (monogram, tint) = hosts::avatar(os, label);
+                        KeyHostChip { name: label.as_str().into(), monogram: monogram.into(), tint }
+                    })
+                    .collect();
                 b.set_sel_used(ModelRc::new(VecModel::from(used)));
             }
             // Closing only clears the selection: the drawer slides out still showing the key's details, which the
@@ -586,7 +592,7 @@ fn key_menu(ctx: &Rc<AppCtx>, index: &str, x: f32, y: f32) {
     let hosts_row = if used_by.is_empty() {
         hosts_row.disabled("not used")
     } else {
-        hosts_row.submenu(used_by.iter().map(|(host, name)| MenuItem::new(&format!("{KEY_HOST}{host}"), name)).collect())
+        hosts_row.submenu(used_by.iter().map(|(host, name, _)| MenuItem::new(&format!("{KEY_HOST}{host}"), name)).collect())
     };
     let delete_row = MenuItem::new(KEY_DELETE, "Delete key").icon(icons.get_trash()).danger();
     let items = vec![
@@ -1055,7 +1061,7 @@ mod tests {
             public: String::new(),
             fingerprint: fingerprint.into(),
             encrypted: false,
-            used_by: (0..hosts).map(|n| (format!("h{n}"), format!("host {n}"))).collect(),
+            used_by: (0..hosts).map(|n| (format!("h{n}"), format!("host {n}"), String::new())).collect(),
         }
     }
 

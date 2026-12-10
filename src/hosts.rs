@@ -617,22 +617,27 @@ fn rebuild(ctx: &Rc<AppCtx>) {
     );
     nav.set_hosts_count(hosts.len().to_string().into());
 
-    let crumb = if !editor_open {
-        title
+    let open_crumb = if !editor_open {
+        None
     } else if bridge.get_ed_new() {
-        format!("{title} · New host")
+        Some("New host")
     } else {
-        match selected.as_deref().and_then(|id| hosts.iter().find(|h| h.id == id)) {
-            Some(h) => format!("{title} · {}", h.label),
-            None => title,
-        }
+        selected.as_deref().and_then(|id| hosts.iter().find(|h| h.id == id)).map(|h| h.label.as_str())
     };
+    let crumb = crumb_of(&pick, &title, open_crumb);
     with_state(|s| {
         s.crumb = crumb;
         s.live = live;
         s.dirty = false;
     });
     publish_crumb(ctx);
+}
+
+/// The title-bar crumb after "Hosts": the picked group's title, except for All hosts, then the open host's label or
+/// "New host".
+fn crumb_of(pick: &GroupPick, title: &str, open: Option<&str>) -> String {
+    let group = (*pick != GroupPick::All).then_some(title);
+    group.into_iter().chain(open).collect::<Vec<_>>().join(" · ")
 }
 
 /// The title-bar crumb follows the Hosts page while it is the page shown; any other vault page has none. Settings, when
@@ -1918,6 +1923,16 @@ mod tests {
         // The filter narrows whichever group is picked.
         assert_eq!(names(GroupPick::Group("prod".into()), "we"), ["web"]);
         assert_eq!(names(GroupPick::All, "nas"), ["nas"]);
+    }
+
+    #[test]
+    fn the_crumb_names_the_picked_group_except_all_hosts_then_the_open_host() {
+        assert_eq!(crumb_of(&GroupPick::All, "All hosts", None), "");
+        assert_eq!(crumb_of(&GroupPick::All, "All hosts", Some("bastion")), "bastion");
+        assert_eq!(crumb_of(&GroupPick::All, "All hosts", Some("New host")), "New host");
+        assert_eq!(crumb_of(&GroupPick::Group("prod".into()), "Production", None), "Production");
+        assert_eq!(crumb_of(&GroupPick::Group("prod".into()), "Production", Some("bastion")), "Production · bastion");
+        assert_eq!(crumb_of(&GroupPick::Ungrouped, "Ungrouped", Some("nas")), "Ungrouped · nas");
     }
 
     #[test]
