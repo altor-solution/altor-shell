@@ -5,19 +5,23 @@
 //! (`PREVIEW`), release builds answer that they are not available. Seams report back through `done` on the event loop.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use altor_shell_core::vault::{KIND_HOST, KIND_KEY};
 use slint::{ComponentHandle, Timer, TimerMode};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
 use crate::backup_ui::{NOT_BUILT, PREVIEW, file_name_of, finish, not_built};
-use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Prefs, ProbeKind, Theme, VaultUi, backup_ui, overlay};
+use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Prefs, ProbeKind, Theme, VaultUi, backup_ui, overlay, vault_ui};
 
 /// How long after a tab or view slid in its first field takes the focus (the slide has settled by then).
 const AUTH_FOCUS_AFTER: Duration = Duration::from_millis(460);
+/// How long typing in the server address must pause before the address is checked.
+const PROBE_DEBOUNCE: Duration = Duration::from_millis(650);
 /// How long the lock screen's leave plays once the vault opened, before the screen is removed.
 const AUTH_LEAVE: Duration = Duration::from_millis(450);
 
@@ -82,6 +86,8 @@ thread_local! {
     static PROBE_SEQ: Cell<u64> = const { Cell::new(0) };
     /// Puts the focus in the view shown once a slide has settled; a newer slide restarts it.
     static FOCUS_TIMER: Timer = Timer::default();
+    /// Checks the server address once typing has paused; a newer keystroke restarts it.
+    static PROBE_TIMER: Timer = Timer::default();
 }
 
 /// `d` stretched as the theme stretches every transition (the screenshot harness slows them down).
@@ -208,17 +214,28 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
             }
             b.set_probe(ProbeKind::Checking);
             b.set_probe_text("Checking…".into());
-            probe_server(&ui, url, move |ui, probe| {
-                if PROBE_SEQ.with(Cell::get) != seq {
-                    return;
-                }
-                let b = ui.global::<AuthBridge>();
-                let (kind, text) = match probe {
-                    Probe::Reachable(text) => (ProbeKind::Ok, text),
-                    Probe::Unreachable(text) => (ProbeKind::Bad, text),
-                };
-                b.set_probe(kind);
-                b.set_probe_text(text.into());
+            // The address is checked once typing has paused.
+            let weak = ui.as_weak();
+            let after = scaled(&ui, PROBE_DEBOUNCE);
+            PROBE_TIMER.with(|t| {
+                t.start(TimerMode::SingleShot, after, move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    if PROBE_SEQ.with(Cell::get) != seq {
+                        return;
+                    }
+                    probe_server(&ui, url.clone(), move |ui, probe| {
+                        if PROBE_SEQ.with(Cell::get) != seq {
+                            return;
+                        }
+                        let b = ui.global::<AuthBridge>();
+                        let (kind, text) = match probe {
+                            Probe::Reachable(text) => (ProbeKind::Ok, text),
+                            Probe::Unreachable(text) => (ProbeKind::Bad, text),
+                        };
+                        b.set_probe(kind);
+                        b.set_probe_text(text.into());
+                    });
+                });
             });
         }
     });
@@ -345,6 +362,7 @@ fn refresh_device(ui: &App) {
     b.set_device_mode(to_slint(id.mode));
     b.set_device_title(id.title.as_str().into());
     b.set_device_sub(id.sub.as_str().into());
+    b.set_device_counts(vault_ui::live_counts().map(|c| counts_text(&c)).unwrap_or_default().into());
     b.set_secret_key_found(PREVIEW);
     b.set_mode(to_slint(id.mode));
     b.set_local_view(view(AuthModeRs::Local));
@@ -357,6 +375,13 @@ fn refresh_device(ui: &App) {
     if id.has_vault {
         focus_after_slide(ui);
     }
+}
+
+/// "6 hosts, 3 keys": what a vault holds, as the switch warning names it.
+fn counts_text(counts: &BTreeMap<String, usize>) -> String {
+    let n = |kind: &str| counts.get(kind).copied().unwrap_or(0);
+    let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    format!("{}, {}", plural(n(KIND_HOST), "host"), plural(n(KIND_KEY), "key"))
 }
 
 /// Strength of a new master password, 0 (empty) to 4: one point each for 8+ characters, 12+ characters, upper and
@@ -438,7 +463,7 @@ fn create_local_over_existing_with(preview: bool) -> Result<(), String> {
 
 /// Checks that `url` answers as an altor-server.
 pub(crate) fn probe_server(ui: &App, url: String, done: impl FnOnce(&App, Probe) + 'static) {
-    finish(ui, PREVIEW, Duration::from_millis(650), probe_server_with(PREVIEW, &url), done);
+    finish(ui, PREVIEW, Duration::from_millis(38), probe_server_with(PREVIEW, &url), done);
 }
 
 fn probe_server_with(preview: bool, url: &str) -> Probe {
@@ -558,6 +583,14 @@ mod tests {
         assert_eq!(id.title, "sync.example.net");
         assert_eq!(id.sub, "Self-hosted sync · token saved on this device");
         assert_eq!(device_identity(true, "http://10.0.0.5:8443").title, "10.0.0.5:8443");
+    }
+
+    #[test]
+    fn switch_warning_names_the_hosts_and_keys_left_behind() {
+        let counts = BTreeMap::from([(KIND_HOST.to_owned(), 6), (KIND_KEY.to_owned(), 3), ("forward".to_owned(), 4)]);
+        assert_eq!(counts_text(&counts), "6 hosts, 3 keys");
+        let counts = BTreeMap::from([(KIND_HOST.to_owned(), 1)]);
+        assert_eq!(counts_text(&counts), "1 host, 0 keys");
     }
 
     #[test]

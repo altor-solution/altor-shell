@@ -1,6 +1,6 @@
 import { Theme, Ease } from "theme.slint";
 import { Icon, Icons, IconButton } from "primitives.slint";
-import { Btn, Field, CheckRow, LinkText, Sw, Badge, Avatar, DashedFrame, Tone } from "controls.slint";
+import { Btn, Sw, Avatar, DashedFrame } from "controls.slint";
 import { VaultUi } from "vault-unlock.slint";
 
 // The three ways a device holds its vault; one tab each on the lock screen.
@@ -122,69 +122,6 @@ global AuthSnap {
     // How far a box at `y` moves to land on a whole pixel.
     pure public function dy(y: length) -> length {
         return self.loose ? 0px : round(y / 1px) * 1px - y;
-    }
-}
-
-// Server URL, access token and the master password of the vault on the server. `replacing`: a vault exists on
-// this device and is replaced.
-component SetupForm inherits VerticalLayout {
-    in property <bool> replacing;
-    spacing: 14px;
-    Field {
-        label: "Server URL";
-        placeholder: "https://sync.example.com";
-        enabled: !VaultUi.busy;
-        text <=> VaultUi.setup-url;
-        edited(text) => { VaultUi.error = ""; }
-    }
-    Field {
-        label: "Access token";
-        password: true;
-        enabled: !VaultUi.busy;
-        text <=> VaultUi.setup-token;
-        edited(text) => { VaultUi.error = ""; }
-    }
-    VerticalLayout {
-        spacing: 6px;
-        Field {
-            label: "Master password of the vault on the server";
-            password: true;
-            tall: true;
-            invalid: VaultUi.error != "";
-            enabled: !VaultUi.busy;
-            text <=> VaultUi.password;
-            edited => { VaultUi.error = ""; }
-            accepted => {
-                if !VaultUi.busy { VaultUi.setup-submit(VaultUi.setup-url, VaultUi.setup-token, VaultUi.password, VaultUi.remember); }
-            }
-            init => { self.focus-input(); }
-        }
-        if VaultUi.error != "": Text { text: VaultUi.error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
-    }
-    CheckRow {
-        text: "Remember on this device (" + VaultUi.keychain + ")";
-        enabled: !VaultUi.busy;
-        checked <=> VaultUi.remember;
-    }
-    Rectangle {
-        height: 32px;
-        Btn {
-            width: parent.width;
-            height: parent.height;
-            kind: 1;
-            label: VaultUi.busy ? "Setting up…" : root.replacing ? "Replace this device's vault…" : "Set up this device";
-            busy: VaultUi.busy;
-            clicked => { VaultUi.setup-submit(VaultUi.setup-url, VaultUi.setup-token, VaultUi.password, VaultUi.remember); }
-        }
-    }
-    HorizontalLayout {
-        alignment: start;
-        LinkText {
-            text: "← Back";
-            clicked => {
-                if !VaultUi.busy { VaultUi.setup-back(); }
-            }
-        }
     }
 }
 
@@ -357,7 +294,8 @@ component AuthInput inherits Rectangle {
             mouse-cursor: MouseCursor.text;
             clicked => { input.focus(); }
         }
-        if root.lead.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2; source: root.lead; width: 14px; height: 14px; tint: Theme.dim; }
+        // The glyph sits 2 px under the middle, where the boards' inline icon lands.
+        if root.lead.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2 + 2px; source: root.lead; width: 14px; height: 14px; tint: Theme.dim; }
         input := TextInput {
             x: root.pad-left;
             width: parent.width - root.pad-left - root.pad-right;
@@ -392,9 +330,10 @@ component AuthInput inherits Rectangle {
         }
         if Theme.still && root.focused: Rectangle {
             x: root.pad-left + root.caret-x;
-            y: round((parent.height - 19px) / 2 / 1px) * 1px;
+            // The browser's caret: 19 px for 14 px text, 15 px for 13 px mono.
+            y: root.mono ? 10px : 7px;
             width: 1px;
-            height: 19px;
+            height: root.mono ? 15px : 19px;
             background: Theme.text;
         }
         if root.password && root.revealable: IconButton {
@@ -876,6 +815,24 @@ component AuthUnlockView inherits AuthView {
 // What a setup view starts with in the tab holding this device's vault: the way back to its unlock view.
 component AuthSetupHead inherits VerticalLayout {
     in property <AuthMode> mode;
+    // In any other tab: the vault this device holds does not come along.
+    if !AuthLook.holds(root.mode): AuthCallout {
+        // Two lines, broken where the boards break them; each piece follows the one before at its natural width.
+        Rectangle {
+            height: 18.75px;
+            t1 := Text { x: 0px; y: 1px; height: parent.height; text: "Your current "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+            t2 := Text { x: t1.x + t1.preferred-width; y: 1px; height: parent.height; text: AuthLook.name(AuthBridge.device-mode); color: Theme.callout-warn-text; font-size: 12.5px; font-weight: 700; vertical-alignment: center; }
+            t3 := Text { x: t2.x + t2.preferred-width; y: 1px; height: parent.height; text: " vault (" + AuthBridge.device-counts + ") does not come along. "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+            l1 := AuthLink { x: t3.x + t3.preferred-width; y: (parent.height - self.height) / 2 + 1px; text: "Export a backup first"; clicked => { AuthBridge.export-first(); } }
+            Text { x: l1.x + l1.width; y: 1px; height: parent.height; text: ", then"; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+        }
+        Rectangle {
+            height: 18.75px;
+            u1 := Text { x: 0px; y: 1px; height: parent.height; text: "restore it after setup, or "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+            l2 := AuthLink { x: u1.x + u1.preferred-width; y: (parent.height - self.height) / 2 + 1px; text: "unlock it"; clicked => { AuthBridge.mode = AuthBridge.device-mode; } }
+            Text { x: l2.x + l2.width; y: 1px; height: parent.height; text: " instead."; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+        }
+    }
     if AuthLook.holds(root.mode): AuthLinks {
         AuthBack {
             text: "Back to unlock";
@@ -904,7 +861,7 @@ component AuthLocalSetup inherits AuthView {
     function submit() {
         if !VaultUi.busy { AuthBridge.create-local(VaultUi.password, VaultUi.confirm, VaultUi.remember); }
     }
-    if AuthLook.holds(AuthMode.local): AuthSetupHead { mode: AuthMode.local; }
+    if AuthBridge.device-has-vault: AuthSetupHead { mode: AuthMode.local; }
     pw := AuthField {
         label: "Master password";
         placeholder: "At least 8 characters";
@@ -1097,7 +1054,7 @@ component AuthSelfSetup inherits AuthView {
     function submit() {
         if !VaultUi.busy { AuthBridge.connect-token(VaultUi.setup-url, VaultUi.setup-token, VaultUi.password, VaultUi.remember); }
     }
-    if AuthLook.holds(AuthMode.self-hosted): AuthSetupHead { mode: AuthMode.self-hosted; }
+    if AuthBridge.device-has-vault: AuthSetupHead { mode: AuthMode.self-hosted; }
     url := AuthField {
         label: "Server URL";
         placeholder: "https://sync.example.net";
@@ -1624,6 +1581,7 @@ export component AuthScreen inherits Rectangle {
     init => {
         AuthBridge.refresh-device();
         root.shown = true;
+        if VaultUi.setup { root.open-setup(); }
     }
     property <bool> shown;
     property <float> leave: AuthBridge.leaving ? 1 : 0;
@@ -1643,7 +1601,17 @@ export component AuthScreen inherits Rectangle {
         triggered => { root.armed = true; }
     }
     property <bool> totp-open: AuthBridge.totp-open;
+    // The vault gate asks for the token set-up (Settings → Sync → Replace): the Self-hosted tab opens on it, the
+    // address and token filled in by the gate.
+    property <bool> setup: VaultUi.setup;
+    changed setup => { if root.setup { root.open-setup(); } }
+    function open-setup() {
+        AuthBridge.self-view = AuthView.setup;
+        AuthBridge.mode = AuthMode.self-hosted;
+    }
     changed mode => {
+        // Leaving the Self-hosted tab ends a replace the gate had started.
+        if VaultUi.setup && root.mode != AuthMode.self-hosted { VaultUi.setup-back(); }
         VaultUi.error = "";
         VaultUi.password = "";
         VaultUi.confirm = "";
