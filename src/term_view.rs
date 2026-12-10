@@ -20,6 +20,11 @@ const PAD_Y: f32 = 14.0;
 const SCROLLBAR_W: f32 = 8.0;
 /// Row height as a multiple of the font size.
 const ROW_H_RATIO: f32 = 1.5;
+/// The block cursor as the board draws it at 13 px text (`.cur`: an 8 x 16 block 3 px under the baseline, which Chrome
+/// puts 14 px into the 20 px line): a cell wide, 16 px tall, its top 1 px into the row. It scales with the text size.
+const CURSOR_AT_PX: f32 = 13.0;
+const CURSOR_TOP: f32 = 1.0;
+const CURSOR_H: f32 = 16.0;
 
 /// What a terminal looks like apart from its font face: text size and the theme's ground, text and selection colours.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -590,31 +595,40 @@ impl TermView {
                 self.canvas.fill_rect(x, y, cw * span, rh, self.look.selection);
                 bg = self.look.selection;
             }
-            if cur == Some(c) {
-                self.canvas.fill_rect(x, y, cw * span, rh, self.look.fg);
-                std::mem::swap(&mut fg, &mut bg);
-                if fg == self.look.fg {
-                    fg = self.look.bg;
+            // The block cursor (`CURSOR_*`): the cell's glyph in its own colour, then again in the swapped one clipped to
+            // the block, so a glyph taller than the block stays whole.
+            let block = (cur == Some(c)).then(|| {
+                let unit = self.look.font_px * scale / CURSOR_AT_PX;
+                let (top, h) = ((CURSOR_TOP * unit).round() as i32, (CURSOR_H * unit).round() as i32);
+                ([x, y + top, x + cw * span, y + top + h], if bg == self.look.fg { self.look.bg } else { bg })
+            });
+            for (clip, fg) in [(None, fg)].into_iter().chain(block.map(|(b, ink)| (Some(b), ink))) {
+                if let Some([x0, y0, x1, y1]) = clip {
+                    self.canvas.set_clip(clip);
+                    self.canvas.fill_rect(x0, y0, x1 - x0, y1 - y0, self.look.fg);
                 }
-            }
-            if (cell.ch != ' ' && cell.ch != '\0') || !cell.zerowidth.is_empty() {
-                if !draw_special(&mut self.canvas, cell.ch, x, y, cw * span, rh, fg, scale) {
-                    let style = if cell.bold { BOLD } else { 0 } | if cell.italic { ITALIC } else { 0 };
-                    let (ch, marks) = compose(cell.ch, &cell.zerowidth);
-                    if let Some(g) = self.font.glyph(ch, style) {
-                        self.canvas.draw_glyph(&g, x, y + base, fg);
-                    }
-                    // Combining mark glyphs have no advance and sit left of their origin, over the preceding glyph: they
-                    // are drawn from the end of the base character's cell.
-                    for m in marks {
-                        if let Some(g) = self.font.glyph(m, style) {
-                            self.canvas.draw_glyph(&g, x + cw * span, y + base, fg);
+                if (cell.ch != ' ' && cell.ch != '\0') || !cell.zerowidth.is_empty() {
+                    if !draw_special(&mut self.canvas, cell.ch, x, y, cw * span, rh, fg, scale) {
+                        let style = if cell.bold { BOLD } else { 0 } | if cell.italic { ITALIC } else { 0 };
+                        let (ch, marks) = compose(cell.ch, &cell.zerowidth);
+                        if let Some(g) = self.font.glyph(ch, style) {
+                            self.canvas.draw_glyph(&g, x, y + base, fg);
+                        }
+                        // Combining mark glyphs have no advance and sit left of their origin, over the preceding glyph:
+                        // they are drawn from the end of the base character's cell.
+                        for m in marks {
+                            if let Some(g) = self.font.glyph(m, style) {
+                                self.canvas.draw_glyph(&g, x + cw * span, y + base, fg);
+                            }
                         }
                     }
                 }
+                if cell.underline {
+                    self.canvas.fill_rect(x, y + base + 2, cw * span, (scale.round() as i32).max(1), fg);
+                }
             }
-            if cell.underline {
-                self.canvas.fill_rect(x, y + base + 2, cw * span, (scale.round() as i32).max(1), fg);
+            if block.is_some() {
+                self.canvas.set_clip(None);
             }
         }
     }
@@ -1206,5 +1220,23 @@ mod tests {
         sent.borrow_mut().clear();
         v.wheel(40.0, SHIFT);
         assert!(sent.borrow().is_empty(), "Shift scrolls locally");
+    }
+
+    #[test]
+    fn the_cursor_is_a_16_px_block_and_the_bar_under_it_stays_whole() {
+        let (mut v, _sent, tx) = view_on_wire();
+        // A full-height box-drawing bar, then the cursor stepped back onto it.
+        feed(&mut v, &tx, "│\x1b[D".as_bytes());
+        let img = v.canvas.to_image().to_rgba8().unwrap();
+        let px = |x: i32, y: i32| {
+            let p = img.as_slice()[y as usize * img.width() as usize + x as usize];
+            [p.r, p.g, p.b]
+        };
+        let (x, y, look) = (v.pad_x, v.pad_y, v.look);
+        // 13 px text in a 20 px row: the block fills rows 1 to 16 of the cell, the ground shows above and below it.
+        assert_eq!((px(x, y), px(x, y + 1), px(x, y + 16), px(x, y + 17)), (look.bg, look.fg, look.fg, look.bg));
+        // The bar is in the text colour where it leaves the block and in the ground colour across it.
+        let bar = (x..x + v.cw).find(|&bx| px(bx, y) == look.fg).expect("the bar above the block is drawn");
+        assert_eq!((px(bar, y + 8), px(bar, y + 19)), (look.bg, look.fg));
     }
 }

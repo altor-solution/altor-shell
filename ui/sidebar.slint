@@ -93,7 +93,11 @@ component SessionRow inherits Rectangle {
             // Only a connecting / reconnecting line shimmers: the shimmer reads the animation clock, which repaints
             // the window every frame for as long as one is on screen, so steady rows stay plain.
             if status-text != "" && root.status == Tone.warn: ShimmerText { height: 15px; text: root.status-text; base: ToneColor.ink(root.status); peak: Theme.text; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
-            if status-text == "" && sub != "": Text { height: 15px; text: root.sub; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
+            // Never elided, as the board's sub-line: it runs on under the shortcut and only the row's edge cuts it.
+            if status-text == "" && sub != "": Rectangle {
+                height: 15px;
+                Text { x: 0px; width: root.width - 64px; text: root.sub; color: Theme.dim; font-size: 11.5px; vertical-alignment: center; }
+            }
         }
         // The pin and the shortcut, at rest.
         meta := HorizontalLayout {
@@ -452,7 +456,6 @@ export component Sidebar inherits Rectangle {
                     icon: Icons.forward;
                     icon-tint: Theme.violet;
                     count: root.nav-count[2];
-                    count-color: root.forwards-on ? Theme.ok : Theme.dim;
                     active: root.nav-active == 2;
                     enabled: root.nav-enabled[2];
                     clicked => { root.nav(2); }

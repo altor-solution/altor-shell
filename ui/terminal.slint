@@ -290,6 +290,7 @@ export component TermHeader inherits Rectangle {
     property <int> view-index: TermLink.files-shown ? 1 : 0;
     property <bool> files-on: TermLink.files-shown;
     changed files-on => { root.view-index = root.files-on ? 1 : 0; }
+    property <bool> connected: TermLink.files-capable && TermLink.tone == Tone.ok && TermLink.state.starts-with("Connected");
     height: Theme.terminal-header-height;
     // Chrome, not terminal ground: in the light theme a dark terminal scheme stays below it, not behind it.
     background: transparent;
@@ -326,14 +327,26 @@ export component TermHeader inherits Rectangle {
                 overflow: elide;
                 accessible-role: text;
             }
-            Text {
+            if !root.connected: Text {
                 height: 17.39px;
                 text: TermLink.state;
-                // A connected SSH tab's line is in the ok tone, as the board's "Connected".
-                color: TermLink.tone == Tone.warn ? Theme.warn : TermLink.files-capable && TermLink.tone == Tone.ok ? Theme.ok : Theme.muted;
+                color: TermLink.tone == Tone.warn ? Theme.warn : Theme.muted;
                 font-size: Theme.font-sm;
                 vertical-alignment: center;
                 overflow: elide;
+            }
+            // A connected SSH tab: "Connected" in the ok tone, how long it has been up muted, as on the board.
+            if root.connected: HorizontalLayout {
+                height: 17.39px;
+                Text { text: "Connected"; color: Theme.ok; font-size: Theme.font-sm; vertical-alignment: center; horizontal-stretch: 0; }
+                Text {
+                    text: TermLink.state.replace-all("Connected", "");
+                    color: Theme.muted;
+                    font-size: Theme.font-sm;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
             }
         }
         if TermLink.files-capable: Rectangle {
