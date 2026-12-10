@@ -55,7 +55,9 @@
 //!   window), with the left button held when `down` is given;
 //! - `ALTOR_MOTION_SCALE=<n>`: every `Theme.d-*` transition runs n times slower, also when the OS turned animations off;
 //! - `ALTOR_MOTION_MARK=<file>`: a motion page writes the Unix time (ms) its transition fires at into that file shortly
-//!   before firing it, so a capture can time its frames.
+//!   before firing it, so a capture can time its frames;
+//! - `ALTOR_MOTION_SNAPSHOTS=<dir>` and `ALTOR_MOTION_SNAPSHOT_AT=<ms>:<offset>,…`: a motion page also renders its own
+//!   frames at those times from the fire into that directory (`snapshot_frames`).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -516,7 +518,13 @@ fn fire_motion_legs(ui: &App, scale: f32, enter_ms: u64, enter: impl FnOnce(&App
     fire_motion_at(ui, scale, move |ui, fired_at| {
         enter(ui);
         let due = fired_at + Duration::from_millis(((enter_ms + LEG_GAP_MS) as f32 * scale) as u64);
-        later(ui, due.saturating_duration_since(Instant::now() + LEG_LEAD), exit);
+        leg_fires_at(due);
+        later(ui, due.saturating_duration_since(Instant::now() + LEG_LEAD + WAKE_EARLY), move |ui| {
+            let at = Instant::now();
+            wait_until(due - LEG_LEAD);
+            exit(ui);
+            render_due(ui, due, at);
+        });
     });
 }
 
@@ -542,12 +550,133 @@ fn fire_motion_at(ui: &App, scale: f32, fire: impl FnOnce(&App, Instant) + 'stat
                 fail(&format!("cannot write the motion marker {}: {e}", mark.display()));
             }
         }
-        Timer::single_shot(MOTION_LEAD - LEG_LEAD, move || {
+        let frames = weak.clone();
+        Timer::single_shot(MOTION_LEAD - LEG_LEAD - WAKE_EARLY, move || {
             if let Some(ui) = weak.upgrade() {
+                let at = Instant::now();
+                wait_until(fired_at - LEG_LEAD);
                 fire(&ui, fired_at);
+                render_due(&ui, fired_at, at);
             }
         });
+        if let Some(ui) = frames.upgrade() {
+            snapshot_frames(&ui, fired_at);
+        }
     });
+}
+
+/// How long before its time a leg's or a frame's timer runs: longer than the window takes to draw one of its own frames
+/// (a transition or a looping pulse keeps it drawing), so the timer is not held behind one; it waits out the rest
+/// itself (`wait_until`).
+const WAKE_EARLY: Duration = Duration::from_millis(50);
+
+/// Holds the UI thread until `at`, then has the animations read that instant rather than the start of the event loop
+/// pass that ran the timer: a leg fired then starts its transitions on that tick, a frame rendered then shows them on it.
+fn wait_until(at: Instant) {
+    while Instant::now() < at {
+        std::hint::spin_loop();
+    }
+    slint::platform::update_timers_and_animations();
+}
+
+/// The frames `snapshot_frames` has still to render: where they go, each one's mockup ms and due time, and when the
+/// legs fire.
+struct Snapshots {
+    dir: PathBuf,
+    pending: Vec<(u64, Instant)>,
+    fires: Vec<Instant>,
+}
+
+thread_local! {
+    static SNAPSHOTS: std::cell::RefCell<Option<Snapshots>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `ALTOR_MOTION_SNAPSHOTS=<dir>` with `ALTOR_MOTION_SNAPSHOT_AT=<ms>:<offset>,…`: the page renders its own frames,
+/// each `offset` wall ms after the time the marker gives (before it when negative), into `<dir>/f<ms>.rgba` (the
+/// window's RGBA rows) and `<dir>/f<ms>.txt` (`<width> <height> late <ms> render <ms>`). A frame shows the transition
+/// on the tick of its due time: its timer runs `WAKE_EARLY` ahead and holds the UI thread until then, while a grab
+/// of the window by another process is served on the UI thread behind whatever frame it is drawing, and can return a
+/// frame drawn tens of ms later. A frame due when a leg fires is rendered by that leg right after it fired, on the tick
+/// it fired on: the transition's first frame, which can take tens of ms to draw, does not come between.
+fn snapshot_frames(ui: &App, fired_at: Instant) {
+    let Some(dir) = std::env::var_os("ALTOR_MOTION_SNAPSHOTS").filter(|d| !d.is_empty()) else { return };
+    let at = std::env::var("ALTOR_MOTION_SNAPSHOT_AT").unwrap_or_default();
+    let frames = parse_snapshot_at(&at).unwrap_or_else(|| fail(&format!("ALTOR_MOTION_SNAPSHOT_AT={at:?} is not a list of ms:offset")));
+    let pending: Vec<(u64, Instant)> = frames
+        .into_iter()
+        .map(|(ms, offset)| {
+            let shift = Duration::from_millis(offset.unsigned_abs());
+            (ms, if offset < 0 { fired_at.checked_sub(shift).unwrap_or(fired_at) } else { fired_at + shift })
+        })
+        .collect();
+    for &(_, due) in &pending {
+        let weak = ui.as_weak();
+        Timer::single_shot(due.saturating_duration_since(Instant::now() + WAKE_EARLY), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let at_fire = SNAPSHOTS.with(|s| {
+                s.borrow().as_ref().is_some_and(|s| s.fires.iter().any(|&f| f.max(due) - f.min(due) < Duration::from_millis(1)))
+            });
+            if at_fire {
+                return;
+            }
+            let at = Instant::now();
+            wait_until(due);
+            render_due(&ui, due, at);
+        });
+    }
+    SNAPSHOTS.with(|s| *s.borrow_mut() = Some(Snapshots { dir: PathBuf::from(dir), pending, fires: vec![fired_at] }));
+}
+
+/// A leg fires at `at`: the frame due then is the leg's to render (`render_due` right after it fired).
+fn leg_fires_at(at: Instant) {
+    SNAPSHOTS.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.fires.push(at);
+        }
+    });
+}
+
+/// Renders every frame still to render that is due by `until`; `at` is when the timer that does it began to run, which
+/// the frame's text reports as how late it was.
+fn render_due(ui: &App, until: Instant, at: Instant) {
+    let Some((dir, due)) = SNAPSHOTS.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s.as_mut()?;
+        let (due, rest) = s.pending.drain(..).partition(|&(_, d)| d <= until);
+        s.pending = rest;
+        Some((s.dir.clone(), due))
+    }) else {
+        return;
+    };
+    for (ms, when) in due {
+        let late = at.saturating_duration_since(when);
+        let started = Instant::now();
+        let shot = ui.window().take_snapshot().unwrap_or_else(|e| fail(&format!("cannot render frame f{ms}: {e}")));
+        let render = started.elapsed();
+        let (raw, txt) = (dir.join(format!("f{ms}.rgba")), dir.join(format!("f{ms}.txt")));
+        let line = format!("{} {} late {} render {}", shot.width(), shot.height(), late.as_millis(), render.as_millis());
+        // Written aside and renamed into place, the text last: the capture reads a frame once its text exists.
+        let written = std::fs::write(raw.with_extension("part"), shot.as_bytes())
+            .and_then(|()| std::fs::rename(raw.with_extension("part"), &raw))
+            .and_then(|()| std::fs::write(txt.with_extension("tpart"), line))
+            .and_then(|()| std::fs::rename(txt.with_extension("tpart"), &txt));
+        if let Err(e) = written {
+            fail(&format!("cannot write frame f{ms} into {}: {e}", dir.display()));
+        }
+    }
+}
+
+/// `ALTOR_MOTION_SNAPSHOT_AT`'s `<ms>:<offset>` pairs: a frame's mockup ms (its file name) and when it is rendered, in
+/// wall ms from the fire.
+fn parse_snapshot_at(text: &str) -> Option<Vec<(u64, i64)>> {
+    let frames = text
+        .split(',')
+        .map(|pair| {
+            let (ms, offset) = pair.split_once(':')?;
+            Some((ms.trim().parse().ok()?, offset.trim().parse().ok()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!frames.is_empty()).then_some(frames)
 }
 
 fn vault_page(ui: &App, page: Page) {
@@ -1235,7 +1364,7 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{TODAY, days_from_civil, parse_pointer, stamp, year_of};
+    use super::{TODAY, days_from_civil, parse_pointer, parse_snapshot_at, stamp, year_of};
 
     #[test]
     fn pointer_takes_a_point_and_an_optional_press() {
@@ -1247,6 +1376,14 @@ mod tests {
     fn pointer_rejects_what_the_capture_script_never_sends() {
         for bad in ["", "560", "560,", "a,230", "560,230,up", "560,230,down,1", "-1,230", "inf,230"] {
             assert_eq!(parse_pointer(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_frames_name_each_frame_and_its_time_from_the_fire() {
+        assert_eq!(parse_snapshot_at("0:-150,25:650, 210 : 2100"), Some(vec![(0, -150), (25, 650), (210, 2100)]));
+        for bad in ["", "0", "0:", ":650", "a:650", "-1:650", "0:650,", "0:6.5"] {
+            assert_eq!(parse_snapshot_at(bad), None, "{bad:?}");
         }
     }
 

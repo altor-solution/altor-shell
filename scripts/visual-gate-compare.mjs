@@ -55,9 +55,12 @@ export const INK_CORE = 0.1;
  * luminance differs from the background by more than min(`INK_CONTRAST`, `INK_PEAK_SHARE` x the box's peak contrast);
  * its colour is the mean of the glyph core (`INK_CORE`): Chrome's subpixel fringe and the anti-aliased edges are left
  * out. `centre` is the box's contrast-weighted centre over every pixel: it stays put however the edges anti-alias.
+ * `own` (`{cover, raw}`, optional): a pixel outside the box's own unwidened rect `raw` that lies in another judged box's
+ * rect (`cover`) is that box's glyph, judged there: it is left out of this box's peak, centre and ink, on both sides.
  */
-function inkOf(img, r) {
+function inkOf(img, r, own) {
   const { width: w, data } = img;
+  const other = own ? (x, y) => own.cover[y * w + x] === 1 && (x < own.raw.x0 || x >= own.raw.x1 || y < own.raw.y0 || y >= own.raw.y1) : () => false;
   const ring = [[], [], []];
   const push = (x, y) => { const i = (y * w + x) * 4; ring[0].push(data[i]); ring[1].push(data[i + 1]); ring[2].push(data[i + 2]); };
   for (let x = r.x0; x < r.x1; x++) { push(x, r.y0); push(x, r.y1 - 1); }
@@ -69,6 +72,7 @@ function inkOf(img, r) {
   let peak = 0, mass = 0, mx = 0, my = 0;
   for (let y = r.y0; y < r.y1; y++) {
     for (let x = r.x0; x < r.x1; x++) {
+      if (other(x, y)) continue;
       const c = contrast((y * w + x) * 4);
       peak = Math.max(peak, c); mass += c; mx += c * x; my += c * y;
     }
@@ -78,6 +82,7 @@ function inkOf(img, r) {
   let x0 = Infinity, y0 = Infinity, x1 = -1, y1 = -1;
   for (let y = r.y0; y < r.y1; y++) {
     for (let x = r.x0; x < r.x1; x++) {
+      if (other(x, y)) continue;
       const i = (y * w + x) * 4;
       const c = contrast(i);
       if (c <= cut) continue;
@@ -142,17 +147,17 @@ function outline(img, r, rgb) {
 }
 
 /**
- * The boxes judged by ink whose centre lies in the compared `area`, `{t, r}` each: the mockup's text and icon boxes
- * (widened by `TEXT_INFLATE`) and the scene's `aa` rects (as given, `kind: 'aa'`).
+ * The boxes judged by ink whose centre lies in the compared `area`, `{t, r, raw}` each: the mockup's text and icon boxes
+ * (widened by `TEXT_INFLATE`, `raw` their own rect) and the scene's `aa` rects (as given, `kind: 'aa'`, no `raw`).
  */
 function textBoxesIn(textBoxes, area, w, h, aa) {
   const boxes = [];
-  const add = (t, r) => {
+  const add = (t, r, raw) => {
     if (!r) return;
     const cx = Math.min(w - 1, (r.x0 + r.x1) >> 1), cy = Math.min(h - 1, (r.y0 + r.y1) >> 1);
-    if (area[cy * w + cx]) boxes.push({ t, r });
+    if (area[cy * w + cx]) boxes.push({ t, r, raw });
   };
-  for (const t of textBoxes || []) add(t, clipRect(t, w, h, TEXT_INFLATE));
+  for (const t of textBoxes || []) add(t, clipRect(t, w, h, TEXT_INFLATE), clipRect(t, w, h));
   for (const a of aa || []) add({ kind: 'aa', text: 'aa' }, clipRect(a.rect, w, h));
   return boxes;
 }
@@ -165,8 +170,13 @@ function textBoxesIn(textBoxes, area, w, h, aa) {
  */
 function inkFails(mock, app, boxes, th) {
   const fails = [];
-  for (const { t, r } of boxes) {
-    const m = inkOf(mock, r), p = inkOf(app, r);
+  // Each judged text and icon box's own rect: the widening of a one-character box reaches into its neighbour's glyph,
+  // which the neighbour's box judges. `aa` rects lie over shapes, not glyphs: they neither own nor give up pixels.
+  const cover = new Uint8Array(mock.width * mock.height);
+  for (const { raw } of boxes) if (raw) fillMask(cover, mock.width, raw, 1);
+  for (const { t, r, raw } of boxes) {
+    const own = raw ? { cover, raw } : null;
+    const m = inkOf(mock, r, own), p = inkOf(app, r, own);
     let reason = null;
     if (!m.ink && !p.ink) continue;
     if (!m.ink || !p.ink) {

@@ -175,6 +175,29 @@ test('a long text line may end a little off in proportion to its length, not mor
   assert.match(r2.textFails[0].reason, /ink box/);
 });
 
+test("a one-character box is judged on its own glyph, not on the neighbour's glyph its widening reaches", () => {
+  // "Connected · 11 min": the green word ends 1 px before the dot's box, so the dot's widened box takes in its last
+  // stroke. The word ending 1 px shorter in the app is within the word's tolerance and must not fail the dot.
+  const word = { x: 100, y: 200, w: 40, h: 14, text: 'Connected' };
+  const dot = { x: 141, y: 200, w: 4, h: 14, text: '·' };
+  const draw = (lastStroke, dotX, dotRgb = [150, 155, 165]) => {
+    const img = page();
+    for (let x = 100; x < 136; x += 4) rect(img, x, 201, 2, 12, [96, 205, 140]);
+    rect(img, lastStroke, 201, 2, 12, [96, 205, 140]);
+    rect(img, dotX, 206, 2, 2, dotRgb);
+    return img;
+  };
+  const mock = draw(138, 142);
+  const opts = { ...SHIPPED, textBoxes: [word, dot] };
+  const r1 = compareStatic(mock, draw(137, 142), opts);
+  assert.equal(r1.pass, true, r1.reasons.join('; ') + JSON.stringify(r1.textFails));
+  // The dot itself still counts: 8 levels lighter, or 3 px over towards the word.
+  const r2 = compareStatic(mock, draw(138, 142, [158, 163, 173]), opts);
+  assert.ok(r2.textFails.some((f) => f.text === '·' && /ink colour/.test(f.reason)), JSON.stringify(r2.textFails));
+  const r3 = compareStatic(mock, draw(138, 139), opts);
+  assert.ok(r3.textFails.some((f) => f.text === '·' && /ink box/.test(f.reason)), JSON.stringify(r3.textFails));
+});
+
 test('an aa rect is judged as a shape: other edge levels pass, a 2 px move fails', () => {
   const dot = (img, x, edge) => { rect(img, x - 1, 100, 8, 6, [edge, edge, edge]); rect(img, x, 99, 6, 8, [edge, edge, edge]); rect(img, x, 100, 6, 6, [96, 205, 255]); };
   const aa = [{ rect: [40, 90, 30, 26], reason: 'test' }];
