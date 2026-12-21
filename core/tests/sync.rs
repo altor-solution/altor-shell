@@ -1072,7 +1072,8 @@ mod accounts {
     use altor_server::control::Pepper;
     use altor_shell_core::account::{
         self, AccountError, AccountResult, AccountSession, DeviceInfo, LinkError, META_ACCOUNT, ServerMode, SetupLink,
-        cancel_register, change_credentials, device_info, register, resume_register, sign_in, split_account_label,
+        auth_key_for, cancel_register, change_credentials, device_info, devices, register, resume_register, sign_in,
+        split_account_label, totp_confirm, totp_disable, totp_enroll,
     };
     use altor_shell_core::secret_key::SecretKey;
     use altor_shell_core::settings::{self, Settings};
@@ -2363,6 +2364,72 @@ mod accounts {
         let err = b.sync().await.unwrap_err();
         assert!(matches!(err, SyncError::Unauthorized), "{err:?}");
         a.sync_ok().await;
+    }
+
+    /// The code an authenticator set up with `secret` shows `steps_ahead` half minutes from now.
+    fn authenticator_code(secret: &str, steps_ahead: u64) -> String {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut bits = String::new();
+        for c in secret.chars() {
+            let value = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".find(c).unwrap();
+            bits.push_str(&format!("{value:05b}"));
+        }
+        let key: Vec<u8> =
+            bits.as_bytes().chunks_exact(8).map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 2).unwrap()).collect();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&key).unwrap();
+        mac.update(&(now / 30 + steps_ahead).to_be_bytes());
+        let digest = mac.finalize().into_bytes();
+        let at = usize::from(digest[19] & 15);
+        let number = u32::from_be_bytes(digest[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", number % 1_000_000)
+    }
+
+    fn another_code(code: &str) -> String {
+        format!("{:06}", (code.parse::<u32>().unwrap() + 1) % 1_000_000)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_step_verification_goes_on_and_off_only_with_the_password_and_a_valid_code() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let is_on = async || devices(&a.session).await.unwrap().into_iter().find(|d| d.current).unwrap().two_step;
+        assert_eq!(is_on().await, Some(false));
+
+        let err = auth_key_for(&a.store, "wrong password", &a.sk).await.err().unwrap();
+        assert!(matches!(err, AccountError::Vault(VaultError::WrongPassword)), "{err:?}");
+        let proof = auth_key_for(&a.store, PW, &a.sk).await.unwrap();
+        let forged = auth_key(&[7; 32]);
+        let err = totp_enroll(&a.session, &forged).await.err().unwrap();
+        assert!(matches!(err, AccountError::InvalidCredentials), "{err:?}");
+
+        let enrolment = totp_enroll(&a.session, &proof).await.unwrap();
+        assert!(enrolment.uri.starts_with("otpauth://totp/") && enrolment.uri.contains(enrolment.secret.as_str()));
+        let code = authenticator_code(&enrolment.secret, 0);
+        let err = totp_confirm(&a.session, &another_code(&code)).await.unwrap_err();
+        assert!(matches!(err, AccountError::InvalidTotp), "{err:?}");
+        assert_eq!(is_on().await, Some(false));
+        totp_confirm(&a.session, &code).await.unwrap();
+        assert_eq!(is_on().await, Some(true));
+        let err = Member::join(&server.url(), "alice", PW, &a.sk).await.err().unwrap();
+        assert!(matches!(err, AccountError::TotpRequired), "{err:?}");
+        let err = totp_enroll(&a.session, &proof).await.err().unwrap();
+        assert!(matches!(err, AccountError::TotpEnabled), "{err:?}");
+
+        // A code works once, so turning it off needs a later one.
+        let later = authenticator_code(&enrolment.secret, 1);
+        let err = totp_disable(&a.session, &proof, &another_code(&later)).await.unwrap_err();
+        assert!(matches!(err, AccountError::InvalidTotp), "{err:?}");
+        let err = totp_disable(&a.session, &forged, &later).await.unwrap_err();
+        assert!(matches!(err, AccountError::InvalidCredentials), "{err:?}");
+        assert_eq!(is_on().await, Some(true));
+        // The server takes only so many of these requests at a time from one address.
+        while let Err(err) = totp_disable(&a.session, &proof, &later).await {
+            let AccountError::RateLimited { retry_after } = err else { panic!("{err:?}") };
+            tokio::time::sleep(retry_after).await;
+        }
+        assert_eq!(is_on().await, Some(false));
     }
 
     #[tokio::test(flavor = "multi_thread")]

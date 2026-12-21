@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use altor_proto::{
     ChangeCredentialsRequest, ErrorBody, LoginRequest, PreloginRequest, PreloginResponse, RegisterRequest, ServerInfo,
-    Session, VaultDoc,
+    Session, TotpConfirmRequest, TotpDisableRequest, TotpEnrollRequest, TotpEnrollResponse, VaultDoc,
 };
 pub use altor_proto::{DeviceInfo, DeviceRecord};
 use reqwest::{RequestBuilder, Response, StatusCode, Url, header};
@@ -35,8 +35,8 @@ use crate::sync::{
 };
 use crate::vault::{
     ACCOUNT_SECRET_ID, AccountSecret, AuthKey, CredentialChange, Item, ItemData, KDF_PASSWORD_ONLY,
-    KDF_WITH_SECRET_KEY, KdfParams, UnlockedVault, Vault, VaultError, auth_key, derive_kek_v2, open_vault_row,
-    open_vault_row_v2, verify_vault_row,
+    KDF_WITH_SECRET_KEY, KdfParams, UnlockedVault, Vault, VaultError, auth_key, auth_key_for_row, derive_kek_v2,
+    open_vault_row, open_vault_row_v2, verify_vault_row,
 };
 
 /// Wait before asking again whether the server has an account whose setup was cut off: it may still be storing it.
@@ -59,6 +59,8 @@ pub enum AccountError {
     /// Everything was right, but the account also asks for a two-step code.
     TotpRequired,
     InvalidTotp,
+    /// Two-step verification is on already; it has to be turned off before another authenticator can be set up.
+    TotpEnabled,
     /// The server does not take this setup code: mistyped, expired or used. The setup stays unfinished: call [`register`]
     /// again with the right code, or give it up with [`cancel_register`].
     InvalidSetupCode,
@@ -100,6 +102,7 @@ impl fmt::Display for AccountError {
             AccountError::InvalidCredentials => f.write_str("wrong login, password or Secret Key"),
             AccountError::TotpRequired => f.write_str("this account asks for a two-step code"),
             AccountError::InvalidTotp => f.write_str("wrong two-step code"),
+            AccountError::TotpEnabled => f.write_str("two-step verification is on already"),
             AccountError::InvalidSetupCode => f.write_str("this setup code is wrong, expired or already used"),
             AccountError::RateLimited { retry_after } => {
                 write!(f, "too many attempts, try again in {} s", retry_after.as_secs())
@@ -359,7 +362,9 @@ async fn refusal(resp: Response) -> AccountError {
     match (status, message.as_str()) {
         (StatusCode::UNAUTHORIZED, "invalid_credentials") => AccountError::InvalidCredentials,
         (StatusCode::UNAUTHORIZED, "totp_required") => AccountError::TotpRequired,
-        (StatusCode::UNAUTHORIZED, "invalid_totp") => AccountError::InvalidTotp,
+        // Turning two-step verification on or off refuses a code as a bad request, so that the session is not doubted.
+        (StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST, "invalid_totp") => AccountError::InvalidTotp,
+        (StatusCode::CONFLICT, "totp_enabled") => AccountError::TotpEnabled,
         (StatusCode::UNAUTHORIZED, "invalid_setup_code") => AccountError::InvalidSetupCode,
         // Only the account server itself can end a session, not a proxy or a login page in between.
         (StatusCode::UNAUTHORIZED, "unauthorized") => AccountError::Sync(SyncError::Unauthorized),
@@ -960,4 +965,64 @@ pub async fn devices(session: &AccountSession) -> AccountResult<Vec<DeviceRecord
 pub async fn revoke_device(session: &AccountSession, id: &str) -> AccountResult<()> {
     let api = Api::new(&session.url)?;
     Api::ok(api.http.delete(api.url(&["devices", id])).bearer_auth(session.token.as_str())).await.map(drop)
+}
+
+/// What proves the password and the Secret Key of the vault in `store` to its server. Both are checked here first
+/// ([`VaultError::WrongPassword`]), so a mistyped password does not count as a failed attempt there.
+pub async fn auth_key_for(store: &Store, password: &str, sk: &SecretKey) -> AccountResult<AuthKey> {
+    let (row, _) = vault_row(store)?;
+    let (password, sk) = (Zeroizing::new(password.to_owned()), sk.clone());
+    Ok(blocking(move || Ok(auth_key_for_row(&row, &password, &sk)?)).await?)
+}
+
+/// What an authenticator app is set up with.
+pub struct TotpEnrolment {
+    /// `otpauth://totp/..`, for the QR code.
+    pub uri: Zeroizing<String>,
+    /// The same secret to type by hand, base32.
+    pub secret: Zeroizing<String>,
+}
+
+/// Starts setting up two-step verification; repeating it gives a new secret. Nothing is asked for at sign-in before
+/// [`totp_confirm`]. [`AccountError::TotpEnabled`] when it is on already.
+pub async fn totp_enroll(session: &AccountSession, key: &AuthKey) -> AccountResult<TotpEnrolment> {
+    let api = Api::new(&session.url)?;
+    let mut body = TotpEnrollRequest { auth_key: wire_key(key) };
+    let req = api.http.post(api.url(&["auth", "totp", "enroll"])).bearer_auth(session.token.as_str()).json(&body);
+    body.auth_key.zeroize();
+    let answer: TotpEnrollResponse = Api::body(Api::ok(req).await?).await?;
+    Ok(TotpEnrolment { uri: Zeroizing::new(answer.otpauth_uri), secret: Zeroizing::new(answer.secret) })
+}
+
+/// Turns two-step verification on with a code of the secret [`totp_enroll`] gave.
+pub async fn totp_confirm(session: &AccountSession, code: &str) -> AccountResult<()> {
+    let api = Api::new(&session.url)?;
+    let mut body = TotpConfirmRequest { code: code.to_owned() };
+    let req = api.http.post(api.url(&["auth", "totp", "confirm"])).bearer_auth(session.token.as_str()).json(&body);
+    body.code.zeroize();
+    applied(req).await
+}
+
+/// Turns two-step verification off; done as well when it was off.
+pub async fn totp_disable(session: &AccountSession, key: &AuthKey, code: &str) -> AccountResult<()> {
+    let api = Api::new(&session.url)?;
+    let mut body = TotpDisableRequest { auth_key: wire_key(key), code: code.to_owned() };
+    let req = api.http.post(api.url(&["auth", "totp", "disable"])).bearer_auth(session.token.as_str()).json(&body);
+    body.auth_key.zeroize();
+    body.code.zeroize();
+    applied(req).await
+}
+
+/// Sends a request that changes the account. Only when no connection was made is it certain that the server never got
+/// it; without a clear answer it is [`AccountError::Unconfirmed`].
+async fn applied(req: RequestBuilder) -> AccountResult<()> {
+    let resp = req.send().await.map_err(|e| match e.is_connect() {
+        true => AccountError::Offline,
+        false => AccountError::Unconfirmed,
+    })?;
+    match resp.status() {
+        status if status.is_success() => Ok(()),
+        status if status.is_server_error() => Err(AccountError::Unconfirmed),
+        _ => Err(refusal(resp).await),
+    }
 }

@@ -162,6 +162,15 @@ pub fn open_vault_row_v2(
     open_with_kek(&kek, row)
 }
 
+/// What proves `password` and `sk` to the server, once they opened `row`: a mistyped password is told here and never
+/// counted by the server. Errors are those of [`open_vault_row_v2`].
+pub(crate) fn auth_key_for_row(row: &VaultRow, password: &str, sk: &SecretKey) -> Result<AuthKey, VaultError> {
+    let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
+    let kek = derive_kek_v2(password, &row.salt, &params, sk)?;
+    open_with_kek(&kek, row)?;
+    Ok(auth_key(&kek))
+}
+
 /// The Secret Key id a row names; `None` when it needs none or its parameters are not acceptable.
 fn sk_id(row: &VaultRow) -> Option<String> {
     KdfParams::parse_checked(&row.kdf_params, &row.salt).ok()?.sk_id
