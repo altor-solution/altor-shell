@@ -15,8 +15,8 @@ use altor_shell_core::settings::{self, AppTheme, Settings};
 use altor_shell_core::store::{RawRow, Store, db_path};
 use altor_shell_core::sync::{SyncClient, SyncConfig, backup_path, bootstrap};
 use altor_shell_core::vault::{
-    ACCOUNT_SECRET_ID, AccountSecret, AuthMethod, Forward, ForwardKind, Group, Host, Item, ItemData, KdfParams, Key, KnownHost, KnownHostSource,
-    UnlockedVault, Vault, VaultError,
+    ACCOUNT_SECRET_ID, AccountSecret, AuthMethod, Forward, ForwardKind, Group, Host, Item, ItemData, KIND_ACCOUNT_SECRET, KdfParams, Key, KnownHost,
+    KnownHostSource, UnlockedVault, Vault, VaultError,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload as Sealed};
@@ -244,18 +244,34 @@ fn described(vault: &UnlockedVault) -> BTreeSet<String> {
 
 /// An authentic item of a kind this build does not know, as a newer app would store it.
 fn add_unknown_item(device: &mut Device, id: &str) {
+    add_sealed_row(device, id, "snippet", br#"{"body":"echo hi"}"#);
+    assert!(matches!(device.vault.get(id), Err(VaultError::UnsupportedItem(_))));
+}
+
+/// Signs the vault in to an account, as far as its items show: only signing in itself may write that item.
+fn add_account(device: &mut Device) -> ItemData {
+    let account: AccountSecret = serde_json::from_value(serde_json::json!({
+        "server_url": "https://account.private.example", "login": "alex@private.example",
+        "secret_key": "A1-SECRET-KEY-TEXT", "sk_id": "sk-id-private"
+    }))
+    .unwrap();
+    add_sealed_row(device, ACCOUNT_SECRET_ID, KIND_ACCOUNT_SECRET, &serde_json::to_vec(&account).unwrap());
+    ItemData::AccountSecret(account)
+}
+
+fn add_sealed_row(device: &mut Device, id: &str, kind: &str, plaintext: &[u8]) {
     let mut aad = id.as_bytes().to_vec();
-    aad.extend(b"\0snippet\0\0\0");
+    aad.extend(format!("\0{kind}\0\0\0").as_bytes());
     aad.extend(42i64.to_be_bytes());
     aad.extend(b"v1");
     let nonce = [3u8; 24];
     let key = device.vault.export_key();
     let body = XChaCha20Poly1305::new((&*key).into())
-        .encrypt(&XNonce::from(nonce), Sealed { msg: br#"{"body":"echo hi"}"#, aad: &aad })
+        .encrypt(&XNonce::from(nonce), Sealed { msg: plaintext, aad: &aad })
         .unwrap();
     let row = RawRow {
         id: id.into(),
-        kind: "snippet".into(),
+        kind: kind.into(),
         rev: 0,
         ciphertext: [&nonce[..], &body].concat(),
         deleted: false,
@@ -264,7 +280,6 @@ fn add_unknown_item(device: &mut Device, id: &str) {
     };
     Store::open(&device.db()).unwrap().put_row(&row).unwrap();
     device.vault.reload(&[id.to_owned()]).unwrap();
-    assert!(matches!(device.vault.get(id), Err(VaultError::UnsupportedItem(_))));
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -381,16 +396,8 @@ fn a_backup_never_carries_the_sync_server_or_its_token() {
 
 #[test]
 fn the_account_of_a_vault_stays_out_of_backups_and_survives_a_replace() {
-    let account = ItemData::AccountSecret(AccountSecret {
-        server_url: "https://account.private.example".into(),
-        login: "alex@private.example".into(),
-        secret_key: Zeroizing::new("A1-SECRET-KEY-TEXT".into()),
-        sk_id: "sk-id-private".into(),
-        pending_secret_key: None,
-        kit_saved: true,
-    });
     let mut from = Device::new(&full());
-    from.vault.put(Item { id: ACCOUNT_SECRET_ID.into(), data: account.clone() }).unwrap();
+    let account = add_account(&mut from);
 
     let (payload, skipped) = backup::collect(&from.vault, ALL);
     assert_eq!(skipped, 0, "the account is not something the user has to be told about");
@@ -995,24 +1002,14 @@ async fn a_merge_never_undoes_what_another_device_changed_or_deleted_meanwhile()
     }
 }
 
-fn account_item() -> Item {
-    let account = AccountSecret {
-        server_url: "https://account.example".into(),
-        login: "alex".into(),
-        secret_key: Zeroizing::new("key".into()),
-        sk_id: "id".into(),
-        pending_secret_key: None,
-        kit_saved: true,
-    };
-    item(ACCOUNT_SECRET_ID, ItemData::AccountSecret(account))
-}
-
 #[test]
 fn any_sign_that_a_vault_syncs_or_did_gives_merged_items_new_ids() {
     let payload = Device::new(&full()).payload();
     let token = SyncConfig { url: "https://mine.example".into(), token: "mine".into() };
     let mut with_token = Device::new(&[]);
     settings::save_to_vault(&mut with_token.vault, &Settings { sync: Some(token), ..Settings::default() }).unwrap();
+    let mut with_account = Device::new(&[]);
+    add_account(&mut with_account);
     let pulled = Device::new(&[]);
     Store::open(&pulled.db()).unwrap().set_last_pulled_rev(3).unwrap();
     let pushed = Device::new(&[]);
@@ -1020,7 +1017,7 @@ fn any_sign_that_a_vault_syncs_or_did_gives_merged_items_new_ids() {
     assert!(store.clear_vault_dirty(store.vault_row().unwrap().unwrap().updated_at).unwrap());
     for (what, mut to) in [
         ("a sync server", with_token),
-        ("an account", Device::new(&[account_item()])),
+        ("an account", with_account),
         ("a pull in the past", pulled),
         ("a push in the past", pushed),
     ] {
@@ -1261,12 +1258,13 @@ fn a_new_account_vault_takes_the_appearance_and_keeps_its_own_sync_settings() {
     let mut from = Device::new(&full());
     settings::save_to_vault(&mut from.vault, &Settings { app_theme: AppTheme::Light, ..Settings::default() }).unwrap();
     let sync = Some(SyncConfig { url: "https://mine.example".into(), token: "mine".into() });
-    let mut to = Device::new(&[account_item()]);
+    let mut to = Device::new(&[]);
+    let account = add_account(&mut to);
     settings::save_to_vault(&mut to.vault, &Settings { sync: sync.clone(), ..Settings::default() }).unwrap();
     to.merge(&from.payload());
     let want = Settings { app_theme: AppTheme::Light, sync, ..Settings::default() };
     assert_eq!(settings::load_from_vault(&to.vault), Some(want));
-    assert_eq!(to.data(ACCOUNT_SECRET_ID), Some(account_item().data));
+    assert_eq!(to.data(ACCOUNT_SECRET_ID), Some(account));
 
     // A vault whose items were all deleted is not a new one.
     let mut emptied = Device::new(&[host("h-9", "nine", None, None)]);
@@ -1278,7 +1276,10 @@ fn a_new_account_vault_takes_the_appearance_and_keeps_its_own_sync_settings() {
 #[test]
 fn a_restored_item_never_takes_the_place_of_the_settings_or_the_account() {
     for id in [settings::VAULT_ITEM_ID, ACCOUNT_SECRET_ID] {
-        let payload = Device::new(&[host(id, "odd", None, None), forward("f", "through it", id, 80)]).payload();
+        let mut payload = Device::new(&[host("h", "odd", None, None), forward("f", "through it", "h", 80)]).payload();
+        // No vault holds such a host, but a file can say anything.
+        payload.hosts[0].id = id.to_owned();
+        payload.forwards[0].data.host_id = Some(id.to_owned());
         let mut merged = Device::new(&[]);
         merged.merge(&payload);
         let mut replaced = Device::new(&[]);

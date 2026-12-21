@@ -1,5 +1,6 @@
 //! UI-free core of altor-shell: the terminal engine, the local PTY transport and the design tokens.
 
+pub mod account;
 pub mod backup;
 pub mod forward;
 pub mod keys;

@@ -88,6 +88,10 @@ pub enum VaultError {
     WrongSecretKey,
     /// Not possible on an account vault, whose credentials change together with the server's.
     AccountVault,
+    /// The account item changes only together with the account, never by an edit.
+    AccountItem,
+    /// A new password with nothing in it but spaces.
+    EmptyPassword,
     /// The vault row was replaced after the change was prepared; nothing was written.
     Stale,
     /// A remembered key that does not belong to this vault.
@@ -118,7 +122,9 @@ impl fmt::Display for VaultError {
             VaultError::WrongPassword => f.write_str("wrong master password"),
             VaultError::SecretKeyRequired => f.write_str("this vault needs the Secret Key of its account"),
             VaultError::WrongSecretKey => f.write_str("this Secret Key does not belong to this vault"),
-            VaultError::AccountVault => f.write_str("the password of an account vault is changed through its account"),
+            VaultError::AccountVault => f.write_str("the password of a vault with an account, or with an unfinished account setup, cannot be changed here"),
+            VaultError::AccountItem => f.write_str("the account item of a vault cannot be edited"),
+            VaultError::EmptyPassword => f.write_str("the new password is empty"),
             VaultError::Stale => f.write_str("the vault changed in the meantime"),
             VaultError::WrongKey => f.write_str("the remembered key does not unlock this vault"),
             VaultError::BadKdfParams => f.write_str("vault key derivation parameters are invalid"),
@@ -730,6 +736,10 @@ fn unlock_pending(
         store.discard_pending_vault()?;
         return Err(VaultError::WrongPassword);
     }
+    // An unfinished account setup is completed with the password the server was given, so this row has to stay.
+    if local.kdf_version == KDF_PASSWORD_ONLY && store.pending_account()?.is_some() {
+        return Err(VaultError::WrongPassword);
+    }
     let opened = match sk {
         Some(sk) => open_vault_row_v2(&pending, password, sk),
         None => open_vault_row(&pending, password),
@@ -911,6 +921,9 @@ impl UnlockedVault {
 
     /// Rows this build cannot interpret or trust are never overwritten.
     fn writable_previous(&self, id: &str) -> Result<Option<(i64, i64)>, VaultError> {
+        if id == ACCOUNT_SECRET_ID {
+            return Err(VaultError::AccountItem);
+        }
         match self.slots.get(id) {
             None => Ok(None),
             Some(slot) => match slot.state {
@@ -1161,11 +1174,15 @@ impl UnlockedVault {
     }
 
     /// Re-wraps the vault key under a new password (new salt, same KDF params). Item rows are
-    /// untouched; only the vault row changes and is marked dirty.
+    /// untouched; only the vault row changes and is marked dirty. Refused while an account setup is unfinished: the
+    /// server may already hold the vault under the old password, and finishing the setup needs that one.
     pub fn change_password(&mut self, old: &str, new: &str) -> Result<(), VaultError> {
         let row = self.store.vault_row()?.ok_or(VaultError::NoVault)?;
         let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
         if params.kdf_version != KDF_PASSWORD_ONLY {
+            return Err(VaultError::AccountVault);
+        }
+        if !matches!(self.pending_account(), Ok(None)) {
             return Err(VaultError::AccountVault);
         }
         let old_kek = derive_kek(old, &row.salt, &params)?;

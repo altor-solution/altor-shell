@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 use altor_shell_core::secret_key::{SecretKey, SecretKeyError};
 use altor_shell_core::store::{RawRow, Store, VaultRow, db_path};
 use altor_shell_core::vault::{
-    ACCOUNT_SECRET_ID, AccountSecret, CredentialChange, Host, Item, ItemData, KdfParams, UnlockedVault, Vault,
+    AccountSecret, CredentialChange, Host, Item, ItemData, KdfParams, UnlockedVault, Vault,
     VaultError, auth_key, derive_kek_v2, open_vault_row_v2, verify_vault_row,
 };
 use tempfile::TempDir;
-use zeroize::Zeroizing;
 
 const PW: &str = "correct horse battery staple";
 
@@ -54,6 +53,11 @@ impl Db {
         assert!(self.store().set_pending_vault(&change.row, self.row().updated_at).unwrap());
     }
 }
+
+/// The account vault row a build that can replace vault keys would leave: key version 2, opened by [`PW`] and
+/// [`KNOWN_SK`].
+const SECOND_KEY_ROW: &str = r#"{"vault_id":"d9346fbd-12d8-416f-bd96-8fce05ce3c69","salt":[123,131,0,162,176,224,25,155,94,206,170,105,200,62,37,231],"kdf_params":"{\"alg\":\"argon2id\",\"m\":64,\"t\":1,\"p\":1,\"v\":19,\"kdf_version\":2,\"sk_id\":\"7K3QZ9\",\"key_version\":2}","wrapped_key":[237,244,193,84,214,234,111,0,34,50,69,149,147,170,155,199,190,27,97,162,42,247,254,105,12,194,153,91,112,186,195,149,170,4,250,88,73,178,16,37,210,115,73,178,97,190,143,220,184,187,95,81,137,150,131,82,118,70,22,195,29,139,254,121,230,220,148,6,224,53,155,167],"key_check":[230,223,214,140,82,206,229,107,102,201,160,20,121,168,142,162,166,105,210,202,241,107,24,144,205,37,231,164,99,23,68,162,252,103,46,160,185,123,87,31,42,40,63,115,251,229,142,134,34,72,103,156,63,1,161,123,172],"updated_at":1797817407870,"mac":[74,251,4,211,78,14,224,192,178,82,63,59,17,60,0,226,93,175,9,85,37,203,175,138,72,233,159,254,166,233,53,59,133,141,48,73,217,139,52,43],"dirty":false}"#;
+const KNOWN_SK: &str = "A1-7K3QZ9-1044H-26915-4RKJG-A9A5C-P2TBHF-8";
 
 /// Cheap Argon2id params so tests stay fast.
 fn cheap() -> KdfParams {
@@ -130,14 +134,13 @@ fn a_secret_key_reads_back_however_it_was_typed() {
         }
     }
 
-    let known = "A1-7K3QZ9-1044H-26915-4RKJG-A9A5C-P2TBHF-8";
     let look_alikes = [
         "a1-7k3qz9-1044h-26915-4rkjg-a9a5c-p2tbhf-8",
         "  A1 7K3QZ9 1044H 26915 4RKJG A9A5C P2TBHF 8 \n",
         "AI-7K3QZ9-lO44H-269I5-4RKJG-A9A5C-P2TBHF-8",
     ];
     for text in look_alikes {
-        assert_eq!(*SecretKey::parse(text).unwrap().display(), known, "{text}");
+        assert_eq!(*SecretKey::parse(text).unwrap().display(), KNOWN_SK, "{text}");
     }
 }
 
@@ -167,6 +170,23 @@ fn a_mistyped_secret_key_is_never_taken_for_another_one() {
     let mut newer = key.clone();
     newer[1] = '2';
     assert_eq!(parse(&newer).unwrap_err(), SecretKeyError::UnsupportedVersion);
+}
+
+#[test]
+fn a_secret_key_holding_more_than_128_bits_is_refused() {
+    let mut chars = typed(&new_sk());
+    // The value's first character has room for three bits; larger ones overflow, whatever the check character.
+    let mut well_checked = 0;
+    for c in ALPHABET.chars().skip(8) {
+        chars[8] = c;
+        for check in ALPHABET.chars() {
+            chars[34] = check;
+            if parse(&chars).unwrap_err() == SecretKeyError::Format {
+                well_checked += 1;
+            }
+        }
+    }
+    assert!(well_checked > 0);
 }
 
 #[test]
@@ -380,6 +400,87 @@ fn a_change_overtaken_by_another_one_does_not_overwrite_it() {
 }
 
 #[test]
+fn a_change_that_is_already_in_place_commits_again() {
+    let (db, sk) = (Db::new(), new_sk());
+    let mut v = account_vault(&db, PW, &sk);
+    let change = v.prepare_credentials(PW, Some(&sk), "new password", &sk, cheap()).unwrap();
+    v.commit_credentials(&change).unwrap();
+    v.commit_credentials(&change).unwrap();
+    assert_eq!(db.row(), change.row);
+
+    // Sync brought the change back and an unlock adopted it before the commit.
+    let next = v.prepare_credentials("new password", Some(&sk), "next password", &sk, cheap()).unwrap();
+    db.receive(&next);
+    db.unlock("next password", &sk).unwrap();
+    v.commit_credentials(&next).unwrap();
+    assert_eq!(db.row(), next.row);
+}
+
+#[test]
+fn a_committed_change_leaves_no_way_back_to_the_retired_credentials() {
+    let (db, old, new) = (Db::new(), new_sk(), new_sk());
+    let mut v = account_vault(&db, PW, &old);
+    let earlier = v.prepare_credentials(PW, Some(&old), "earlier password", &old, cheap()).unwrap();
+    v.set_clock(|| 4_000_000_000_000);
+    let change = v.prepare_credentials(PW, Some(&old), "new password", &new, cheap()).unwrap();
+    for queued in [&earlier, &change] {
+        let device = db.second_device();
+        device.receive(queued);
+        let mut open = device.unlock(PW, &old).unwrap();
+        open.commit_credentials(&change).unwrap();
+        assert!(device.store().pending_vault().unwrap().is_none());
+        assert!(matches!(device.unlock("earlier password", &old), Err(VaultError::WrongSecretKey)));
+        device.unlock("new password", &new).unwrap();
+    }
+}
+
+#[test]
+fn a_newer_change_from_another_device_survives_a_commit() {
+    let (db, sk) = (Db::new(), new_sk());
+    let mut v = account_vault(&db, PW, &sk);
+    let change = v.prepare_credentials(PW, Some(&sk), "new password", &sk, cheap()).unwrap();
+    v.set_clock(|| 4_000_000_000_000);
+    let newer = v.prepare_credentials(PW, Some(&sk), "newer password", &sk, cheap()).unwrap();
+    db.receive(&newer);
+
+    v.commit_credentials(&change).unwrap();
+    assert_eq!(db.row(), change.row);
+    db.unlock("newer password", &sk).unwrap();
+    assert_eq!(db.row(), newer.row);
+}
+
+#[test]
+fn a_blank_new_password_is_refused() {
+    let (db, sk) = (Db::new(), new_sk());
+    let v = local_vault(&db, PW);
+    for blank in ["", "   ", "\u{a0}\t"] {
+        let err = v.prepare_credentials(PW, None, blank, &sk, cheap()).err().expect("refused");
+        assert!(matches!(err, VaultError::EmptyPassword), "{err:?}");
+    }
+}
+
+#[test]
+fn an_open_vault_does_not_rewrap_the_row_of_another_vault() {
+    let (db, other, sk) = (Db::new(), Db::new(), new_sk());
+    let v = account_vault(&db, PW, &sk);
+    account_vault(&other, PW, &sk);
+    db.store().put_vault_row(&other.row()).unwrap();
+    let err = v.prepare_credentials(PW, Some(&sk), "new password", &sk, cheap()).err().expect("refused");
+    assert!(matches!(err, VaultError::WrongPassword), "{err:?}");
+}
+
+#[test]
+fn a_credential_change_keeps_the_version_of_the_vault_key() {
+    let (db, sk) = (Db::new(), SecretKey::parse(KNOWN_SK).unwrap());
+    db.store().put_vault_row(&serde_json::from_str(SECOND_KEY_ROW).unwrap()).unwrap();
+    let mut v = db.unlock(PW, &sk).unwrap();
+    let change = v.prepare_credentials(PW, Some(&sk), "new password", &new_sk(), cheap()).unwrap();
+    v.commit_credentials(&change).unwrap();
+    let params: KdfParams = serde_json::from_str(&db.row().kdf_params).unwrap();
+    assert_eq!(params.key_version, 2);
+}
+
+#[test]
 fn a_prepared_change_is_stored_exactly_as_the_server_received_it() {
     let (db, sk) = (Db::new(), new_sk());
     let mut v = account_vault(&db, PW, &sk);
@@ -408,12 +509,15 @@ fn the_password_of_an_account_vault_cannot_be_changed_behind_the_server() {
 #[test]
 fn the_sign_in_key_depends_on_the_secret_key_and_is_the_same_everywhere() {
     // Computed with another implementation of Argon2id, HKDF-SHA256 and the Secret Key text.
-    let sk = SecretKey::parse("A1-7K3QZ9-1044H-26915-4RKJG-A9A5C-P2TBHF-8").unwrap();
+    let sk = SecretKey::parse(KNOWN_SK).unwrap();
     let salt: [u8; 16] = std::array::from_fn(|i| i as u8);
     let params = KdfParams { kdf_version: 2, sk_id: Some("7K3QZ9".into()), ..cheap() };
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let kek = derive_kek_v2("mật khẩu", &salt, &params, &sk).unwrap();
     assert_eq!(hex(kek.as_slice()), "b668aa5ea535bdb743d075a89da7fe5c5810a4780b6451c3cf4d35783a216688");
+    // A ligature and a circled digit count as the plain characters they stand for.
+    let compatible = derive_kek_v2("\u{fb01}\u{2460}", &salt, &params, &sk).unwrap();
+    assert_eq!(hex(compatible.as_slice()), "f8f31b96bd45619c7229802c9789e92c679c0447f892346a650919c5b26552ac");
     let sign_in = auth_key(&kek);
     assert_eq!(hex(sign_in.as_bytes()), "453c39f1e0a3e09891b523a81846596fbc4c3319bbb7318aeca369cb5b27933e");
 
@@ -520,29 +624,19 @@ fn a_server_cannot_alter_what_an_account_vault_says_about_its_keys() {
 // ---------------------------------------------------------------------------------------------
 // The account item
 
+/// As the first builds with accounts wrote it.
 fn account_secret(sk: &SecretKey) -> AccountSecret {
-    AccountSecret {
-        server_url: "https://sync.example.net".into(),
-        login: "lan".into(),
-        secret_key: sk.display(),
-        sk_id: sk.id().to_owned(),
-        pending_secret_key: Some(new_sk().display()),
-        kit_saved: true,
-    }
+    serde_json::from_value(serde_json::json!({
+        "server_url": "https://sync.example.net", "login": "lan", "secret_key": *sk.display(), "sk_id": sk.id(),
+        "kit_saved": true
+    }))
+    .unwrap()
 }
 
 #[test]
-fn the_account_item_reads_back_with_its_secret_keys() {
-    let (db, sk) = (Db::new(), new_sk());
-    let secret = account_secret(&sk);
-    let item = Item { id: ACCOUNT_SECRET_ID.into(), data: ItemData::AccountSecret(secret.clone()) };
-    account_vault(&db, PW, &sk).put(item.clone()).unwrap();
-    assert_eq!(db.unlock(PW, &sk).unwrap().get(ACCOUNT_SECRET_ID).unwrap(), Some(&item));
-
-    let mut json = serde_json::to_value(&secret).unwrap();
-    let fields = json.as_object_mut().unwrap();
-    fields.remove("pending_secret_key").unwrap();
-    fields.remove("kit_saved").unwrap();
-    let read: AccountSecret = serde_json::from_value(json).unwrap();
-    assert_eq!(read, AccountSecret { pending_secret_key: None::<Zeroizing<String>>, kit_saved: false, ..secret });
+fn an_account_item_that_still_says_whether_the_kit_was_saved_is_read() {
+    let sk = new_sk();
+    let read = account_secret(&sk);
+    assert_eq!((read.login.as_str(), &read.secret_key, read.sk_id.as_str()), ("lan", &sk.display(), sk.id()));
+    assert!(serde_json::to_value(&read).unwrap().get("kit_saved").is_none(), "it concerns one device only");
 }
