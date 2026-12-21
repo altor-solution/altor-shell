@@ -913,6 +913,26 @@ async fn replacing_this_device_vault_keeps_it_as_a_backup_and_leaves_the_server_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replacing_a_vault_again_keeps_every_vault_replaced_before() {
+    let server = Server::start().await;
+    Device::create(&server.cfg()).sync_ok().await;
+    let dir = TempDir::new().unwrap();
+    let target = db_path(dir.path());
+    drop(Vault::create(Store::open(&target).unwrap(), "local password", cheap()).unwrap());
+    for _ in 0..3 {
+        bootstrap_replacing(&server.cfg(), PW, &target).await.unwrap();
+        Vault::unlock(Store::open(&target).unwrap(), PW).unwrap();
+    }
+
+    let numbered = |n: u32| PathBuf::from(format!("{}.{n}", backup_path(&target).display()));
+    Vault::unlock(Store::open(&numbered(1)).unwrap(), "local password").expect("the vault replaced first");
+    for copy in [numbered(2), backup_path(&target)] {
+        assert!(copy.exists());
+        Vault::unlock(Store::open(&copy).unwrap(), PW).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn probing_a_server_reports_whose_vault_it_holds_and_moves_nothing() {
     let server = Server::start().await;
     let client = SyncClient::new(&server.cfg()).unwrap();
@@ -1042,13 +1062,13 @@ mod accounts {
     use altor_server::control::Pepper;
     use altor_shell_core::account::{
         self, AccountError, AccountResult, AccountSession, DeviceInfo, LinkError, META_ACCOUNT, ServerMode, SetupLink,
-        change_credentials, device_info, register, resume_register, sign_in, split_account_label,
+        cancel_register, change_credentials, device_info, register, resume_register, sign_in, split_account_label,
     };
     use altor_shell_core::secret_key::SecretKey;
     use altor_shell_core::settings::{self, Settings};
     use altor_shell_core::store::VaultRow;
     use altor_shell_core::vault::{
-        ACCOUNT_SECRET_ID, AccountSecret, Forward, KDF_PASSWORD_ONLY, Key, auth_key, derive_kek_v2, open_vault_row,
+        ACCOUNT_SECRET_ID, AccountSecret, AdoptOutcome, Forward, KDF_PASSWORD_ONLY, Key, auth_key, derive_kek_v2, open_vault_row,
         open_vault_row_v2, verify_vault_row,
     };
 
@@ -1058,6 +1078,11 @@ mod accounts {
 
     fn device() -> DeviceInfo {
         device_info(None, "laptop", "test", "0.0.0")
+    }
+
+    /// Saves a new Secret Key without trouble, as the operating system's keychain does.
+    fn keep(_: &SecretKey) -> Result<(), String> {
+        Ok(())
     }
 
     fn new_sk() -> SecretKey {
@@ -1138,6 +1163,11 @@ mod accounts {
             SetupLink::parse(link).unwrap()
         }
 
+        /// Runs `user <action> <login>` as the administrator.
+        fn user(&self, action: &str, login: &str) {
+            set_user(&self.data(), action, login);
+        }
+
         /// Direct access to the server's databases, as a compromised server would have.
         fn control(&self) -> rusqlite::Connection {
             open_db(&self.data().join("control.sqlite"))
@@ -1175,6 +1205,11 @@ mod accounts {
         }
     }
 
+    fn set_user(data: &Path, action: &str, login: &str) {
+        let out = Command::new(server_bin()).args(["user", action, login, "--data"]).arg(data).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
     fn local(port: u16) -> String {
         format!("http://127.0.0.1:{port}")
     }
@@ -1210,6 +1245,11 @@ mod accounts {
 
         fn lose_answer_to(&self, request: Option<&'static str>) {
             *self.lose.lock().unwrap() = request;
+        }
+
+        /// Bytes devices have sent so far; it grows with every request.
+        fn traffic(&self) -> usize {
+            self.seen.lock().unwrap().len()
         }
 
         fn saw(&self, needle: &str) -> bool {
@@ -1363,7 +1403,7 @@ mod accounts {
             let mut vault = local_vault(&dir);
             let link = server.add(login);
             let (session, sk) =
-                register(&server.url(), &link, &open_store(&dir), &mut vault, PW, &device()).await.unwrap();
+                register(&server.url(), &link, &open_store(&dir), &mut vault, PW, &device(), keep).await.unwrap();
             Member::new(dir, vault, session, PW, sk)
         }
 
@@ -1407,8 +1447,26 @@ mod accounts {
             sign_out_others: bool,
         ) -> AccountResult<Option<SecretKey>> {
             let (session, store) = (&self.session, &self.store);
-            change_credentials(session, store, &mut self.vault, &self.password, &self.sk, new_pw, sk, sign_out_others)
+            change_credentials(session, store, &mut self.vault, &self.password, &self.sk, new_pw, sk, sign_out_others, keep)
                 .await
+        }
+
+        /// Locks the vault and unlocks it with these credentials.
+        fn unlock(&mut self, password: &str, sk: &SecretKey) {
+            self.vault = Vault::unlock_with_secret_key(open_store(&self.dir), password, sk).unwrap();
+        }
+
+        fn unlock_error(&self, password: &str, sk: &SecretKey) -> VaultError {
+            Vault::unlock_with_secret_key(open_store(&self.dir), password, sk).expect_err("it must not open")
+        }
+
+        /// Background sync that hears of local edits, as in the app.
+        fn start_engine(&mut self) -> (SyncEngine, Receiver<SyncEvent>) {
+            let runtime = tokio::runtime::Handle::current();
+            let (engine, events) =
+                SyncEngine::start_client(&runtime, self.client(), self.store.clone(), self.key.clone());
+            self.vault.set_change_listener(Some(engine.change_notifier()));
+            (engine, events)
         }
 
         fn row(&self) -> VaultRow {
@@ -1434,6 +1492,148 @@ mod accounts {
             ItemData::AccountSecret(s) => s.clone(),
             _ => panic!("not the account item"),
         })
+    }
+
+    /// The vault document the server holds.
+    async fn served_doc(session: &AccountSession) -> serde_json::Value {
+        let req = reqwest::Client::new().get(format!("{}/v1/vault", session.url)).bearer_auth(session.token.as_str());
+        serde_json::from_str(&req.send().await.unwrap().text().await.unwrap()).unwrap()
+    }
+
+    /// `row` as a server would serve it.
+    fn doc_of(row: &VaultRow) -> serde_json::Value {
+        let b64 = |bytes: &[u8]| {
+            const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut text = String::new();
+            for chunk in bytes.chunks(3) {
+                let at = |i: usize| u32::from(*chunk.get(i).unwrap_or(&0));
+                let n = (at(0) << 16) | (at(1) << 8) | at(2);
+                for i in 0..4 {
+                    text.push(if i <= chunk.len() { DIGITS[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+                }
+            }
+            text
+        };
+        serde_json::json!({
+            "version": 2, "vault_id": row.vault_id, "salt": b64(&row.salt),
+            "kdf_params": serde_json::from_str::<serde_json::Value>(&row.kdf_params).unwrap(),
+            "wrapped_key": b64(&row.wrapped_key), "key_check": b64(&row.key_check),
+            "updated_at": row.updated_at, "mac": b64(&row.mac)
+        })
+    }
+
+    /// The Secret Key this device sent and the server has not confirmed.
+    fn unconfirmed(vault: &UnlockedVault) -> Option<SecretKey> {
+        vault.pending_account().unwrap().map(|sent| SecretKey::parse(&sent.secret_key).unwrap())
+    }
+
+    fn same_key(a: &SecretKey, b: &SecretKey) -> bool {
+        *a.display() == *b.display()
+    }
+
+    /// The new Secret Key of an adopted change.
+    fn adopted_key(outcome: AdoptOutcome) -> SecretKey {
+        match outcome {
+            AdoptOutcome::Adopted { new_sk: Some(sk) } => sk,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An account item as another build or a device with a wrong clock would write it; `None` deletes it.
+    fn account_row(m: &Member, secret: Option<&AccountSecret>, updated_at: i64) -> RawRow {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        let msg = secret.map_or(Vec::new(), |secret| serde_json::to_vec(secret).unwrap());
+        let mut aad = format!("{ACCOUNT_SECRET_ID}\0account_secret\0").into_bytes();
+        aad.extend_from_slice(&[u8::from(secret.is_none()), 0]);
+        aad.extend_from_slice(&updated_at.to_be_bytes());
+        aad.extend_from_slice(b"v1");
+        let nonce: [u8; 24] = std::array::from_fn(|i| i as u8);
+        let key: &[u8; 32] = &m.key;
+        let sealed = chacha20poly1305::XChaCha20Poly1305::new(key.into())
+            .encrypt(&nonce.into(), Payload { msg: &msg, aad: &aad })
+            .unwrap();
+        let row = RawRow {
+            id: ACCOUNT_SECRET_ID.into(),
+            kind: "account_secret".into(),
+            rev: m.store.row(ACCOUNT_SECRET_ID).unwrap().map_or(0, |row| row.rev),
+            ciphertext: [&nonce[..], &sealed].concat(),
+            deleted: secret.is_none(),
+            updated_at,
+            dirty: true,
+        };
+        altor_shell_core::vault::verify_row(key, &row).unwrap();
+        row
+    }
+
+    /// Stores `row` on the server in place of what it holds, as a client does that looks at dates only.
+    async fn overwrite_on_server(m: &Member, row: RawRow) {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        store.put_vault_row(&m.row()).unwrap();
+        // Nothing is pulled, so nothing stops the push.
+        store.set_last_pulled_rev(i64::from(i32::MAX)).unwrap();
+        store.put_row(&row).unwrap();
+        m.client().sync(&store, &m.key).await.unwrap();
+        assert!(!store.row(&row.id).unwrap().unwrap().dirty);
+    }
+
+    const FAR_AHEAD: i64 = 4_000_000_000_000;
+
+    /// The time on a device whose clock is this far ahead.
+    fn minutes_ahead(minutes: i64) -> i64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        i64::try_from(now.as_millis()).unwrap() + minutes * 60_000
+    }
+
+    /// Requests a new Secret Key for `m` that the server never hears of. Returns the request's body.
+    async fn change_that_never_arrives(m: &mut Member, sk: &SecretKey) -> String {
+        let sent = Arc::new(Mutex::new(String::new()));
+        let (log, doc) = (sent.clone(), served_doc(&m.session).await);
+        let stub = Stub::start(move |line, body| {
+            if line.contains("GET /v1/vault") {
+                return reply("200 OK", doc.clone());
+            }
+            *log.lock().unwrap() = body.to_owned();
+            reply("502 Bad Gateway", serde_json::json!({}))
+        })
+        .await;
+        let real = std::mem::replace(&mut m.session.url, stub.url());
+        let password = m.password.clone();
+        let err = m.change(&password, Some(sk.clone()), false).await.unwrap_err();
+        assert!(matches!(err, AccountError::Unconfirmed), "{err:?}");
+        m.session.url = real;
+        let body = sent.lock().unwrap().clone();
+        assert!(!body.is_empty());
+        body
+    }
+
+    /// Hands the server a request that was held up on its way.
+    async fn deliver_change(url: &str, token: &str, body: String) -> reqwest::StatusCode {
+        reqwest::Client::new()
+            .post(format!("{url}/v1/auth/change-credentials"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Collects events until `want` is met, and fails when that takes too long.
+    async fn events_until(events: &Receiver<SyncEvent>, want: impl Fn(&[SyncEvent]) -> bool) -> Vec<SyncEvent> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while !want(&seen) {
+            assert!(Instant::now() < deadline, "not reached: {seen:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            seen.extend(events.try_iter());
+        }
+        seen
+    }
+
+    fn errors(events: &[SyncEvent]) -> usize {
+        events.iter().filter(|e| matches!(e, SyncEvent::Status(SyncStatus::Error(_)))).count()
     }
 
     fn stored_sk(vault: &UnlockedVault) -> SecretKey {
@@ -1463,7 +1663,7 @@ mod accounts {
         queued.updated_at += 1;
         assert!(open_store(&dir).set_pending_vault(&queued, queued.updated_at - 1).unwrap());
         let (session, sk) =
-            register(&server.url(), &link, &open_store(&dir), &mut vault, PW, &device()).await.unwrap();
+            register(&server.url(), &link, &open_store(&dir), &mut vault, PW, &device(), keep).await.unwrap();
         let mut a = Member::new(dir, vault, session, PW, sk.clone());
         a.sync_ok().await;
 
@@ -1484,7 +1684,7 @@ mod accounts {
         let err = Vault::unlock(open_store(&a.dir), PW).unwrap_err();
         assert!(matches!(err, VaultError::SecretKeyRequired), "{err:?}");
         Vault::unlock_with_key(open_store(&a.dir), &a.key).unwrap();
-        let err = register(&server.url(), &link, &a.store, &mut a.vault, PW, &device()).await.unwrap_err();
+        let err = register(&server.url(), &link, &a.store, &mut a.vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::AlreadyAttached), "{err:?}");
     }
 
@@ -1538,7 +1738,7 @@ mod accounts {
         let mut vault = Vault::create(open_store(&dir), PW, cheap()).unwrap();
         let (row, meta_before) = (store.vault_row().unwrap(), meta(&db_path(dir.path())));
         let link = SetupLink { server: stub.url(), login: "alice".into(), code: Zeroizing::new("CODE".into()) };
-        let err = register(&stub.url(), &link, &store, &mut vault, PW, &device()).await.unwrap_err();
+        let err = register(&stub.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::KdfTooWeak), "{err:?}");
         assert_eq!(stub.requests(), 0);
         assert_eq!(store.vault_row().unwrap(), row);
@@ -1558,9 +1758,9 @@ mod accounts {
         let dir = TempDir::new().unwrap();
         let mut vault = local_vault(&dir);
         let link = SetupLink { server: token.cfg().url, login: "alice".into(), code: Zeroizing::new("CODE".into()) };
-        let err = register(&link.server, &link, &open_store(&dir), &mut vault, PW, &device()).await.unwrap_err();
+        let err = register(&link.server, &link, &open_store(&dir), &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::NotAccountsServer), "{err:?}");
-        assert!(account_secret(&vault).is_none());
+        assert!(vault.pending_account().unwrap().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1695,13 +1895,13 @@ mod accounts {
         vault.put(x.clone()).unwrap();
 
         relay.lose_answer_to(Some("/v1/auth/register"));
-        let err = register(&url, &link, &store, &mut vault, PW, &device()).await.unwrap_err();
+        let err = register(&url, &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::AttachPending), "{err:?}");
         relay.lose_answer_to(None);
-        let kept = store.row(ACCOUNT_SECRET_ID).unwrap().unwrap();
-        let err = register(&url, &link, &store, &mut vault, PW, &device()).await.unwrap_err();
+        let kept = vault.pending_account().unwrap().unwrap();
+        let err = register(&url, &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::AttachPending), "{err:?}");
-        assert_eq!(store.row(ACCOUNT_SECRET_ID).unwrap().unwrap(), kept);
+        assert_eq!(vault.pending_account().unwrap().unwrap(), kept);
 
         // While it is unfinished the password must stay the one the server was given.
         let row = store.vault_row().unwrap();
@@ -1709,11 +1909,11 @@ mod accounts {
         assert!(matches!(err, VaultError::AccountVault), "{err:?}");
         assert_eq!(store.vault_row().unwrap(), row);
         // A mistyped password does not cost the Secret Key.
-        let err = resume_register(&store, &mut vault, "mistyped", &device()).await.unwrap_err();
+        let err = resume_register(&store, &mut vault, "mistyped", &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::Vault(VaultError::WrongPassword)), "{err:?}");
-        assert_eq!(store.row(ACCOUNT_SECRET_ID).unwrap().unwrap(), kept);
+        assert_eq!(vault.pending_account().unwrap().unwrap(), kept);
 
-        let session = resume_register(&store, &mut vault, PW, &device()).await.unwrap();
+        let session = resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
         let sk = stored_sk(&vault);
         Vault::unlock_with_secret_key(open_store(&dir), PW, &sk).unwrap();
         assert_eq!(account::devices(&session).await.unwrap().len(), 1, "still the same device");
@@ -1725,7 +1925,7 @@ mod accounts {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_setup_the_server_never_took_is_dropped_and_can_be_started_over() {
+    async fn a_setup_can_be_repeated_and_keeps_its_first_secret_key() {
         let server = AccountServer::start().await;
         let link = server.add("alice");
         let wrong = SetupLink { code: Zeroizing::new("0".repeat(26)), ..link.clone() };
@@ -1733,15 +1933,134 @@ mod accounts {
         let store = open_store(&dir);
         let mut vault = local_vault(&dir);
         let row = store.vault_row().unwrap();
-        let err = register(&server.url(), &wrong, &store, &mut vault, PW, &device()).await.unwrap_err();
+        let err = register(&server.url(), &wrong, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert!(matches!(err, AccountError::InvalidSetupCode), "{err:?}");
+        let sent = vault.pending_account().unwrap().unwrap();
+        let err = register(&server.url(), &wrong, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert!(matches!(err, AccountError::InvalidSetupCode), "mistyped again: {err:?}");
+        // No answer proves that the server does not have it.
+        let err = resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::AttachPending), "{err:?}");
-        let err = resume_register(&store, &mut vault, PW, &device()).await.unwrap_err();
-        assert!(matches!(err, AccountError::AttachDiscarded), "{err:?}");
-        assert!(account_secret(&vault).is_none());
+        assert_eq!(vault.pending_account().unwrap().as_ref(), Some(&sent));
         assert_eq!(store.vault_row().unwrap(), row);
         Vault::unlock(open_store(&dir), PW).unwrap();
+        // The key belongs to the account it was sent to.
+        let other = SetupLink { login: "carol".into(), ..link.clone() };
+        let err = register(&server.url(), &other, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert!(matches!(err, AccountError::AttachPending), "{err:?}");
+        assert_eq!(vault.pending_account().unwrap().as_ref(), Some(&sent));
 
-        register(&server.url(), &link, &store, &mut vault, PW, &device()).await.unwrap();
+        let (_, sk) = register(&server.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap();
+        assert_eq!(*sk.display(), *sent.secret_key);
+        assert!(vault.pending_account().unwrap().is_none());
+        Member::join(&server.url(), "alice", PW, &sk).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_whose_secret_key_cannot_be_saved_leaves_the_vault_opening_as_before() {
+        let server = AccountServer::start().await;
+        let link = server.add("alice");
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let mut vault = local_vault(&dir);
+        let row = store.vault_row().unwrap();
+        let mut offered = Vec::new();
+        let mut refuse = |sk: &SecretKey| {
+            assert_eq!(store.vault_row().unwrap(), row, "nothing is stored yet");
+            offered.push(sk.clone());
+            Err("the keychain is locked".to_owned())
+        };
+        let err = register(&server.url(), &link, &store, &mut vault, PW, &device(), &mut refuse).await.unwrap_err();
+        assert!(matches!(err, AccountError::KeyNotSaved(_)), "{err:?}");
+        let err = resume_register(&store, &mut vault, PW, &device(), &mut refuse).await.unwrap_err();
+        assert!(matches!(err, AccountError::KeyNotSaved(_)), "{err:?}");
+        Vault::unlock(open_store(&dir), PW).unwrap();
+        assert_eq!(server.live_sessions(), 0, "sessions nobody uses are given back");
+
+        resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
+        let sk = stored_sk(&vault);
+        assert_eq!(offered.len(), 2);
+        assert!(offered.iter().all(|key| same_key(key, &sk)));
+        Vault::unlock_with_secret_key(open_store(&dir), PW, &sk).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_is_never_finished_with_a_vault_that_its_password_and_key_do_not_open() {
+        type Serve = fn(&UnlockedVault, &VaultRow) -> serde_json::Value;
+        let served: [(&str, Serve); 2] = [
+            ("the local vault, which needs no Secret Key", |_, row| doc_of(row)),
+            ("this vault under a Secret Key nobody has", |vault, _| {
+                doc_of(&vault.prepare_credentials(PW, None, PW, &new_sk(), KdfParams::default()).unwrap().row)
+            }),
+        ];
+        for (what, serve) in served {
+            let dir = TempDir::new().unwrap();
+            let store = open_store(&dir);
+            let mut vault = local_vault(&dir);
+            let row = store.vault_row().unwrap().unwrap();
+            let answer = serve(&vault, &row);
+            let sent = Mutex::new(serde_json::Value::Null);
+            let stub = Stub::start(move |line, body| {
+                if line.contains("/v1/info") {
+                    accounts_info()
+                } else if line.contains("/register") {
+                    *sent.lock().unwrap() = serde_json::from_str::<serde_json::Value>(body).unwrap()["vault"].take();
+                    reply("500 Internal Server Error", serde_json::json!({}))
+                } else if line.contains("/prelogin") {
+                    let sent = sent.lock().unwrap();
+                    reply("200 OK", serde_json::json!({ "salt": sent["salt"], "kdf_params": sent["kdf_params"] }))
+                } else if line.contains("/login") {
+                    reply("200 OK", serde_json::json!({ "session_token": "alts_x", "expires_at": 1 }))
+                } else {
+                    reply("200 OK", answer.clone())
+                }
+            })
+            .await;
+            let link = SetupLink { server: stub.url(), login: "alice".into(), code: Zeroizing::new("CODE".into()) };
+            register(&stub.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+            let kept = vault.pending_account().unwrap();
+            assert!(kept.is_some());
+            let never = |_: &SecretKey| -> Result<(), String> { panic!("the key does not open that vault") };
+            let err = resume_register(&store, &mut vault, PW, &device(), never).await.unwrap_err();
+            assert!(matches!(err, AccountError::VaultMismatch), "{what}: {err:?}");
+            assert!(stub.saw("GET /v1/vault"));
+            assert_eq!(vault.pending_account().unwrap(), kept, "{what}");
+            assert_eq!(store.vault_row().unwrap(), Some(row), "{what}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_account_disabled_before_its_setup_was_finished_does_not_cost_the_secret_key() {
+        let server = AccountServer::start().await;
+        let proxy = Proxy::start(server.port).await;
+        let relay = LossyRelay::start(proxy.port).await;
+        relay.lose_answer_to(Some("/v1/auth/register"));
+        let link = server.add("alice");
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let mut vault = local_vault(&dir);
+        let err = register(&local(relay.port), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert!(matches!(err, AccountError::AttachPending), "{err:?}");
+        let kept = vault.pending_account().unwrap().unwrap();
+
+        server.user("disable", "alice");
+        let err = resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert!(matches!(err, AccountError::AttachPending), "{err:?}");
+        assert_eq!(vault.pending_account().unwrap().unwrap(), kept);
+
+        // Disabled between the question for the parameters and the sign-in, which is then refused.
+        server.user("enable", "alice");
+        let data = server.data();
+        proxy.set_hook(Some(once_on("/v1/auth/login", move || {
+            Box::pin(async move { set_user(&data, "disable", "alice") })
+        })));
+        let err = resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert!(matches!(err, AccountError::InvalidCredentials), "{err:?}");
+        assert_eq!(vault.pending_account().unwrap().unwrap(), kept);
+
+        server.user("enable", "alice");
+        resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
+        Vault::unlock_with_secret_key(open_store(&dir), PW, &stored_sk(&vault)).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1754,7 +2073,7 @@ mod accounts {
         let dir = TempDir::new().unwrap();
         let store = open_store(&dir);
         let mut vault = local_vault(&dir);
-        let err = register(&local(relay.port), &link, &store, &mut vault, PW, &device()).await.unwrap_err();
+        let err = register(&local(relay.port), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::AttachPending), "{err:?}");
 
         // The account becomes active only between the first question and the second.
@@ -1767,7 +2086,7 @@ mod accounts {
             Box::pin(async { true })
         });
         proxy.set_hook(Some(hook));
-        resume_register(&store, &mut vault, PW, &device()).await.unwrap();
+        resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
         Vault::unlock_with_secret_key(open_store(&dir), PW, &stored_sk(&vault)).unwrap();
     }
 
@@ -1785,10 +2104,151 @@ mod accounts {
         let store = open_store(&dir);
         let mut vault = local_vault(&dir);
         let link = SetupLink { server: stub.url(), login: "alice".into(), code: Zeroizing::new("CODE".into()) };
-        let err = register(&stub.url(), &link, &store, &mut vault, PW, &device()).await.unwrap_err();
+        let err = register(&stub.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::Sync(SyncError::Http { status: 400, .. })), "{err:?}");
-        assert!(account_secret(&vault).is_none());
+        assert!(vault.pending_account().unwrap().is_none());
         vault.change_password(PW, NEW_PW).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_given_up_frees_the_vault_and_is_picked_up_again_with_the_same_secret_key() {
+        let server = AccountServer::start().await;
+        let relay = LossyRelay::start(server.port).await;
+        let link = server.add("alice");
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let mut vault = local_vault(&dir);
+        relay.lose_answer_to(Some("/v1/auth/register"));
+        register(&local(relay.port), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        relay.lose_answer_to(None);
+        let sent = unconfirmed(&vault).unwrap();
+
+        cancel_register(&store, &vault).unwrap();
+        assert!(unconfirmed(&vault).is_none());
+        vault.change_password(PW, NEW_PW).unwrap();
+        vault.change_password(NEW_PW, PW).unwrap();
+        // The key is not readable by anyone without the vault.
+        assert!(meta(&db_path(dir.path())).iter().all(|(_, value)| !value.contains(sent.display().as_str())));
+
+        // The server took the first request after all; its key was not lost with the setup.
+        let err = register(&local(relay.port), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert!(matches!(err, AccountError::AttachPending), "{err:?}");
+        assert!(same_key(&unconfirmed(&vault).unwrap(), &sent));
+        resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
+        Vault::unlock_with_secret_key(open_store(&dir), PW, &sent).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_giving_up_a_setup_another_account_can_be_set_up() {
+        let server = AccountServer::start().await;
+        let wrong = SetupLink { code: Zeroizing::new("0".repeat(26)), ..server.add("alice") };
+        let carol = server.add("carol");
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let mut vault = local_vault(&dir);
+        register(&server.url(), &wrong, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        let sent = unconfirmed(&vault).unwrap();
+        cancel_register(&store, &vault).unwrap();
+        cancel_register(&store, &vault).expect("fine to repeat");
+        let (_, sk) = register(&server.url(), &carol, &store, &mut vault, PW, &device(), keep).await.unwrap();
+        assert!(!same_key(&sk, &sent), "each account has its own key");
+        Vault::unlock_with_secret_key(open_store(&dir), PW, &sk).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn giving_up_a_setup_does_not_touch_an_unconfirmed_change_of_the_secret_key() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let first = new_sk();
+        change_that_never_arrives(&mut a, &first).await;
+        let err = cancel_register(&a.store, &a.vault).unwrap_err();
+        assert!(matches!(err, AccountError::AlreadyAttached), "{err:?}");
+        assert!(same_key(&unconfirmed(&a.vault).unwrap(), &first));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_changed_elsewhere_waits_until_the_setup_is_finished() {
+        let server = AccountServer::start().await;
+        let relay = LossyRelay::start(server.port).await;
+        let link = server.add("alice");
+        let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = open_store(&dir);
+        let mut vault = local_vault(&dir);
+        let row = store.vault_row().unwrap().unwrap();
+        let other = open_store(&elsewhere);
+        other.put_vault_row(&row).unwrap();
+        Vault::unlock(open_store(&elsewhere), PW).unwrap().change_password(PW, NEW_PW).unwrap();
+        assert!(store.set_pending_vault(&other.vault_row().unwrap().unwrap(), row.updated_at).unwrap());
+
+        relay.lose_answer_to(Some("/v1/auth/register"));
+        register(&local(relay.port), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        relay.lose_answer_to(None);
+        // The server was given the vault under the password it had then; finishing needs that one.
+        let err = Vault::unlock(open_store(&dir), NEW_PW).unwrap_err();
+        assert!(matches!(err, VaultError::WrongPassword), "{err:?}");
+        assert_eq!(store.vault_row().unwrap(), Some(row));
+        let mut vault = Vault::unlock(open_store(&dir), PW).unwrap();
+        resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
+        Vault::unlock_with_secret_key(open_store(&dir), PW, &stored_sk(&vault)).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_setup_repeated_later_does_not_make_the_next_secret_key_look_older() {
+        let server = AccountServer::start().await;
+        let relay = LossyRelay::start(server.port).await;
+        let link = server.add("alice");
+        let dir = TempDir::new().unwrap();
+        let store = open_store(&dir);
+        let mut vault = local_vault(&dir);
+        relay.lose_answer_to(Some("/v1/auth/register"));
+        register(&local(relay.port), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        relay.lose_answer_to(None);
+        cancel_register(&store, &vault).unwrap();
+        // The server holds the first request. The next one builds on a later vault row, is dated later and is refused.
+        vault.set_clock(|| minutes_ahead(10));
+        vault.change_password(PW, NEW_PW).unwrap();
+        vault.change_password(NEW_PW, PW).unwrap();
+        register(&local(relay.port), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
+        let session = resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
+        let sk = stored_sk(&vault);
+        let mut a = Member::new(dir, vault, session, PW, sk.clone());
+        a.sync_ok().await;
+
+        let mut b = Member::join(&server.url(), "alice", PW, &sk).await.unwrap();
+        let new = new_sk();
+        b.change(PW, Some(new.clone()), false).await.unwrap();
+        assert!(same_key(&stored_sk(&b.vault), &new));
+        b.sync_ok().await;
+        assert!(a.sync_ok().await.vault_pending);
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &new));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_queued_before_the_setup_does_not_block_later_changes() {
+        let server = AccountServer::start().await;
+        let link = server.add("alice");
+        let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = open_store(&dir);
+        let mut vault = local_vault(&dir);
+        let row = store.vault_row().unwrap().unwrap();
+        // Made on a device whose clock is fast, so it is dated later than everything below.
+        let other = open_store(&elsewhere);
+        other.put_vault_row(&row).unwrap();
+        let mut fast = Vault::unlock(open_store(&elsewhere), PW).unwrap();
+        fast.set_clock(|| minutes_ahead(60));
+        fast.change_password(PW, NEW_PW).unwrap();
+        assert!(store.set_pending_vault(&other.vault_row().unwrap().unwrap(), row.updated_at).unwrap());
+
+        let (session, sk) = register(&server.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap();
+        let mut a = Member::new(dir, vault, session, PW, sk.clone());
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &sk).await.unwrap();
+        let new = new_sk();
+        b.change(PW, Some(new.clone()), false).await.unwrap();
+        b.sync_ok().await;
+        a.sync_ok().await;
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &new));
+        a.unlock(PW, &new);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1808,12 +2268,12 @@ mod accounts {
             let raw = open_db(&db_path(dir.path()));
             raw.execute_batch(&format!("CREATE TRIGGER disk BEFORE {failing_step} BEGIN SELECT RAISE(ABORT, 'disk'); END"))
                 .unwrap();
-            let err = register(&server.url(), &link, &store, &mut vault, PW, &device()).await.unwrap_err();
+            let err = register(&server.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
             assert!(matches!(err, AccountError::AttachPending), "{failing_step}: {err:?}");
             Vault::unlock(open_store(&dir), PW).expect("still a local vault");
             raw.execute_batch("DROP TRIGGER disk").unwrap();
 
-            let session = resume_register(&store, &mut vault, PW, &device()).await.unwrap();
+            let session = resume_register(&store, &mut vault, PW, &device(), keep).await.unwrap();
             let sk = stored_sk(&vault);
             let mut a = Member::new(dir, vault, session, PW, sk.clone());
             a.sync_ok().await;
@@ -1840,7 +2300,7 @@ mod accounts {
         wait_status(&events, |s| matches!(s, SyncStatus::Synced(_))).await;
 
         let rows = (store.vault_row().unwrap(), store.rows().unwrap());
-        let err = register(&server.url(), &link, &store, &mut vault, PW, &device()).await.unwrap_err();
+        let err = register(&server.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap_err();
         assert!(matches!(err, AccountError::TokenSyncActive), "{err:?}");
         assert_eq!((store.vault_row().unwrap(), store.rows().unwrap()), rows);
         // Long enough for the engine to have pushed a change.
@@ -1852,7 +2312,7 @@ mod accounts {
         let stopped = engine.stop();
         tokio::task::spawn_blocking(move || stopped.recv_timeout(Duration::from_secs(10))).await.unwrap().unwrap_err();
         settings::save_to_vault(&mut vault, &Settings::default()).unwrap();
-        let (session, sk) = register(&server.url(), &link, &store, &mut vault, PW, &device()).await.unwrap();
+        let (session, sk) = register(&server.url(), &link, &store, &mut vault, PW, &device(), keep).await.unwrap();
         let mut a = Member::new(dir, vault, session, PW, sk.clone());
         a.sync_ok().await;
         let b = Member::join(&server.url(), "alice", PW, &sk).await.unwrap();
@@ -1918,7 +2378,7 @@ mod accounts {
         let secret = a.secret();
         assert_eq!(*secret.secret_key, *new.display());
         assert_eq!(secret.sk_id, new.id());
-        assert!(secret.pending_secret_key.is_none());
+        assert!(unconfirmed(&a.vault).is_none());
         a.sync_ok().await;
         let others = |items: Vec<(String, String, i64)>| -> Vec<_> {
             items.into_iter().filter(|(id, ..)| id != ACCOUNT_SECRET_ID).collect()
@@ -1958,15 +2418,14 @@ mod accounts {
         let mut a = Member::found(&server, "alice").await;
         a.sync_ok().await;
         a.session.url = local(relay.port);
-        let (row, new) = (a.row(), new_sk());
+        let (row, item, new) = (a.row(), a.store.row(ACCOUNT_SECRET_ID).unwrap(), new_sk());
         relay.lose_answer_to(Some("/v1/auth/change-credentials"));
         let err = a.change(PW, Some(new.clone()), false).await.unwrap_err();
         assert!(matches!(err, AccountError::Unconfirmed), "{err:?}");
         relay.lose_answer_to(None);
 
-        let secret = a.secret();
-        assert_eq!(secret.pending_secret_key.as_deref(), Some(&*new.display()));
-        assert_eq!(*secret.secret_key, *a.sk.display());
+        assert!(same_key(&unconfirmed(&a.vault).unwrap(), &new));
+        assert_eq!(a.store.row(ACCOUNT_SECRET_ID).unwrap(), item, "other devices do not hear of it yet");
         assert_eq!(a.row(), row);
         a.assert_opens_with_old_credentials();
         Member::join(&server.url(), "alice", PW, &new).await.unwrap();
@@ -1974,7 +2433,7 @@ mod accounts {
         // Retrying with yet another key would lose the one the server holds now.
         let err = a.change(PW, Some(new_sk()), false).await.unwrap_err();
         assert!(matches!(err, AccountError::ChangePending), "{err:?}");
-        assert_eq!(a.secret(), secret);
+        assert!(same_key(&unconfirmed(&a.vault).unwrap(), &new));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1986,7 +2445,6 @@ mod accounts {
         let err = a.change(PW, Some(new_sk()), false).await.unwrap_err();
         assert!(matches!(err, AccountError::Sync(SyncError::Unauthorized)), "{err:?}");
         assert_eq!(a.secret(), secret);
-        assert!(secret.pending_secret_key.is_none());
         assert_eq!(a.row(), row);
         a.assert_opens_with_old_credentials();
     }
@@ -2002,7 +2460,11 @@ mod accounts {
             |doc| doc["mac"] = "AAAA".into(),
         ];
         for alter in alterations {
-            let stub = Stub::start(move |_, body| {
+            let held = served_doc(&AccountSession { url: server.url(), ..a.session.clone() }).await;
+            let stub = Stub::start(move |line, body| {
+                if line.contains("GET /v1/vault") {
+                    return reply("200 OK", held.clone());
+                }
                 let mut doc = serde_json::from_str::<serde_json::Value>(body).unwrap()["vault"].take();
                 alter(&mut doc);
                 reply("200 OK", doc)
@@ -2014,6 +2476,683 @@ mod accounts {
             assert_eq!(a.row(), row);
             a.assert_opens_with_old_credentials();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blank_new_password_is_refused_before_anything_is_stored_or_sent() {
+        let server = AccountServer::start().await;
+        let relay = LossyRelay::start(server.port).await;
+        let mut a = Member::found(&server, "alice").await;
+        a.session.url = local(relay.port);
+        let before = (a.row(), a.store.rows().unwrap());
+        for sk in [None, Some(new_sk())] {
+            let err = a.change(" \u{a0} ", sk, false).await.unwrap_err();
+            assert!(matches!(err, AccountError::Vault(VaultError::EmptyPassword)), "{err:?}");
+            assert_eq!((a.row(), a.store.rows().unwrap()), before);
+        }
+        assert_eq!(relay.traffic(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_key_change_that_never_arrived_is_retried_with_the_same_key() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let first = new_sk();
+        let late = change_that_never_arrives(&mut a, &first).await;
+
+        let returned = a.change(NEW_PW, Some(new_sk()), false).await.unwrap().unwrap();
+        assert!(same_key(&returned, &first), "the key the first request carries is used, not another one");
+        let secret = a.secret();
+        assert_eq!((secret.secret_key.as_str(), secret.sk_id.as_str()), (first.display().as_str(), first.id()));
+        assert!(unconfirmed(&a.vault).is_none());
+        a.unlock(NEW_PW, &first);
+
+        // The first request arrives after all and changes nothing.
+        let status = deliver_change(&server.url(), &a.session.token, late).await;
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+        Member::join(&server.url(), "alice", NEW_PW, &first).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_key_change_overtaken_by_its_first_request_still_ends_on_a_key_the_vault_has() {
+        let server = AccountServer::start().await;
+        let proxy = Proxy::start(server.port).await;
+        let mut a = Member::found(&server, "alice").await;
+        let first = new_sk();
+        let late = change_that_never_arrives(&mut a, &first).await;
+        a.session.url = local(proxy.port);
+        let (url, token) = (server.url(), a.session.token.clone());
+        proxy.set_hook(Some(once_on("/v1/auth/change-credentials", move || {
+            Box::pin(async move { assert!(deliver_change(&url, &token, late).await.is_success()) })
+        })));
+
+        let err = a.change(NEW_PW, Some(new_sk()), false).await.unwrap_err();
+        assert!(matches!(err, AccountError::Stale), "{err:?}");
+        a.assert_opens_with_old_credentials();
+        assert!(a.sync_ok().await.vault_pending);
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &first));
+        Member::join(&server.url(), "alice", PW, &first).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_keeps_a_secret_key_that_is_still_unconfirmed() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let first = new_sk();
+        change_that_never_arrives(&mut a, &first).await;
+
+        assert!(a.change(NEW_PW, None, false).await.unwrap().is_none());
+        a.password = NEW_PW.to_owned();
+        a.assert_opens_with_old_credentials();
+        assert!(same_key(&unconfirmed(&a.vault).unwrap(), &first));
+
+        let returned = a.change(NEW_PW, Some(new_sk()), false).await.unwrap().unwrap();
+        assert!(same_key(&returned, &first));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unconfirmed_secret_key_survives_a_password_change_on_another_device() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        let first = new_sk();
+        change_that_never_arrives(&mut a, &first).await;
+        b.change(NEW_PW, None, false).await.unwrap();
+
+        let err = a.change(PW, Some(new_sk()), false).await.unwrap_err();
+        assert!(matches!(err, AccountError::Stale), "{err:?}");
+        assert!(same_key(&unconfirmed(&a.vault).unwrap(), &first));
+
+        a.sync_ok().await;
+        let outcome = a.vault.adopt_pending(NEW_PW, keep).unwrap();
+        assert!(matches!(outcome, AdoptOutcome::Adopted { new_sk: None }), "{outcome:?}");
+        a.password = NEW_PW.to_owned();
+        let returned = a.change(NEW_PW, Some(new_sk()), false).await.unwrap().unwrap();
+        assert!(same_key(&returned, &first));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_key_already_in_use_is_not_handed_out_again_as_a_new_one() {
+        let server = AccountServer::start().await;
+        let relay = LossyRelay::start(server.port).await;
+        let mut a = Member::found(&server, "alice").await;
+        a.session.url = local(relay.port);
+        relay.lose_answer_to(Some("/v1/auth/change-credentials"));
+        let (used, wanted) = (new_sk(), new_sk());
+        a.change(PW, Some(used.clone()), false).await.unwrap_err();
+        relay.lose_answer_to(None);
+        a.sync_ok().await;
+
+        // Unlocked with the new key itself, which the keychain may hold after a crash.
+        a.unlock(PW, &used);
+        assert!(same_key(&stored_sk(&a.vault), &used));
+        a.sk = used;
+        let returned = a.change(PW, Some(wanted.clone()), false).await.unwrap().unwrap();
+        assert!(same_key(&returned, &wanted));
+        assert!(same_key(&stored_sk(&a.vault), &wanted));
+        a.unlock(PW, &wanted);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_change_never_touches_the_secret_key_the_other_devices_share() {
+        let server = AccountServer::start().await;
+        let proxy = Proxy::start(server.port).await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        let first = new_sk();
+        b.change(PW, Some(first.clone()), false).await.unwrap();
+        b.sync_ok().await;
+
+        // This device has not synced since.
+        let item = a.store.row(ACCOUNT_SECRET_ID).unwrap();
+        let err = a.change(PW, Some(new_sk()), false).await.unwrap_err();
+        assert!(matches!(err, AccountError::Stale), "{err:?}");
+        assert!(unconfirmed(&a.vault).is_none());
+        assert_eq!(a.store.row(ACCOUNT_SECRET_ID).unwrap(), item);
+        a.sync_ok().await;
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &first));
+
+        // Both change it at the same time, and the other device is faster.
+        (a.sk, b.sk) = (first.clone(), first);
+        let second = new_sk();
+        let (winner, b) = (second.clone(), Arc::new(tokio::sync::Mutex::new(b)));
+        let faster = b.clone();
+        a.session.url = local(proxy.port);
+        proxy.set_hook(Some(once_on("/v1/auth/change-credentials", move || {
+            Box::pin(async move {
+                faster.lock().await.change(PW, Some(winner), false).await.unwrap();
+            })
+        })));
+        let item = a.store.row(ACCOUNT_SECRET_ID).unwrap();
+        let err = a.change(PW, Some(new_sk()), false).await.unwrap_err();
+        assert!(matches!(err, AccountError::Stale), "{err:?}");
+        assert_eq!(a.store.row(ACCOUNT_SECRET_ID).unwrap(), item);
+        let mut b = b.lock().await;
+        a.sync_ok().await;
+        b.sync_ok().await;
+        a.sync_ok().await;
+        assert!(same_key(&stored_sk(&b.vault), &second));
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &second));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_secret_key_is_on_this_device_before_the_server_hears_of_it() {
+        // What a device that dies while the request is under way has on its disk.
+        fn has_key_of(path: &Path, key: &[u8; 32], body: &str) -> bool {
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let vault = Vault::unlock_with_key(Store::open(path).unwrap(), key).unwrap();
+            let sent = vault.pending_account().unwrap();
+            sent.is_some_and(|sent| body["vault"]["kdf_params"]["sk_id"] == sent.sk_id.as_str())
+        }
+        let kept = Arc::new(Mutex::new(Vec::new()));
+
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let doc = served_doc(&a.session).await;
+        let (path, key, log) = (db_path(a.dir.path()), a.key.clone(), kept.clone());
+        let stub = Stub::start(move |line, body| {
+            if line.contains("GET /v1/vault") {
+                return reply("200 OK", doc.clone());
+            }
+            log.lock().unwrap().push(("change", has_key_of(&path, &key, body)));
+            reply("500 Internal Server Error", serde_json::json!({}))
+        })
+        .await;
+        a.session.url = stub.url();
+        a.change(PW, Some(new_sk()), false).await.unwrap_err();
+
+        let dir = TempDir::new().unwrap();
+        let mut vault = local_vault(&dir);
+        let (path, key, log) = (db_path(dir.path()), vault.export_key(), kept.clone());
+        let stub = Stub::start(move |line, body| {
+            if line.contains("/v1/info") {
+                return accounts_info();
+            }
+            log.lock().unwrap().push(("setup", has_key_of(&path, &key, body)));
+            reply("500 Internal Server Error", serde_json::json!({}))
+        })
+        .await;
+        let link = SetupLink { server: stub.url(), login: "alice".into(), code: Zeroizing::new("CODE".into()) };
+        register(&stub.url(), &link, &open_store(&dir), &mut vault, PW, &device(), keep).await.unwrap_err();
+        assert_eq!(*kept.lock().unwrap(), [("change", true), ("setup", true)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_never_costs_the_secret_key_that_was_sent() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let (real, doc) = (a.session.url.clone(), served_doc(&a.session).await);
+        let before = (a.row(), a.store.rows().unwrap());
+        let (sent, request) = (new_sk(), Arc::new(Mutex::new(String::new())));
+        for (status, error) in [
+            ("400 Bad Request", "invalid_request"),
+            ("401 Unauthorized", "unauthorized"),
+            ("409 Conflict", "stale"),
+            ("429 Too Many Requests", "rate_limited"),
+            ("401 Unauthorized", "invalid_credentials"),
+        ] {
+            let (doc, log) = (doc.clone(), request.clone());
+            let stub = Stub::start(move |line, body| {
+                if line.contains("GET /v1/vault") {
+                    reply("200 OK", doc.clone())
+                } else {
+                    *log.lock().unwrap() = body.to_owned();
+                    reply(status, serde_json::json!({ "error": error }))
+                }
+            })
+            .await;
+            a.session.url = stub.url();
+            a.change(PW, Some(sent.clone()), false).await.unwrap_err();
+            assert!(stub.saw("/v1/auth/change-credentials"), "{status}");
+            assert!(unconfirmed(&a.vault).is_some_and(|kept| same_key(&kept, &sent)), "{status} {error}");
+            assert_eq!((a.row(), a.store.rows().unwrap()), before, "{status}");
+        }
+        // The refusal came from something in between; the server got the request and took it.
+        a.session.url = real;
+        let request = request.lock().unwrap().clone();
+        assert!(deliver_change(&server.url(), &a.session.token, request).await.is_success());
+        assert!(a.sync_ok().await.vault_pending);
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &sent));
+        a.unlock(PW, &sent);
+    }
+
+    /// Another device changed the Secret Key while this one waited for an answer that never came.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_key_overtaken_by_another_device_is_not_put_to_use_later() {
+        for typed in [false, true] {
+            let server = AccountServer::start().await;
+            let mut a = Member::found(&server, "alice").await;
+            a.sync_ok().await;
+            let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+            let (overtaken, second, wanted) = (new_sk(), new_sk(), new_sk());
+            change_that_never_arrives(&mut a, &overtaken).await;
+            b.change(PW, Some(second.clone()), false).await.unwrap();
+            b.sync_ok().await;
+            a.sync_ok().await;
+            if typed {
+                a.unlock(PW, &second);
+            } else {
+                assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &second));
+            }
+            assert!(unconfirmed(&a.vault).is_none());
+            a.sk = second.clone();
+
+            // It is still there should a server turn out to have it in force.
+            let row = a.vault.prepare_credentials(PW, Some(&second), PW, &overtaken, KdfParams::default()).unwrap().row;
+            assert!(a.store.set_pending_vault(&row, a.row().updated_at).unwrap());
+            let refused = a.vault.adopt_pending(PW, |_| Err("only asked".to_owned())).unwrap();
+            assert!(matches!(refused, AdoptOutcome::KeyNotSaved(_)), "{refused:?}");
+            a.store.discard_pending_vault().unwrap();
+
+            let returned = a.change(PW, Some(wanted.clone()), false).await.unwrap().unwrap();
+            assert!(same_key(&returned, &wanted), "typed: {typed}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn taking_over_a_secret_key_given_up_earlier_does_not_lose_the_one_sent_since() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        let (given_up, second, sent_since) = (new_sk(), new_sk(), new_sk());
+        change_that_never_arrives(&mut a, &given_up).await;
+        b.change(PW, Some(second.clone()), false).await.unwrap();
+        b.sync_ok().await;
+        a.sync_ok().await;
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &second));
+        a.sk = second.clone();
+        change_that_never_arrives(&mut a, &sent_since).await;
+
+        let row = a.vault.prepare_credentials(PW, Some(&second), PW, &given_up, KdfParams::default()).unwrap().row;
+        assert!(a.store.set_pending_vault(&row, a.row().updated_at).unwrap());
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &given_up));
+
+        // Should the server have taken the other one after all, this device can still follow.
+        let row = a.vault.prepare_credentials(PW, Some(&given_up), PW, &sent_since, KdfParams::default()).unwrap().row;
+        assert!(a.store.set_pending_vault(&row, a.row().updated_at).unwrap());
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &sent_since));
+    }
+
+    /// Sync runs beside a change and may bring a new account item right before the change is stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_secret_key_is_stored_over_an_older_item_and_never_over_a_newer_one() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let moved = AccountSecret { server_url: "https://moved.example.com".into(), ..a.secret() };
+        let synced = account_row(&a, Some(&moved), FAR_AHEAD);
+        let (new, store) = (new_sk(), a.store.clone());
+        let sync = |_: &SecretKey| store.put_row(&synced).map_err(|e| e.to_string());
+        change_credentials(&a.session, &a.store, &mut a.vault, PW, &a.sk, PW, Some(new.clone()), false, sync)
+            .await
+            .unwrap();
+        let stored = a.store.row(ACCOUNT_SECRET_ID).unwrap().unwrap();
+        assert!(stored.updated_at > synced.updated_at, "{} is not later", stored.updated_at);
+        a.unlock(PW, &new);
+        assert!(same_key(&stored_sk(&a.vault), &new));
+        assert_eq!(a.secret().server_url, moved.server_url, "what the other device wrote is not undone");
+
+        // Another device has already changed the key once more.
+        a.sk = new;
+        let latest = new_sk();
+        let later = AccountSecret {
+            secret_key: latest.display(),
+            sk_id: latest.id().to_owned(),
+            vault_updated_at: FAR_AHEAD,
+            ..a.secret()
+        };
+        let synced = account_row(&a, Some(&later), FAR_AHEAD + 10);
+        let sync = |_: &SecretKey| store.put_row(&synced).map_err(|e| e.to_string());
+        change_credentials(&a.session, &a.store, &mut a.vault, PW, &a.sk, PW, Some(new_sk()), false, sync)
+            .await
+            .unwrap();
+        assert_eq!(a.store.row(ACCOUNT_SECRET_ID).unwrap(), Some(synced));
+        assert!(same_key(&stored_sk(&a.vault), &latest));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_secret_key_that_cannot_be_saved_does_not_become_the_only_way_in() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let (row, new, store) = (a.row(), new_sk(), a.store.clone());
+        let mut offered = None;
+        let refuse = |sk: &SecretKey| {
+            assert_eq!(store.vault_row().unwrap().as_ref(), Some(&row), "nothing is stored yet");
+            offered = Some(sk.clone());
+            Err("the keychain is locked".to_owned())
+        };
+        let wanted = Some(new.clone());
+        let err = change_credentials(&a.session, &a.store, &mut a.vault, PW, &a.sk, PW, wanted, false, refuse)
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, AccountError::KeyNotSaved(why) if why == "the keychain is locked"), "{err:?}");
+        assert!(same_key(&offered.unwrap(), &new));
+        a.assert_opens_with_old_credentials();
+
+        a.sync_ok().await;
+        let outcome = a.vault.adopt_pending(PW, |_| Err("still locked".to_owned())).unwrap();
+        assert!(matches!(outcome, AdoptOutcome::KeyNotSaved(_)), "{outcome:?}");
+        a.assert_opens_with_old_credentials();
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &new));
+        a.unlock(PW, &new);
+        assert!(same_key(&stored_sk(&a.vault), &new));
+    }
+
+    /// Fails to compile, not to run, when one of them could no longer move between worker threads.
+    #[allow(dead_code)]
+    fn account_operations_are_send(
+        store: &Store,
+        vault: &mut UnlockedVault,
+        link: &SetupLink,
+        session: &AccountSession,
+        sk: &SecretKey,
+    ) {
+        fn send<T: Send>(_: T) {}
+        send(register("", link, store, vault, "", &device(), keep));
+        send(resume_register(store, vault, "", &device(), keep));
+        send(change_credentials(session, store, vault, "", sk, "", None, false, keep));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Taking over changes made elsewhere
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_secret_key_reaches_the_other_device_which_then_forgets_the_old_one() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        let outcome = b.vault.adopt_pending(PW, keep).unwrap();
+        assert!(matches!(outcome, AdoptOutcome::NothingPending), "{outcome:?}");
+        let (old, new) = (a.sk.clone(), new_sk());
+        a.change(PW, Some(new.clone()), false).await.unwrap();
+
+        // The new vault document is here before the item that carries its key.
+        assert!(b.sync_ok().await.vault_pending);
+        let outcome = b.vault.adopt_pending(PW, keep).unwrap();
+        assert!(matches!(outcome, AdoptOutcome::NothingPending), "{outcome:?}");
+        a.sync_ok().await;
+        b.sync_ok().await;
+
+        b.unlock(PW, &old);
+        let outcome = b.vault.adopt_pending(PW, keep).unwrap();
+        assert!(!format!("{outcome:?}").contains(new.display().as_str()));
+        assert!(same_key(&adopted_key(outcome), &new));
+        let err = b.unlock_error(PW, &old);
+        assert!(matches!(err, VaultError::WrongSecretKey), "{err:?}");
+        b.unlock(PW, &new);
+        assert_eq!(b.items(), a.items());
+        assert!(!b.sync_ok().await.vault_pending);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_secret_key_never_replaces_a_newer_one_however_late_it_was_written() {
+        for deleted in [false, true] {
+            let server = AccountServer::start().await;
+            let mut a = Member::found(&server, "alice").await;
+            a.sync_ok().await;
+            let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+            let old = b.secret();
+            let new = new_sk();
+            a.change(PW, Some(new.clone()), false).await.unwrap();
+            a.sync_ok().await;
+
+            // Written offline on the device that has not heard of the change.
+            let stale = account_row(&b, (!deleted).then_some(&old), FAR_AHEAD);
+            b.store.put_row(&stale).unwrap();
+            b.sync_ok().await;
+            assert!(same_key(&stored_sk(&b.vault), &new), "deleted: {deleted}");
+            assert!(same_key(&adopted_key(b.vault.adopt_pending(PW, keep).unwrap()), &new));
+
+            // The same from a build that lets the later date win: the server now holds the old key.
+            a.sync_ok().await;
+            overwrite_on_server(&a, account_row(&a, (!deleted).then_some(&old), FAR_AHEAD + 10)).await;
+            a.sync_ok().await;
+            assert!(same_key(&stored_sk(&a.vault), &new), "deleted: {deleted}");
+            let c = Member::join(&server.url(), "alice", PW, &new).await.unwrap();
+            assert!(same_key(&stored_sk(&c.vault), &new), "the server was given the new one again");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_secret_key_that_arrives_before_its_vault_document_is_kept() {
+        let server = AccountServer::start().await;
+        let proxy = Proxy::start(server.port).await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        b.session.url = local(proxy.port);
+        let new = new_sk();
+        let sent = new.clone();
+        proxy.set_hook(Some(once_on("GET /v1/items", move || {
+            Box::pin(async move {
+                a.change(PW, Some(sent), false).await.unwrap();
+                a.sync_ok().await;
+            })
+        })));
+        assert!(!b.sync_ok().await.vault_pending);
+        assert!(b.sync_ok().await.vault_pending);
+        assert!(same_key(&adopted_key(b.vault.adopt_pending(PW, keep).unwrap()), &new));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_account_item_cannot_be_edited_or_deleted_like_other_items() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let before = a.store.rows().unwrap();
+        let item = a.vault.get(ACCOUNT_SECRET_ID).unwrap().unwrap().clone();
+        let other = Item { id: ACCOUNT_SECRET_ID.into(), ..host("x") };
+        for result in [a.vault.put(item), a.vault.put(other), a.vault.delete(ACCOUNT_SECRET_ID)] {
+            assert!(matches!(result, Err(VaultError::AccountItem)), "{result:?}");
+        }
+        assert_eq!(a.store.rows().unwrap(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_device_knows_for_itself_whether_the_emergency_kit_is_saved() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        assert!(!a.vault.kit_saved().unwrap(), "the key was made here a moment ago");
+        a.sync_ok().await;
+        a.vault.set_kit_saved(true).unwrap();
+        assert!(a.vault.kit_saved().unwrap());
+        assert!(a.store.dirty_rows().unwrap().is_empty(), "no other device hears of it");
+        a.vault.set_kit_saved(false).unwrap();
+        assert!(!a.vault.kit_saved().unwrap());
+        a.vault.set_kit_saved(true).unwrap();
+        a.change(NEW_PW, None, false).await.unwrap();
+        a.password = NEW_PW.to_owned();
+        assert!(a.vault.kit_saved().unwrap(), "the kit holds no password");
+
+        // Whoever types the key in has it written down.
+        let mut b = Member::join(&server.url(), "alice", NEW_PW, &a.sk).await.unwrap();
+        let mut c = Member::join(&server.url(), "alice", NEW_PW, &a.sk).await.unwrap();
+        assert!(b.vault.kit_saved().unwrap());
+        let new = new_sk();
+        a.change(NEW_PW, Some(new.clone()), false).await.unwrap();
+        assert!(!a.vault.kit_saved().unwrap(), "the saved kit shows the old key");
+        a.sync_ok().await;
+        b.sync_ok().await;
+        c.sync_ok().await;
+        adopted_key(b.vault.adopt_pending(NEW_PW, keep).unwrap());
+        assert!(b.vault.kit_saved().unwrap(), "the device that made the key asks for it");
+        c.unlock(NEW_PW, &new);
+        assert!(c.vault.kit_saved().unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_secret_key_typed_in_reaches_the_others_when_the_device_that_made_it_is_gone() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        let mut c = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        let new = new_sk();
+        a.change(PW, Some(new.clone()), false).await.unwrap();
+        drop(a);
+
+        b.sync_ok().await;
+        b.unlock(PW, &new);
+        assert!(same_key(&stored_sk(&b.vault), &new), "the kit made here must show the key in force");
+        b.sync_ok().await;
+        c.sync_ok().await;
+        assert!(same_key(&adopted_key(c.vault.adopt_pending(PW, keep).unwrap()), &new));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_key_change_whose_answer_was_lost_is_finished_after_the_next_sync() {
+        let server = AccountServer::start().await;
+        let relay = LossyRelay::start(server.port).await;
+        let mut a = Member::found(&server, "alice").await;
+        a.vault.set_kit_saved(true).unwrap();
+        a.session.url = local(relay.port);
+        let new = new_sk();
+        relay.lose_answer_to(Some("/v1/auth/change-credentials"));
+        a.change(PW, Some(new.clone()), false).await.unwrap_err();
+        relay.lose_answer_to(None);
+        a.sync_ok().await;
+        // Not even the password can change before the new key is taken over.
+        let err = a.change(NEW_PW, None, false).await.unwrap_err();
+        assert!(matches!(err, AccountError::ChangePending), "{err:?}");
+
+        let old = a.sk.clone();
+        a.unlock(PW, &old);
+        assert!(same_key(&adopted_key(a.vault.adopt_pending(PW, keep).unwrap()), &new));
+        let secret = a.secret();
+        assert_eq!((secret.secret_key.as_str(), secret.sk_id.as_str()), (new.display().as_str(), new.id()));
+        assert!(unconfirmed(&a.vault).is_none());
+        assert!(!a.vault.kit_saved().unwrap(), "the saved Emergency Kit shows the old key");
+        a.unlock(PW, &new);
+
+        a.sk = new;
+        let next = new_sk();
+        assert!(same_key(&a.change(PW, Some(next.clone()), false).await.unwrap().unwrap(), &next));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_and_secret_key_changed_elsewhere_wait_for_the_new_password() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        a.sync_ok().await;
+        let mut b = Member::join(&server.url(), "alice", PW, &a.sk).await.unwrap();
+        let new = new_sk();
+        a.change(NEW_PW, Some(new.clone()), false).await.unwrap();
+        a.sync_ok().await;
+        b.sync_ok().await;
+
+        let queued = b.store.pending_vault().unwrap();
+        assert!(queued.is_some());
+        let outcome = b.vault.adopt_pending(PW, keep).unwrap();
+        assert!(matches!(outcome, AdoptOutcome::NeedsNewPassword), "{outcome:?}");
+        assert_eq!(b.store.pending_vault().unwrap(), queued);
+        b.assert_opens_with_old_credentials();
+        assert!(same_key(&adopted_key(b.vault.adopt_pending(NEW_PW, keep).unwrap()), &new));
+        b.unlock(NEW_PW, &new);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_document_of_another_vault_is_dropped_and_changes_nothing() {
+        let (one, two) = (AccountServer::start().await, AccountServer::start().await);
+        let mut a = Member::found(&one, "alice").await;
+        let other = Member::found(&two, "carol").await;
+        let row = a.row();
+        // Names this vault and its Secret Key, but holds the key of another vault.
+        let foreign = VaultRow {
+            vault_id: row.vault_id.clone(),
+            kdf_params: row.kdf_params.clone(),
+            updated_at: row.updated_at + 1,
+            ..other.row()
+        };
+        assert!(a.store.set_pending_vault(&foreign, row.updated_at).unwrap());
+        let outcome = a.vault.adopt_pending(PW, keep).unwrap();
+        assert!(matches!(outcome, AdoptOutcome::NothingPending), "{outcome:?}");
+        assert_eq!(a.store.pending_vault().unwrap(), None);
+        assert_eq!(a.row(), row);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Sessions that end while syncing
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_revoked_device_stops_asking_keeps_its_edits_and_sends_them_after_signing_in_again() {
+        let server = AccountServer::start().await;
+        let relay = LossyRelay::start(server.port).await;
+        let mut a = Member::found(&server, "alice").await;
+        let x = host("x");
+        a.vault.put(x.clone()).unwrap();
+        a.sync_ok().await;
+        let mut b = Member::join(&local(relay.port), "alice", PW, &a.sk).await.unwrap();
+        let (engine, events) = b.start_engine();
+        wait_status(&events, |s| matches!(s, SyncStatus::Synced(_))).await;
+
+        let devices = account::devices(&a.session).await.unwrap();
+        let other = devices.iter().find(|d| !d.current).unwrap();
+        account::revoke_device(&a.session, &other.id).await.unwrap();
+        engine.sync_now();
+        events_until(&events, |seen| seen.contains(&SyncEvent::SignedOut)).await;
+
+        let asked = relay.traffic();
+        b.vault.put(relabel(&x, "edited while signed out")).unwrap();
+        engine.sync_now();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(relay.traffic(), asked, "no request after the session ended");
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [], "said once");
+        assert_eq!(b.store.dirty_rows().unwrap().len(), 1);
+        assert_eq!(label(b.vault.get(&x.id).unwrap().cloned()).as_deref(), Some("edited while signed out"));
+
+        b.vault.set_change_listener(None);
+        let stopped = engine.stop();
+        let end = tokio::task::spawn_blocking(move || stopped.recv_timeout(Duration::from_secs(10))).await.unwrap();
+        assert_eq!(end, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "the engine lets go of the vault");
+        assert_eq!(relay.traffic(), asked);
+
+        let this = device_info(b.store.meta(account::META_DEVICE_ID).unwrap(), "laptop", "test", "0.0.0");
+        b.session = account::login(&server.url(), "alice", PW, &b.sk, None, &this, &b.vault).await.unwrap();
+        let (_engine, events) = b.start_engine();
+        wait_status(&events, |s| matches!(s, SyncStatus::Synced(_))).await;
+        a.sync_ok().await;
+        assert_eq!(label(a.vault.get(&x.id).unwrap().cloned()).as_deref(), Some("edited while signed out"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_fault_does_not_sign_a_device_out() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let x = host("x");
+        a.vault.put(x.clone()).unwrap();
+        // The server cannot look the session up and answers 500.
+        server.control().execute_batch("ALTER TABLE sessions RENAME TO sessions_gone").unwrap();
+        let (_engine, events) = a.start_engine();
+        let mut seen = events_until(&events, |seen| errors(seen) == 1).await;
+        server.control().execute_batch("ALTER TABLE sessions_gone RENAME TO sessions").unwrap();
+        let synced = |e: &SyncEvent| matches!(e, SyncEvent::Status(SyncStatus::Synced(_)));
+        seen.extend(events_until(&events, |seen| seen.iter().any(synced)).await);
+        assert!(!seen.contains(&SyncEvent::SignedOut), "{seen:?}");
+        assert!(server.items().iter().any(|(id, ..)| *id == x.id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_that_is_not_from_the_account_server_does_not_sign_a_device_out() {
+        let server = AccountServer::start().await;
+        let mut a = Member::found(&server, "alice").await;
+        let portal = Stub::start(|_, _| ("401 Unauthorized".to_owned(), "<html>Log in to the Wi-Fi".to_owned())).await;
+        a.session.url = portal.url();
+        let (_engine, events) = a.start_engine();
+        let seen = events_until(&events, |seen| errors(seen) == 2).await;
+        assert!(!seen.contains(&SyncEvent::SignedOut), "{seen:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rejected_access_token_is_an_error_that_is_tried_again() {
+        let server = Server::start().await;
+        let a = Device::create(&server.cfg());
+        let cfg = SyncConfig { token: "wrong".into(), ..server.cfg() };
+        let runtime = tokio::runtime::Handle::current();
+        let (_engine, events) = SyncEngine::start(&runtime, &cfg, a.store.clone(), a.key.clone()).unwrap();
+        let seen = events_until(&events, |seen| errors(seen) == 2).await;
+        assert!(!seen.contains(&SyncEvent::SignedOut), "{seen:?}");
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2104,7 +3243,7 @@ mod accounts {
         let dir = TempDir::new().unwrap();
         let mut vault = local_vault(&dir);
         let link = SetupLink { server: stub.url(), login: "alice".into(), code: Zeroizing::new("CODE".into()) };
-        register(&stub.url(), &link, &open_store(&dir), &mut vault, PW, &device()).await.unwrap_err();
+        register(&stub.url(), &link, &open_store(&dir), &mut vault, PW, &device(), keep).await.unwrap_err();
         let session = AccountSession {
             url: stub.url(),
             login: "alice".into(),
@@ -2117,6 +3256,55 @@ mod accounts {
         assert!(stub.saw("/v1/auth/login") && stub.saw("/v1/auth/register"));
         assert!(stub.saw("/v1/auth/logout") && stub.saw("/v1/vault"));
         assert_eq!(elsewhere.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_the_account_server_can_say_that_a_session_has_already_ended() {
+        let session = |url| AccountSession {
+            url,
+            login: "alice".into(),
+            token: Zeroizing::new("alts_token".into()),
+            expires_at: 0,
+        };
+        let ended = Stub::start(|_, _| reply("401 Unauthorized", serde_json::json!({ "error": "unauthorized" }))).await;
+        account::logout(&session(ended.url())).await.unwrap();
+        for body in ["<html>Log in to the Wi-Fi", r#"{"error":"proxy_login"}"#] {
+            let portal = Stub::start(move |_, _| ("401 Unauthorized".to_owned(), body.to_owned())).await;
+            let err = account::logout(&session(portal.url())).await.unwrap_err();
+            assert!(matches!(err, AccountError::Sync(SyncError::Http { status: 401, .. })), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_pasted_as_the_server_address_does_not_leak_its_secret() {
+        fn text(error: impl std::error::Error) -> String {
+            format!("{error} {error:?}")
+        }
+        let sk = new_sk();
+        let device_link = account::add_device_uri("https://sync.example.com", "alice", &sk);
+        let setup_link = "altor://setup?server=https%3A%2F%2Fsync.example.com&login=alice&code=SETUPCODE";
+        for (link, secret) in [(device_link.as_str(), sk.display().as_str()), (setup_link, "SETUPCODE")] {
+            for address in [link.to_owned(), format!("http://{link}"), link.replace("altor:", "")] {
+                let shown = [
+                    text(account::server_info(&address).await.unwrap_err()),
+                    text(account::prelogin(&address, "alice").await.unwrap_err()),
+                    text(account::account_label(&address, "alice").unwrap_err()),
+                    text(SyncClient::for_session(&address, "alts_token").unwrap_err()),
+                ];
+                assert!(shown.iter().all(|text| !text.contains(secret)), "{shown:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_ask_for_a_wait_that_never_ends() {
+        let stub = Stub::start(|_, _| {
+            ("429 Too Many Requests\r\nretry-after: 18446744073709551615".to_owned(), "{}".to_owned())
+        })
+        .await;
+        let err = account::prelogin(&stub.url(), "alice").await.unwrap_err();
+        let AccountError::RateLimited { retry_after } = err else { panic!("{err:?}") };
+        assert_eq!(retry_after, Duration::from_secs(3600));
     }
 
     #[test]

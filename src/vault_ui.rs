@@ -869,6 +869,11 @@ fn drain_sync(ui: &App, gate: &Gate) {
                 }
                 SyncEvent::ItemsChanged(ids) => slot.reload.extend(ids),
                 SyncEvent::VaultPending => vault_pending = true,
+                SyncEvent::SignedOut => {
+                    let why = "Signed out, sign in again".to_owned();
+                    slot.last_error = Some((why.clone(), now_ms()));
+                    slot.status = Some(SyncStatus::Error(why));
+                }
             }
         }
         // A callback holding the vault right now: the ids wait for the next tick.

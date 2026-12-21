@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 use altor_shell_core::secret_key::{SecretKey, SecretKeyError};
 use altor_shell_core::store::{RawRow, Store, VaultRow, db_path};
 use altor_shell_core::vault::{
-    ACCOUNT_SECRET_ID, AccountSecret, CredentialChange, Host, Item, ItemData, KdfParams, UnlockedVault, Vault,
+    AccountSecret, CredentialChange, Host, Item, ItemData, KdfParams, UnlockedVault, Vault,
     VaultError, auth_key, derive_kek_v2, open_vault_row_v2, verify_vault_row,
 };
 use tempfile::TempDir;
-use zeroize::Zeroizing;
 
 const PW: &str = "correct horse battery staple";
 
@@ -625,29 +624,19 @@ fn a_server_cannot_alter_what_an_account_vault_says_about_its_keys() {
 // ---------------------------------------------------------------------------------------------
 // The account item
 
+/// As the first builds with accounts wrote it.
 fn account_secret(sk: &SecretKey) -> AccountSecret {
-    AccountSecret {
-        server_url: "https://sync.example.net".into(),
-        login: "lan".into(),
-        secret_key: sk.display(),
-        sk_id: sk.id().to_owned(),
-        pending_secret_key: Some(new_sk().display()),
-        kit_saved: true,
-    }
+    serde_json::from_value(serde_json::json!({
+        "server_url": "https://sync.example.net", "login": "lan", "secret_key": *sk.display(), "sk_id": sk.id(),
+        "kit_saved": true
+    }))
+    .unwrap()
 }
 
 #[test]
-fn the_account_item_reads_back_with_its_secret_keys() {
-    let (db, sk) = (Db::new(), new_sk());
-    let secret = account_secret(&sk);
-    let item = Item { id: ACCOUNT_SECRET_ID.into(), data: ItemData::AccountSecret(secret.clone()) };
-    account_vault(&db, PW, &sk).put(item.clone()).unwrap();
-    assert_eq!(db.unlock(PW, &sk).unwrap().get(ACCOUNT_SECRET_ID).unwrap(), Some(&item));
-
-    let mut json = serde_json::to_value(&secret).unwrap();
-    let fields = json.as_object_mut().unwrap();
-    fields.remove("pending_secret_key").unwrap();
-    fields.remove("kit_saved").unwrap();
-    let read: AccountSecret = serde_json::from_value(json).unwrap();
-    assert_eq!(read, AccountSecret { pending_secret_key: None::<Zeroizing<String>>, kit_saved: false, ..secret });
+fn an_account_item_that_still_says_whether_the_kit_was_saved_is_read() {
+    let sk = new_sk();
+    let read = account_secret(&sk);
+    assert_eq!((read.login.as_str(), &read.secret_key, read.sk_id.as_str()), ("lan", &sk.display(), sk.id()));
+    assert!(serde_json::to_value(&read).unwrap().get("kit_saved").is_none(), "it concerns one device only");
 }
