@@ -87,6 +87,8 @@ pub enum VaultError {
     WrongSecretKey,
     /// Not possible on an account vault, whose credentials change together with the server's.
     AccountVault,
+    /// A new password with nothing in it but spaces.
+    EmptyPassword,
     /// The vault row was replaced after the change was prepared; nothing was written.
     Stale,
     /// A remembered key that does not belong to this vault.
@@ -118,6 +120,7 @@ impl fmt::Display for VaultError {
             VaultError::SecretKeyRequired => f.write_str("this vault needs the Secret Key of its account"),
             VaultError::WrongSecretKey => f.write_str("this Secret Key does not belong to this vault"),
             VaultError::AccountVault => f.write_str("the password of an account vault is changed through its account"),
+            VaultError::EmptyPassword => f.write_str("the new password is empty"),
             VaultError::Stale => f.write_str("the vault changed in the meantime"),
             VaultError::WrongKey => f.write_str("the remembered key does not unlock this vault"),
             VaultError::BadKdfParams => f.write_str("vault key derivation parameters are invalid"),
