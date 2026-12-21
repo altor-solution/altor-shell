@@ -1037,20 +1037,14 @@ pub(crate) async fn build_from_server(
 /// free `<target>.bak.<n>` too: SQLite would replay it into the new database.
 pub(crate) fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
     let backup = backup_path(target);
-    let numbered = |n: u32| {
-        let mut name = backup.as_os_str().to_owned();
-        name.push(format!(".{n}"));
-        PathBuf::from(name)
-    };
-    let free = || (1..).map(numbered).find(|path| !db_files_exist(path)).expect("some number is free");
     if !target.exists() {
         if db_files_exist(target) {
-            move_db(target, &free())?;
+            move_db(target, &free_numbered(&backup).1)?;
         }
         return std::fs::rename(temp, target).map_err(SyncError::Io);
     }
     if db_files_exist(&backup) {
-        move_db(&backup, &free())?;
+        move_db(&backup, &free_numbered(&backup).1)?;
     }
     move_db(target, &backup)?;
     if let Err(e) = std::fs::rename(temp, target) {
@@ -1060,21 +1054,34 @@ pub(crate) fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
     Ok(())
 }
 
+/// The lowest `n` for which no file of a database is at `<backup>.<n>`, and that path.
+pub(crate) fn free_numbered(backup: &Path) -> (u32, PathBuf) {
+    let numbered = |n: u32| {
+        let mut name = backup.as_os_str().to_owned();
+        name.push(format!(".{n}"));
+        (n, PathBuf::from(name))
+    };
+    (1..).map(numbered).find(|(_, path)| !db_files_exist(path)).expect("some number is free")
+}
+
+/// What SQLite adds to the name of a database for the files that belong to it, the database itself first.
+pub(crate) const DB_FILE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
 /// Whether any file of a database at `path` is there. One that cannot be looked at counts as there.
-fn db_files_exist(path: &Path) -> bool {
-    ["", "-wal", "-shm"].iter().any(|suffix| {
+pub(crate) fn db_files_exist(path: &Path) -> bool {
+    DB_FILE_SUFFIXES.iter().any(|suffix| {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         PathBuf::from(name).try_exists().unwrap_or(true)
     })
 }
 
-/// Moves a closed database together with any WAL / shared-memory file it left. Either all of
+/// Moves a closed database together with any WAL, shared-memory or journal file it left. Either all of
 /// it moves or nothing does: a WAL left behind would be replayed into whatever database is
 /// renamed onto `from` next.
-fn move_db(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn move_db(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in DB_FILE_SUFFIXES {
         let (mut src, mut dst) = (from.as_os_str().to_owned(), to.as_os_str().to_owned());
         src.push(suffix);
         dst.push(suffix);
