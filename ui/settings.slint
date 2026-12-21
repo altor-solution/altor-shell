@@ -8,7 +8,7 @@ import { Nav } from "vault.slint";
 import { BackupBridge, BackupSection } from "backup.slint";
 import { AccountState, AuthBridge, AuthCallout, AuthError } from "auth-parts.slint";
 import { AuthNote } from "auth-account.slint";
-import { AccountUi, AccountReveal, DevicesState } from "account-settings.slint";
+import { AccountUi, AccountReveal, DevicesState, TwoStep } from "account-settings.slint";
 
 // A terminal theme the settings page offers: its name, its background (the swatch) and text colour, and the colours
 // its sample draws a prompt, a path, a script and a comment in.
@@ -704,6 +704,36 @@ component AccountPage inherits VerticalLayout {
     }
     if root.connected: SetSection {
         step: 4;
+        title: "Sign-in";
+        SetRow {
+            label: "Change master password";
+            tip: "Needs a connection";
+            Btn { label: "Change…"; enabled: !root.offline; clicked => { AccountUi.change-password(); } }
+        }
+        SetRow {
+            rule: true;
+            label: "Change Secret Key";
+            tip: "A new key for future sign-ins";
+            Btn { label: "Change…"; enabled: !root.offline; clicked => { AccountUi.change-secret-key(); } }
+        }
+        SetRow {
+            property <TwoStep> state: AccountUi.two-step;
+            rule: true;
+            label: "Two-step verification";
+            tip: root.offline ? "Needs a connection" : self.state == TwoStep.on ? "Authenticator app · on"
+                : self.state == TwoStep.off ? "Off. Turn it on to also need a code from an authenticator app at sign-in."
+                : self.state == TwoStep.checking ? "Checking…" : "Couldn't check whether it's on";
+            Btn {
+                label: AccountUi.two-step == TwoStep.on ? "Turn off…" : "Set up…";
+                enabled: !root.offline && AccountUi.two-step != TwoStep.checking;
+                clicked => {
+                    if AccountUi.two-step == TwoStep.on { AccountUi.turn-off-two-step(); } else { AccountUi.set-up-two-step(); }
+                }
+            }
+        }
+    }
+    if root.connected: SetSection {
+        step: 5;
         title: "Session";
         SetRow {
             label: "Sign out";

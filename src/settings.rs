@@ -18,7 +18,7 @@ use crate::overlay;
 use crate::term_view::Look;
 use crate::text_raster::Fonts;
 use crate::vault_ui::{self, VaultCell};
-use crate::{App, MenuRow, Ov, Prefs, Shared, ThemeChip, Tone, VaultUi, app_mode, apply_theme};
+use crate::{App, MenuRow, Ov, Prefs, Shared, ThemeChip, Tone, VaultUi, account, account_settings, app_mode, apply_theme};
 
 /// Id of the font list in the shared select.
 const FONT_SELECT: &str = "font";
@@ -380,7 +380,11 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
     p.on_change_password({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade() {
+            let Some(ui) = weak.upgrade() else { return };
+            // The server of an account has to take the new password too.
+            if vault_ui::store().is_some_and(|store| account::vault_account(&store).is_some()) {
+                account_settings::open_change_password(&ui);
+            } else {
                 vault_ui::open_change_password(&ui);
             }
         }

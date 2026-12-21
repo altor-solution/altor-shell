@@ -791,10 +791,10 @@ fn check_queued(gate: &Gate) {
 
 /// Shows the prompt that waits, unless the vault is locked or another dialog is open; then it goes on waiting.
 fn show_prompt(ui: &App, gate: &Gate) {
-    if ui.get_locked() || gate.vault.try_borrow().is_ok_and(|v| v.is_none()) || !ui.global::<Ov>().get_modal().is_empty() {
+    if ui.get_locked() || gate.vault.try_borrow().map_or(true, |v| v.is_none()) || !ui.global::<Ov>().get_modal().is_empty() {
         return;
     }
-    if let Some(prompt) = gate.prompt.take() {
+    if let Some(prompt) = gate.prompt.take().filter(|p| *p == Prompt::FinishSetup || change_queued(gate)) { // a change made here may be stored by now
         auth_ui::show_prompt(ui, prompt);
     }
 }
@@ -1298,6 +1298,9 @@ pub(crate) fn account_session() -> Option<AccountSession> {
     let (store, vault, session) = (gate.store.borrow(), gate.vault.try_borrow().ok()?, gate.session.borrow());
     account::session_of(store.as_ref()?, vault.as_ref()?, gate.secrets.as_ref(), session.as_ref())
 }
+
+/// The session of the last sign-in while the app runs, for work that looks up any other off the UI thread.
+pub(crate) fn held_session() -> account::HeldSession { gate().and_then(|g| g.session.borrow().clone()) }
 
 /// Signs this device out, while the vault and its Secret Keys stay. Edits wait for the next sign-in.
 pub(crate) fn sign_out(ui: &App) {

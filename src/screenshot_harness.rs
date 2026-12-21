@@ -51,7 +51,10 @@
 //!   settings-signed-out-key, settings-account-loading and settings-account-failed (its devices on their way, or not
 //!   to be had), settings-account-revoke (the question first), settings-account-revoking; over it, the master password
 //!   asked for: account-reveal, account-reveal-wrong, account-reveal-kit, account-reveal-device; and then account-key,
-//!   account-add-device; account-sign-out;
+//!   account-add-device; account-sign-out; settings-account-two-step (two-step verification off); changing how to sign
+//!   in: change-password-account, -wrong, -mismatch, -busy, -offline and -unsure (the answer was lost); change-key,
+//!   -busy, -done (the new key) and -unsure; two-step-on, two-step-scan, two-step-scan-wrong, two-step-off and
+//!   two-step-off-wrong;
 //! - setting an account up, first run: auth-setup (the form empty), auth-setup-link, auth-setup-code (a code alone, its
 //!   server and login typed), auth-setup-busy, auth-setup-finishing, auth-setup-offline, auth-setup-invalid,
 //!   auth-setup-kept (refused with an earlier setup's vault in place), auth-kit
@@ -105,7 +108,7 @@ use crate::device_secrets::DeviceSecrets;
 use crate::tabs::{Active, GroupId, ROW_DROP, ROW_TERM, Signin, Status, TabId, TabView};
 use crate::vault_ui::KeyStore;
 use crate::{
-    AccountDevice, AccountReveal, AccountState, AccountUi, App, AuthBridge, DevicesState, AuthMode, AuthStatus, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge, HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay, ssh_session, BackupStatus, RestoreMode,
+    AccountDevice, AccountReveal, AccountState, AccountUi, App, AuthBridge, DevicesState, AuthMode, AuthStatus, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge, HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay, ssh_session, BackupStatus, RestoreMode, TwoStep,
 };
 
 /// Master password of the demo vault.
@@ -735,11 +738,48 @@ fn account_settings(ui: &App, state: AccountState) {
         device("3", "iPhone", "iOS · last seen 9 days ago · 192.0.2.58"),
     ])));
     a.set_devices_state(DevicesState::Shown);
+    a.set_two_step(if page() == "settings-account-two-step" || page().starts_with("two-step-on") { TwoStep::Off } else { TwoStep::On });
     if state == AccountState::SignedOut {
         p.set_sync_on(false);
         p.set_sync_label("Signed out".into());
         p.set_sync_status("Signed out · your changes sync after you sign in again".into());
         p.set_sync_tone(crate::Tone::Warn);
+    }
+}
+
+/// A dialog of Settings → Account → Sign-in, opened as the page opens it and put in the state `page` names.
+fn sign_in_dialog(ui: &App, page: &str) {
+    use crate::account::{SignInError, TwoStepWork, change_failure, two_step_error};
+    use altor_shell_core::account::AccountError;
+    let a = ui.global::<AccountUi>();
+    match page {
+        p if p.starts_with("change-password") => a.invoke_change_password(),
+        p if p.starts_with("change-key") => a.invoke_change_secret_key(),
+        p if p.starts_with("two-step-off") => a.invoke_turn_off_two_step(),
+        _ => a.invoke_set_up_two_step(),
+    }
+    if page.starts_with("two-step-scan") {
+        const KEY: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        let uri = format!("otpauth://totp/Altor%20Shell:alex?secret={KEY}&issuer=Altor%20Shell&algorithm=SHA1&digits=6&period=30");
+        a.set_qr(slint::Image::from_rgb8(crate::account_kit::qr_image(&uri)));
+        a.set_two_step_key(crate::account_settings::in_fours(KEY).as_str().into());
+    }
+    let lost = || SignInError::Refused(AccountError::Unconfirmed);
+    if page.ends_with("-busy") {
+        a.set_change_status(AuthStatus { busy: true, error: "".into() });
+    } else if page.ends_with("-unsure") {
+        a.set_change_status(refused(&change_failure(&lost(), page.starts_with("change-key")).text));
+        a.set_change_unsure(true);
+    } else if page.ends_with("-mismatch") {
+        a.set_change_status(refused("The two passwords don't match."));
+    } else if page.ends_with("-offline") {
+        ui.global::<Prefs>().set_sync_label("Offline".into());
+    } else if page == "change-key-done" {
+        a.set_secret_key(ACCOUNT_KEY.into());
+    } else if page == "change-password-account-wrong" {
+        a.set_change_status(refused("That password doesn't open this account."));
+    } else if page.ends_with("-wrong") {
+        a.set_change_status(refused(&two_step_error(&SignInError::Refused(AccountError::InvalidTotp), TwoStepWork::Confirm)));
     }
 }
 
@@ -1579,6 +1619,13 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
                 a.set_qr(slint::Image::from_rgb8(crate::account_kit::qr_image(&link)));
                 overlay::show_modal(ui, crate::account_settings::ADD_DEVICE_MODAL);
             });
+        }
+        "settings-account-two-step" => account_settings(ui, AccountState::SignedIn),
+        "change-password-account" | "change-password-account-wrong" | "change-password-account-mismatch" | "change-password-account-busy"
+        | "change-password-account-offline" | "change-password-account-unsure" | "change-key" | "change-key-busy" | "change-key-done"
+        | "change-key-unsure" | "two-step-on" | "two-step-scan" | "two-step-scan-wrong" | "two-step-off" | "two-step-off-wrong" => {
+            account_settings(ui, AccountState::SignedIn);
+            later(ui, DIALOG_AFTER, |ui| sign_in_dialog(ui, &page()));
         }
         "settings-signed-out-key" => {
             account_settings(ui, AccountState::SignedOut);
