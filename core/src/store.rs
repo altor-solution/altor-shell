@@ -473,7 +473,7 @@ impl Store {
     }
 
     /// Equal numbers: no clone of this handle applied a row from the sync server in between.
-    pub(crate) fn remote_changes(&self) -> u64 {
+    pub fn remote_changes(&self) -> u64 {
         self.remote_changes.load(Ordering::SeqCst)
     }
 
@@ -482,6 +482,15 @@ impl Store {
         let conn = self.conn();
         let path = conn.path().filter(|p| !p.is_empty());
         Ok(path.map(PathBuf::from).ok_or_else(|| rusqlite::Error::InvalidPath(PathBuf::new()))?)
+    }
+
+    /// Brings what the log beside the closed database at `path` still holds into the database itself.
+    pub(crate) fn merge_log(path: &Path) -> StoreResult<()> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(1000))?;
+        // The log is only looked at once something is read.
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))?;
+        Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?)
     }
 
     /// Writes a complete copy of the database, as it is now, to `path`, which must not exist yet. Works while the

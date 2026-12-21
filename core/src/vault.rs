@@ -871,6 +871,14 @@ impl UnlockedVault {
         rows.iter().filter(|row| !held(row)).map(|row| row.id.clone()).collect()
     }
 
+    /// Re-reads the items whose stored row is not the one this vault holds, and returns their ids. Whoever applied rows
+    /// may have been cut off before it could name them; [`Store::remote_changes`] tells when there is reason to look.
+    pub fn reload_outdated(&mut self) -> Result<Vec<String>, VaultError> {
+        let ids = self.outdated(&self.store.rows()?);
+        self.reload(&ids)?;
+        Ok(ids)
+    }
+
     /// Registers the callback run after every local write (`None` removes it).
     pub fn set_change_listener(&mut self, listener: Option<ChangeListener>) {
         self.on_change = listener;

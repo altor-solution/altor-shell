@@ -683,7 +683,7 @@ mod tests {
             for (status, body) in [("404 Not Found", ""), ("200 OK", doc)] {
                 let (first, second) = (TempDir::new(), TempDir::new());
                 let vault = |dir: &TempDir| Vault::create(altor_shell_core::store::Store::open(&dir.db()).unwrap(), PW, cheap()).unwrap();
-                let app = Launched::over(&first, Default::default());
+                let app = Launched::over(&first, crate::device_secrets::tests::MemDeviceSecrets::default());
                 let (shared, store) = (shared(&app.vault), Store::new(Settings::default(), None, app.vault.clone()));
                 let _follow_os = install(&app.ui, &shared, store.clone());
                 *app.vault.borrow_mut() = Some(vault(&first));

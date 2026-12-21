@@ -531,8 +531,7 @@ fn write_plan(
 
 /// Reads again what sync or another program changed in the database behind the open vault.
 fn take_in_changes(vault: &mut UnlockedVault) -> Result<(), BackupError> {
-    let outdated = vault.outdated(&vault.store.rows().map_err(VaultError::Store)?);
-    Ok(vault.reload(&outdated)?)
+    Ok(vault.reload_outdated().map(drop)?)
 }
 
 impl Rows {

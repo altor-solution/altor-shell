@@ -56,6 +56,7 @@ const TOAST_LIFETIME: Duration = Duration::from_millis(2800);
 const TOAST_LIFETIME_ACTION: Duration = Duration::from_millis(5000);
 /// How long a copied Secret Key stays on the clipboard.
 const SECRET_ON_CLIPBOARD: Duration = Duration::from_secs(60);
+const CLIPBOARD_RETRY: Duration = Duration::from_secs(2);
 /// Slide-out time of a leaving toast, matching the UI's leave animation.
 const TOAST_LEAVE: Duration = Duration::from_millis(200);
 /// Fade-out time of a closed menu, matching the UI's leave animation: its child menu stays drawn until then.
@@ -485,17 +486,41 @@ pub fn copy_secret(text: &str, done: &str) {
     toast(done, None);
 }
 
-/// Clears the secret copied last from the clipboard, unless something else was copied since. Also run when the app
-/// quits: nothing would clear it after that.
-pub fn clear_copied_secret() {
-    let Some(copied) = COPIED_SECRET.with(|c| c.borrow_mut().take()) else { return };
-    if let Ok(mut clipboard) = arboard::Clipboard::new()
-        && clipboard.get_text().map(Zeroizing::new).is_ok_and(|held| held == copied)
-    {
-        let _ = clipboard.clear();
+/// Clears the secret copied last from the clipboard, unless something else was copied since; tried again later while
+/// another program holds the clipboard.
+fn clear_copied_secret() {
+    if !copied_secret_gone() {
+        CLEAR_SECRET.with(|t| t.start(TimerMode::SingleShot, CLIPBOARD_RETRY, clear_copied_secret));
     }
 }
 
+/// The app quits: nothing would clear a copied secret after that.
+pub fn clear_copied_secret_at_exit() {
+    for _ in 0..10 {
+        if copied_secret_gone() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Takes the copied secret off the clipboard; `false` when the clipboard could not be read or cleared now.
+fn copied_secret_gone() -> bool {
+    COPIED_SECRET.with(|copied| {
+        let mut copied = copied.borrow_mut();
+        let Some(secret) = copied.as_ref() else { return true };
+        let gone = arboard::Clipboard::new().and_then(|mut clipboard| match clipboard.get_text().map(Zeroizing::new) {
+            Ok(held) if held == *secret => clipboard.clear(),
+            // Something else was copied since, perhaps not even a text.
+            Ok(_) | Err(arboard::Error::ContentNotAvailable) => Ok(()),
+            Err(e) => Err(e),
+        });
+        if gone.is_ok() {
+            *copied = None;
+        }
+        gone.is_ok()
+    })
+}
 fn push_toast(text: &str, action: Option<(&str, Box<dyn Fn()>)>, error: bool) {
     let id = NEXT_TOAST.with(|n| n.replace(n.get() + 1));
     let label = match action {

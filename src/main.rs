@@ -288,7 +288,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let result = ui.run();
     // What sync still has to send goes out before the process ends.
     vault_ui::shutdown();
-    overlay::clear_copied_secret();
+    overlay::clear_copied_secret_at_exit();
     result
 }
 

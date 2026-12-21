@@ -1967,6 +1967,31 @@ mod accounts {
         Member::join(&server.url(), "alice", PW, &sk).await.unwrap();
     }
 
+    /// Something in between can send a request twice: the first one is taken and the second refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_setup_code_is_not_trusted_while_the_server_cannot_tell_whose_account_it_is() {
+        for (answer, may_be_taken) in [("500 Internal Server Error", true), ("429 Too Many Requests", false)] {
+            let stub = Stub::start(move |line, _| {
+                if line.contains("/v1/info") {
+                    accounts_info()
+                } else if line.contains("/register") {
+                    reply("401 Unauthorized", serde_json::json!({ "error": "invalid_setup_code" }))
+                } else {
+                    reply(answer, serde_json::json!({}))
+                }
+            })
+            .await;
+            let dir = TempDir::new().unwrap();
+            let mut vault = local_vault(&dir);
+            let link = SetupLink { server: stub.url(), login: "alice".into(), code: Zeroizing::new("CODE".into()) };
+            let err = register(&stub.url(), &link, &open_store(&dir), &mut vault, PW, &device(), keep).await.unwrap_err();
+            let expected = if may_be_taken { matches!(err, AccountError::AttachPending) } else { matches!(err, AccountError::RateLimited { .. }) };
+            assert!(expected, "{answer}: {err:?}");
+            assert_eq!(vault.pending_account().unwrap().is_some(), may_be_taken, "{answer}");
+            assert_eq!(vault.accounts_sent().unwrap().len(), 1, "{answer}: the key is kept");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_setup_whose_secret_key_cannot_be_saved_leaves_the_vault_opening_as_before() {
         let server = AccountServer::start().await;

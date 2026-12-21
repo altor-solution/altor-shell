@@ -247,7 +247,8 @@ fn show(ui: &App, server: &str, login: &str, key: SecretKey) {
 // ---------------------------------------------------------------------------------------------
 // Devices
 
-fn forget_devices(ui: &App) {
+/// The list belongs to a session that is over, or to a vault that is locked.
+pub(crate) fn forget_devices(ui: &App) {
     next(&DEVICES);
     let a = ui.global::<AccountUi>();
     a.set_devices(ModelRc::default());
@@ -288,12 +289,14 @@ fn load_devices(ui: &App) {
         match result {
             Ok(mut devices) => {
                 devices.sort_by_key(|d| (!d.current, std::cmp::Reverse(d.last_seen_at)));
+                // One being revoked is still busy: this list may come from before the server's answer.
+                let revoking: Vec<_> = a.get_devices().iter().filter(|d| d.revoking).map(|d| d.id).collect();
                 let rows = devices.iter().map(|d| AccountDevice {
                     id: d.id.as_str().into(),
                     name: d.name.as_str().into(),
                     detail: device_detail(d).into(),
                     current: d.current,
-                    revoking: false,
+                    revoking: revoking.iter().any(|id| *id == d.id),
                 });
                 a.set_devices(ModelRc::new(VecModel::from_iter(rows)));
                 a.set_devices_state(DevicesState::Shown);
@@ -342,7 +345,9 @@ fn revoke(ui: &App, id: &str, name: &str) {
             return;
         }
         match result {
-            Ok(()) => {
+            // Not found: it is signed out already.
+            Ok(()) | Err(SignInError::Refused(AccountError::Sync(SyncError::Http { status: 404, .. }))) => {
+                set_revoking(&ui, &id, false);
                 overlay::toast(&format!("{name} is signed out"), None);
                 load_devices(&ui);
             }
@@ -606,12 +611,12 @@ fn ask_to_sign_out(ui: &App) {
     });
 }
 
-/// Signs this device out. That works without the server too; it is told when it can be reached.
+/// Signs this device out. That works without the server too, which is told once; the user hears when it was not.
 fn sign_out(ui: &App) {
     let session = vault_ui::account_session();
-    vault_ui::sign_out(ui);
-    forget_devices(ui);
-    overlay::toast("Signed out on this device", None);
+    if vault_ui::sign_out(ui) {
+        overlay::toast("Signed out on this device", None);
+    }
     let Some(session) = session else { return };
     let job = async move { core_account::logout(&session).await.map_err(SignInError::Refused) };
     vault_ui::run_job(job, |result| {
@@ -624,10 +629,11 @@ fn sign_out(ui: &App) {
 #[cfg(all(test, windows))]
 mod tests {
     use altor_shell_core::account::META_ACCOUNT;
-    use altor_shell_core::vault::Vault;
+    use altor_shell_core::store::RawRow;
+    use altor_shell_core::vault::{ItemData, Vault};
 
     use super::*;
-    use crate::account::tests::{PW, Server, account_vault, first_device, second_device};
+    use crate::account::tests::{PW, Server, account_vault, first_device, host, second_device};
     use crate::auth_ui::tests::{Launched, on_ui_thread};
     use crate::device_secrets::tests::MemDeviceSecrets;
     use crate::device_secrets::account_label;
@@ -644,7 +650,11 @@ mod tests {
 
     /// The open vault of `alice`, signed in to a server that cannot be reached.
     fn signed_in(dir: &TempDir) -> (Launched, std::sync::Arc<dyn DeviceSecrets>, String, SecretKey) {
-        let (key, secrets) = (SecretKey::generate().unwrap(), MemDeviceSecrets::default());
+        signed_in_with(dir, MemDeviceSecrets::default())
+    }
+
+    fn signed_in_with(dir: &TempDir, secrets: impl DeviceSecrets + 'static) -> (Launched, std::sync::Arc<dyn DeviceSecrets>, String, SecretKey) {
+        let key = SecretKey::generate().unwrap();
         let label = account_label("alice", UNREACHABLE).unwrap();
         account_vault(&dir.db(), &key).set_meta(META_ACCOUNT, &label).unwrap();
         secrets.add_secret_key(&label, &key).unwrap();
@@ -678,6 +688,92 @@ mod tests {
             assert!(app.is_open());
             assert_eq!(app.ui.global::<AuthBridge>().get_account_state(), AccountState::SignedOut, "and it stays signed out");
         });
+    }
+
+    /// A keychain that does not remove anything.
+    #[derive(Default)]
+    struct KeepsAll(MemDeviceSecrets);
+
+    impl DeviceSecrets for KeepsAll {
+        fn read(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>, String> {
+            self.0.read(service, account)
+        }
+        fn write(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+            self.0.write(service, account, value)
+        }
+        fn remove(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("keychain unavailable".into())
+        }
+    }
+
+    #[test]
+    fn a_device_that_signed_out_stays_signed_out_although_the_keychain_kept_the_session() {
+        on_ui_thread(|| {
+            let dir = TempDir::new();
+            let (app, _, label, _) = signed_in_with(&dir, KeepsAll::default());
+            let state = |app: &Launched| app.ui.global::<AuthBridge>().get_account_state();
+            let open_again = |app: &Launched| {
+                app.ui.invoke_lock_vault();
+                assert_eq!(app.unlock_account(PW, None), "");
+            };
+            app.ui.global::<AccountUi>().invoke_sign_out();
+            app.ui.global::<Ov>().invoke_modal_accept();
+            assert_eq!(state(&app), AccountState::SignedOut);
+            open_again(&app);
+            assert_eq!(state(&app), AccountState::SignedOut);
+
+            // Until the user signs in again.
+            vault_ui::session_started(&app.ui, label, Zeroizing::new("a-new-session".into()));
+            assert_eq!(state(&app), AccountState::SignedIn);
+            open_again(&app);
+            assert_eq!(state(&app), AccountState::SignedIn);
+        });
+    }
+
+    #[test]
+    fn an_edit_from_another_device_survives_sync_being_cut_off_and_the_next_edit_here() {
+        type Stop = fn(&App);
+        let stops: [Stop; 3] = [sign_out, vault_ui::restart_sync, vault_ui::stop_sync];
+        for stop in stops {
+            for late in [false, true] {
+                on_ui_thread(move || {
+                    let (dir, elsewhere) = (TempDir::new(), TempDir::new());
+                    let (app, _, _, _) = signed_in(&dir);
+                    let web = host("web");
+                    app.vault.borrow_mut().as_mut().unwrap().put(web.clone()).unwrap();
+                    let (store, key) = vault_ui::open_handle().unwrap();
+
+                    // The other device moves the host to another address.
+                    store.snapshot_to(&elsewhere.db()).unwrap();
+                    let theirs = Store::open(&elsewhere.db()).unwrap();
+                    let mut vault = Vault::unlock_with_key(theirs.clone(), &key).unwrap();
+                    let mut moved = web.clone();
+                    let ItemData::Host(h) = &mut moved.data else { unreachable!() };
+                    h.address = "10.0.0.9".into();
+                    vault.put(moved).unwrap();
+                    let row = RawRow { rev: 7, dirty: false, ..theirs.row(&web.id).unwrap().unwrap() };
+
+                    // A pull writes it, and is cut off before it says so; or a write already under way lands afterwards.
+                    if !late {
+                        store.apply_remote(&row).unwrap();
+                    }
+                    stop(&app.ui);
+                    if late {
+                        store.apply_remote(&row).unwrap();
+                        wait_for(&app, Duration::from_millis(600));
+                    }
+
+                    // Here the host gets another name.
+                    let mut renamed = app.vault.borrow().as_ref().unwrap().get(&web.id).unwrap().unwrap().clone();
+                    let ItemData::Host(h) = &mut renamed.data else { unreachable!() };
+                    h.label = "renamed".into();
+                    app.vault.borrow_mut().as_mut().unwrap().put(renamed).unwrap();
+                    let kept = Vault::unlock_with_key(store, &key).unwrap();
+                    let ItemData::Host(h) = &kept.get(&web.id).unwrap().unwrap().data else { unreachable!() };
+                    assert_eq!((h.label.as_str(), h.address.as_str()), ("renamed", "10.0.0.9"));
+                });
+            }
+        }
     }
 
     #[test]
