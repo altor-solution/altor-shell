@@ -28,6 +28,11 @@ forwarding, sync — with different trade-offs:
 - **Port forwarding** — local, remote and dynamic (SOCKS) rules per host.
 - **Sync** — optional, end-to-end encrypted: the server only ever sees ciphertext. Run it yourself with
   [`altor-server`](docs/server-setup.md).
+- **Accounts** — on a server in [accounts mode](docs/server-setup.md#accounts-mode) you sign in with a master
+  password and a Secret Key that never leaves your devices: Emergency Kit (PDF with QR code), device list with
+  remote sign-out, optional two-step verification.
+- **Backup** — export the vault to one encrypted `.altorbackup` file with its own password; restore it by merging
+  or replacing. A replaced vault is always kept next to the new one.
 - **Look** — dark, light or system theme, terminal colour themes, bundled JetBrains Mono and
   Geist Mono or any installed monospace font.
 
