@@ -584,11 +584,14 @@ component AccountDevices inherits SetSection {
     in property <bool> offline;
     // Not the end of `offline`: that comes with every new try, before the server has answered.
     property <bool> synced: Prefs.sync-label == "Synced";
+    // Sync gave up, so it never gets to synced: a list never asked for is asked for now, and says so when that fails too.
+    property <bool> sync-failed: Prefs.sync-label == "Error";
     step: 2;
     title: "Devices";
     hint: "Revoking signs a device out at once. It can't wipe data already on that device; if it's lost, also change your master password and Secret Key.";
     init => { if !root.offline { AccountUi.load-devices(); } }
     changed synced => { if root.synced && AccountUi.devices-state != DevicesState.shown { AccountUi.load-devices(); } }
+    changed sync-failed => { if root.sync-failed && AccountUi.devices-state == DevicesState.loading { AccountUi.load-devices(); } }
     if root.offline: SetRow {
         label: "Devices need a connection";
         tip: "Reconnect to see your devices and revoke one.";

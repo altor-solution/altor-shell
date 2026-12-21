@@ -668,6 +668,26 @@ mod tests {
     }
 
     #[test]
+    fn a_page_opened_offline_offers_to_retry_the_devices_when_sync_then_fails() {
+        on_ui_thread(|| {
+            let dir = TempDir::new();
+            let (app, ..) = signed_in(&dir);
+            let (p, a) = (app.ui.global::<Prefs>(), app.ui.global::<AccountUi>());
+            app.wait(|ui| ui.global::<Prefs>().get_sync_label() == "Offline");
+            p.set_section(6);
+            app.ui.set_settings_shown(true);
+            // The page asks for the devices itself, which it only does in a window that is drawn.
+            app.ui.show().unwrap();
+            wait_for(&app, Duration::from_millis(300));
+            assert_eq!(a.get_devices_state(), DevicesState::Loading);
+
+            p.set_sync_label("Error".into());
+            app.wait(|ui| ui.global::<AccountUi>().get_devices_state() == DevicesState::Failed);
+            app.ui.hide().unwrap();
+        });
+    }
+
+    #[test]
     fn signing_out_without_a_connection_keeps_the_vault_open_and_openable_with_the_password_alone() {
         on_ui_thread(|| {
             let dir = TempDir::new();
