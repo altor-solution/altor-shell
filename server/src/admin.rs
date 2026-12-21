@@ -12,7 +12,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_governor::governor::GovernorConfigBuilder;
@@ -52,6 +52,7 @@ pub fn build_admin_app_with_maintenance(state: AdminState) -> (Router, Arc<dyn F
         .route("/admin/v1/accounts/{id}", get(get_account).patch(patch_account).delete(delete_account_route))
         .route("/admin/v1/accounts/{id}/setup-code", post(new_setup_code))
         .route("/admin/v1/accounts/{id}/reset", post(reset_account_route))
+        .route("/admin/v1/accounts/{id}/totp", delete(totp_off_route))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin));
     // Outermost, so token guessing is limited too. Keyed like the public limit: an IPv6
     // client rotating through its /64 shares one budget.
@@ -370,6 +371,19 @@ async fn delete_account_route(State(state): State<AdminState>, Path(id): Path<St
             (StatusCode::ACCEPTED, Json(body)).into_response()
         }
         Ok(None) => not_found(),
+        Err(resp) => resp,
+    }
+}
+
+async fn totp_off_route(State(state): State<AdminState>, Path(id): Path<String>) -> Response {
+    let control = state.control.clone();
+    let account_id = id.clone();
+    match blocking(move || control.totp_off_by_id(&account_id)).await {
+        Ok(true) => {
+            tracing::info!("admin turned off two-step verification for account {id}");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => not_found(),
         Err(resp) => resp,
     }
 }

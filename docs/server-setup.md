@@ -320,7 +320,11 @@ published or public address. Requests need `Authorization: Bearer <admin token>`
 `GET /admin/v1/accounts?login=<login>` (find an account's id, e.g. after a create whose reply was
 lost and whose retry got `409 login_taken`),
 `GET|PATCH|DELETE /admin/v1/accounts/{id}` (`PATCH {"status":"active"|"disabled"}`),
-`POST /admin/v1/accounts/{id}/setup-code`, `POST /admin/v1/accounts/{id}/reset`.
+`POST /admin/v1/accounts/{id}/setup-code`, `POST /admin/v1/accounts/{id}/reset`,
+`DELETE /admin/v1/accounts/{id}/totp` (turn TOTP off for a user who lost the authenticator:
+`204`, also when it was already off; `404` for an unknown id). Turning TOTP off does not open the
+vault — signing in still needs the password and Secret Key — but it removes a factor, so verify
+the person's identity before you do it. The account's sessions stay as they are.
 
 ### Accounts mode with Docker Compose
 
