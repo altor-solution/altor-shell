@@ -1,0 +1,746 @@
+import { Theme, Ease } from "theme.slint";
+import { Icon, Icons, IconButton } from "primitives.slint";
+import { Sw, Avatar } from "controls.slint";
+import { Ov } from "state.slint";
+
+// The three ways a device holds its vault; one tab each on the lock screen.
+export enum AuthMode { local, self-hosted, cloud }
+// What a tab shows: unlock the vault this device holds, set one up, or restore one from a backup file.
+// Reserved for the account integration: `setup-code`.
+export enum AuthView { unlock, setup, restore }
+// The Self-hosted address check under the URL field.
+export enum ProbeKind { idle, checking, ok, bad }
+// Busy / error state of a view whose work runs in Rust.
+export struct AuthStatus { busy: bool, error: string }
+
+// State of the lock screen beyond the vault gate itself (`VaultUi`): written by src/auth_ui.rs, read by `AuthScreen`.
+// Reserved for the account integration: `cloud-setup-code(...)`, `kit-*`, `needs-new-password`.
+export global AuthBridge {
+    // A vault exists on this device (false = first run).
+    in property <bool> device-has-vault;
+    // The mode holding this device's vault.
+    in property <AuthMode> device-mode;
+    // Identity card of the unlock view.
+    in property <string> device-title;
+    in property <string> device-sub;
+    // "6 hosts, 3 keys": what switching to another mode would leave behind.
+    in property <string> device-counts;
+    // Cloud unlock: "Secret Key found on this device".
+    in property <bool> secret-key-found;
+    // The tab shown.
+    in-out property <AuthMode> mode;
+    // The view each tab shows.
+    in-out property <AuthView> local-view;
+    in-out property <AuthView> self-view;
+    in-out property <AuthView> cloud-view;
+    // The two-step code step over the Cloud tab.
+    in-out property <bool> totp-open;
+    in-out property <string> totp-email;
+    in-out property <AuthStatus> cloud-status;
+    in-out property <AuthStatus> totp-status;
+    in-out property <AuthStatus> cloud-unlock-status;
+    in-out property <AuthStatus> restore-status;
+    // The Self-hosted address check.
+    in property <ProbeKind> probe;
+    in property <string> probe-text;
+    // File picked in the Local restore view ("" = none).
+    in property <string> restore-file-name;
+    // Account server of the Cloud sign-in.
+    in-out property <string> cloud-server: "https://api-shell.altor.dev";
+    // What "Paste add-device link" fills in.
+    in-out property <string> cloud-fill-email;
+    in-out property <string> cloud-fill-sk;
+    // Bumped by Rust a moment after a tab or view slid in: the view shown then puts the focus in its first field.
+    in property <int> focus-tick;
+    // The vault opened: the screen fades out and grows a little before it is removed.
+    in property <bool> leaving;
+
+    callback refresh-device();
+    // mode, master password, remember on this device.
+    callback unlock(AuthMode, string, bool);
+    // password, confirm, remember.
+    callback create-local(string, string, bool);
+    // url, token, master password of the vault on the server, remember.
+    callback connect-token(string, string, string, bool);
+    callback probe-server(string);
+    // email, master password, Secret Key, account server, remember.
+    callback cloud-sign-in(string, string, string, string, bool);
+    callback cloud-totp(string);
+    callback paste-add-device-link();
+    callback use-recovery-code();
+    callback pick-restore-file();
+    // backup password, use it as the master password, master password, remember.
+    callback restore-local(string, bool, string, bool);
+    // The switch warning's "export a backup first".
+    callback export-first();
+    // A fixed link id ("self-hosting-guide", "sign-up") opened in the browser.
+    callback open-link(string);
+    // A tab or view slid in: Rust bumps `focus-tick` once the slide has settled.
+    callback slid();
+    pure callback format-secret-key(string) -> string;
+    // Strength of a new master password: 0 empty, 1 weak … 4 strong.
+    pure callback password-score(string) -> int;
+    // The digits of a typed or pasted two-step code (at most 6), and the digit at an index of such a string ("" past
+    // its end).
+    pure callback code-digits(string) -> string;
+    pure callback code-digit(string, int) -> string;
+}
+
+// Each mode's colour, the tint of its tiles, the ring round its card and its soft glow.
+export global AuthLook {
+    pure public function c(m: AuthMode) -> color {
+        return m == AuthMode.local ? Theme.auth-local : m == AuthMode.self-hosted ? Theme.auth-self : Theme.auth-cloud;
+    }
+    pure public function tint(m: AuthMode) -> color {
+        return m == AuthMode.local ? Theme.auth-local-tint : m == AuthMode.self-hosted ? Theme.auth-self-tint : Theme.auth-cloud-tint;
+    }
+    pure public function ring(m: AuthMode) -> color {
+        return m == AuthMode.local ? Theme.auth-local-ring : m == AuthMode.self-hosted ? Theme.auth-self-ring : Theme.auth-cloud-ring;
+    }
+    pure public function glow(m: AuthMode) -> color {
+        return m == AuthMode.local ? Theme.auth-local-glow : m == AuthMode.self-hosted ? Theme.auth-self-glow : Theme.auth-cloud-glow;
+    }
+    pure public function icon(m: AuthMode) -> image {
+        return m == AuthMode.local ? Icons.monitor : m == AuthMode.self-hosted ? Icons.server : Icons.cloud;
+    }
+    // A vault exists on this device and lives in `m`: that tab opens on its unlock view.
+    pure public function holds(m: AuthMode) -> bool {
+        return AuthBridge.device-has-vault && AuthBridge.device-mode == m;
+    }
+    pure public function name(m: AuthMode) -> string {
+        return m == AuthMode.local ? "Local" : m == AuthMode.self-hosted ? "Self-hosted" : "Altor Cloud";
+    }
+}
+
+// Which input of the screen holds the focus. A still capture (screenshot harness) draws that input focused whether or
+// not the OS has the window active, as the boards draw their focused field.
+export global AuthFocus {
+    in-out property <int> next: 1;
+    in-out property <int> owner;
+}
+
+// Boxes inside the panes sit on whole pixels, as the browser lays them out; while a pane slides or a view comes in,
+// the browser moves them as one layer at fractional offsets, so they follow the motion unsnapped (`loose`).
+export global AuthSnap {
+    in-out property <bool> loose;
+    // How far a box at `y` moves to land on a whole pixel.
+    pure public function dy(y: length) -> length {
+        return self.loose ? 0px : round(y / 1px) * 1px - y;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Parts of a view. Text sits in the line box the boards' CSS gives it (font size x 1.45 unless noted), glyphs centred
+// in it; boxes that paint an edge sit on whole pixels, as the browser snaps them.
+
+// A clickable accent text (`.lnk`), with an optional icon before or after it; underlined on hover or keyboard focus.
+export component AuthLink inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <length> icon-size: 12px;
+    in property <bool> icon-after;
+    in property <length> font-size: 12.5px;
+    in property <color> ink: Theme.accent;
+    callback clicked;
+    width: row.preferred-width;
+    height: root.font-size * 1.45;
+    accessible-role: button;
+    accessible-label: root.text;
+    row := HorizontalLayout {
+        spacing: 4px;
+        if !root.icon-after && root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; width: root.icon-size; height: root.icon-size; tint: root.ink; }
+        }
+        label := Text {
+            text: root.text;
+            color: root.ink;
+            font-size: root.font-size;
+            vertical-alignment: center;
+        }
+        if root.icon-after && root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; width: root.icon-size; height: root.icon-size; tint: root.ink; }
+        }
+    }
+    if fs.has-focus || ta.has-hover: Rectangle {
+        x: label.x;
+        y: (root.height + root.font-size) / 2 - 1px;
+        width: label.width;
+        height: 1px;
+        background: root.ink;
+    }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A field's label row (`.lbl`): 13 px 600, an optional dim note after it and an optional link at its right end.
+export component AuthLabel inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> note;
+    in property <string> link;
+    in property <image> link-icon;
+    callback link-clicked;
+    height: 18.84px;
+    spacing: 8px;
+    Text { text: root.text; color: Theme.text-body; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+    if root.note != "": Text { text: root.note; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+    Rectangle { horizontal-stretch: 1; }
+    if root.link != "": AuthLink {
+        text: root.link;
+        icon: root.link-icon;
+        font-size: 12px;
+        clicked => { root.link-clicked(); }
+    }
+}
+
+// A text input (`.inp`, 34 px): soft fill, a 1 px edge with a stronger bottom stroke that turns into a 2 px accent
+// line while focused. `lead`: a muted glyph inside its left end. A password gets an eye button; `mark` 1 / 2 shows a
+// green tick or a red cross at the right end instead.
+component AuthInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <bool> password;
+    in property <bool> revealable: true;
+    in property <bool> mono;
+    in property <length> font-size: 14px;
+    in property <length> letter-spacing;
+    in property <image> lead;
+    in property <int> mark;
+    in property <bool> invalid;
+    in property <bool> enabled: true;
+    in property <string> accessible-name;
+    callback edited(string);
+    callback accepted();
+    public function focus-input() {
+        input.focus();
+        AuthFocus.owner = root.id;
+    }
+    property <int> id;
+    init => { root.id = AuthFocus.next; AuthFocus.next += 1; }
+    property <bool> has-focus: input.has-focus;
+    changed has-focus => { if root.has-focus { AuthFocus.owner = root.id; } }
+    // Only while the lock screen holds the keys: a dialog opened over it (export) takes them, and the field under its
+    // scrim shows unfocused.
+    out property <bool> focused: (Theme.still ? AuthFocus.owner == root.id : input.has-focus) && Ov.modal == "";
+    property <bool> shown;
+    property <bool> trail: (root.password && root.revealable) || root.mark != 0;
+    // Text starts after the 1 px edge and 11 px of padding (32 with a lead glyph); 36 px are kept for an end button.
+    property <length> pad-left: root.lead.width > 0 ? 33px : 12px;
+    property <length> pad-right: root.trail || root.password ? 37px : 12px;
+    property <length> caret-x;
+    height: 34px;
+    box := Rectangle {
+        y: AuthSnap.dy(root.absolute-position.y);
+        height: root.height;
+        border-radius: Theme.radius-input;
+        background: root.focused ? Theme.input-focus : ta.has-hover && root.enabled ? Theme.input-hover : Theme.input;
+        animate background { duration: Theme.d-hover; easing: Ease.css; }
+        border-width: 1px;
+        border-color: root.invalid ? Theme.danger-tint-border : Theme.input-border;
+        opacity: root.enabled ? 1.0 : 0.45;
+        // The bottom stroke over the edge, curving up the corners: what lies inside the box but outside the same shape
+        // raised by 1 px, kept to the bottom two rows (the side edges keep their colour up the corners). Accent while
+        // focused, red while refused.
+        Rectangle {
+            border-radius: Theme.radius-input;
+            clip: true;
+            Rectangle {
+                y: parent.height - 2px;
+                height: 2px;
+                clip: true;
+                Rectangle {
+                    x: -20px;
+                    y: -21px - (root.height - 2px);
+                    width: parent.width + 40px;
+                    height: root.height + 40px;
+                    border-radius: Theme.radius-input + 20px;
+                    border-width: 20px;
+                    border-color: root.invalid ? Theme.danger : root.focused ? Theme.accent : Theme.input-stroke-line;
+                    animate border-color { duration: Theme.d-hover; easing: Ease.css; }
+                }
+            }
+        }
+        // While focused, a second accent line inside the edge, curving up the corners as the inner edge does: what lies
+        // inside the edge but outside the same shape raised by 1 px.
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: Theme.radius-input - 1px;
+            clip: true;
+            Rectangle {
+                x: -20px;
+                y: -21px;
+                width: parent.width + 40px;
+                height: parent.height + 40px;
+                border-radius: parent.border-radius + 20px;
+                border-width: 20px;
+                border-color: root.focused ? Theme.accent : transparent;
+                animate border-color { duration: Theme.d-hover; easing: Ease.css; }
+            }
+        }
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: MouseCursor.text;
+            clicked => { input.focus(); }
+        }
+        // The glyph sits 2 px under the middle, where the boards' inline icon lands, in the board's muted (its lock
+        // screen's `.lead` rule colours this glyph as well as the sub-line).
+        if root.lead.width > 0: Icon { x: 10px; y: (parent.height - self.height) / 2 + 2px; source: root.lead; width: 14px; height: 14px; tint: Theme.muted; }
+        input := TextInput {
+            x: root.pad-left;
+            width: parent.width - root.pad-left - root.pad-right;
+            height: parent.height;
+            vertical-alignment: center;
+            single-line: true;
+            enabled: root.enabled;
+            input-type: root.password && !root.shown ? InputType.password : InputType.text;
+            color: Theme.text;
+            font-size: root.font-size;
+            font-family: root.mono ? Theme.mono : Theme.sans;
+            letter-spacing: root.letter-spacing;
+            selection-background-color: Theme.selection;
+            // A still capture shows the caret steady (drawn below), as the boards draw it.
+            text-cursor-width: Theme.still ? 0px : 1px;
+            accessible-label: root.accessible-name;
+            cursor-position-changed(p) => { root.caret-x = p.x; }
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(); }
+        }
+        if input.text == "": Text {
+            x: root.pad-left;
+            width: parent.width - root.pad-left - root.pad-right;
+            height: parent.height;
+            text: root.placeholder;
+            color: Theme.faint;
+            font-size: root.font-size;
+            font-family: root.mono ? Theme.mono : Theme.sans;
+            letter-spacing: root.letter-spacing;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if Theme.still && root.focused: Rectangle {
+            x: root.pad-left + root.caret-x;
+            // The browser's caret: 19 px for 14 px text, 15 px for 13 px mono.
+            y: root.mono ? 10px : 7px;
+            width: 1px;
+            height: root.mono ? 15px : 19px;
+            background: Theme.text;
+        }
+        if root.password && root.revealable: IconButton {
+            x: parent.width - self.width - 3px;
+            y: 3px;
+            size: 28px;
+            icon-size: 15px;
+            // 6.5 px in on the board, which the browser paints at 6 and Slint at 7.
+            icon-y: 6px;
+            icon: root.shown ? Icons.eye-off : Icons.eye;
+            tint: Theme.muted;
+            clicked => { root.shown = !root.shown; }
+        }
+        if root.mark != 0: Icon {
+            x: parent.width - 3px - 14px - self.width / 2;
+            y: (parent.height - self.height) / 2;
+            width: 15px;
+            height: 15px;
+            source: root.mark == 1 ? Icons.check : Icons.close;
+            tint: root.mark == 1 ? Theme.ok : Theme.danger;
+        }
+    }
+}
+
+// The labelled field (`.fld`): label row, the input, and an optional faint line under it.
+export component AuthField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> note;
+    in property <string> link;
+    in property <image> link-icon;
+    in property <string> hint;
+    in-out property <string> text <=> box.text;
+    in property <string> placeholder;
+    in property <bool> password;
+    in property <bool> revealable: true;
+    in property <bool> mono;
+    in property <length> font-size: 14px;
+    in property <length> letter-spacing;
+    in property <image> lead;
+    in property <int> mark;
+    in property <bool> invalid;
+    in property <bool> enabled: true;
+    callback edited(string);
+    callback accepted();
+    callback link-clicked;
+    public function focus-input() {
+        box.focus-input();
+    }
+    spacing: 7px;
+    AuthLabel {
+        text: root.label;
+        note: root.note;
+        link: root.link;
+        link-icon: root.link-icon;
+        link-clicked => { root.link-clicked(); }
+    }
+    box := AuthInput {
+        placeholder: root.placeholder;
+        password: root.password;
+        revealable: root.revealable;
+        mono: root.mono;
+        font-size: root.font-size;
+        letter-spacing: root.letter-spacing;
+        lead: root.lead;
+        mark: root.mark;
+        invalid: root.invalid;
+        enabled: root.enabled;
+        accessible-name: root.label;
+        edited(t) => { root.edited(t); }
+        accepted => { root.accepted(); }
+    }
+    @children
+    if root.hint != "": Text { height: 17.39px; text: root.hint; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+}
+
+// A switch with its label (`.remrow`): pressing the label flips it too.
+export component AuthToggle inherits Rectangle {
+    in-out property <bool> on;
+    in property <string> text;
+    in property <bool> enabled: true;
+    height: 20px;
+    Rectangle {
+        y: AuthSnap.dy(root.absolute-position.y);
+        height: 20px;
+        Sw {
+            x: 0px;
+            y: 0px;
+            on <=> root.on;
+            enabled: root.enabled;
+        }
+        Text {
+            x: 50px;
+            height: 20px;
+            text: root.text;
+            color: Theme.text-secondary;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+        TouchArea {
+            x: 50px;
+            enabled: root.enabled;
+            clicked => { root.on = !root.on; }
+        }
+    }
+}
+
+// A callout (`.callout`): warn (amber) or info (neutral), an icon and the text.
+export component AuthCallout inherits Rectangle {
+    in property <bool> info;
+    in property <image> icon: root.info ? Icons.info : Icons.triangle-alert;
+    preferred-height: body.preferred-height;
+    min-height: body.preferred-height;
+    plate := Rectangle {
+        y: AuthSnap.dy(root.absolute-position.y);
+        height: AuthSnap.loose ? root.height : round((root.absolute-position.y + root.height) / 1px) * 1px - round(root.absolute-position.y / 1px) * 1px;
+        border-radius: 7px;
+        background: root.info ? Theme.card : Theme.warn-tint;
+        border-width: 1px;
+        border-color: root.info ? Theme.line : Theme.callout-warn-ring;
+    }
+    body := HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        // The text sits a pixel higher in its 18.75 px lines than centring puts it.
+        padding-top: 10px;
+        padding-bottom: 12px;
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            padding-top: 2px;
+            alignment: start;
+            Icon { source: root.icon; width: 15px; height: 15px; tint: root.info ? Theme.text-secondary : Theme.callout-warn-text; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            @children
+        }
+    }
+}
+
+// The error line of a view (`.ferr`).
+export component AuthError inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> centred;
+    height: 18.13px;
+    spacing: 8px;
+    alignment: root.centred ? center : start;
+    VerticalLayout {
+        alignment: center;
+        Icon { source: Icons.triangle-alert; width: 14px; height: 14px; tint: Theme.danger; }
+    }
+    Text { text: root.text; color: Theme.danger; font-size: 12.5px; vertical-alignment: center; }
+}
+
+// The big primary button of a view (`.btn-pri.big`): 38 px, the mode's colour. Busy: the refresh glyph turning
+// before the label, faded, and it takes no presses.
+export component AuthButton inherits Rectangle {
+    in property <string> label;
+    in property <color> fill: Theme.btn-primary;
+    in property <bool> busy;
+    callback clicked;
+    property <bool> down: ta.pressed && !root.busy;
+    property <color> ink: root.down ? Theme.btn-on-primary-pressed : Theme.btn-on-primary;
+    property <bool> ring;
+    height: 38px;
+    accessible-role: button;
+    accessible-label: root.label;
+    face := Rectangle {
+        y: AuthSnap.dy(root.absolute-position.y);
+        height: root.height;
+        border-radius: Theme.radius-btn;
+        background: root.fill;
+        animate background { duration: Theme.d-hover; easing: Ease.css; }
+        border-width: 1px;
+        border-color: Theme.btn-primary-border;
+        opacity: root.busy ? 0.38 : 1.0;
+        animate opacity { duration: Theme.d-press; easing: Ease.css; }
+        // The darker bottom edge, curving up the corners (inside the box, outside the same shape raised by 1 px, in the
+        // bottom two rows).
+        Rectangle {
+            clip: true;
+            border-radius: parent.border-radius;
+            Rectangle {
+                y: parent.height - 2px;
+                height: 2px;
+                clip: true;
+                Rectangle {
+                    x: -20px;
+                    y: -21px - (root.height - 2px);
+                    width: parent.width + 40px;
+                    height: root.height + 40px;
+                    border-radius: Theme.radius-btn + 20px;
+                    border-width: 20px;
+                    border-color: Theme.btn-primary-edge;
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 7px;
+            if root.busy: Rectangle {
+                width: 14px;
+                Icon {
+                    y: (parent.height - self.height) / 2;
+                    width: 14px;
+                    height: 14px;
+                    source: Icons.retry;
+                    tint: root.ink;
+                    transform-rotation: Theme.reduced-motion || Theme.still ? 0deg : mod(Theme.clock / 1ms, 800) * 0.45deg;
+                }
+            }
+            Text {
+                text: root.label;
+                color: root.ink;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+                animate color { duration: Theme.d-hover; easing: Ease.css; }
+            }
+        }
+        if fs.has-focus && root.ring: Rectangle {
+            x: -3px;
+            y: -3px;
+            width: parent.width + 6px;
+            height: parent.height + 6px;
+            border-radius: Theme.radius-btn + 3px;
+            border-width: 2px;
+            border-color: Theme.focus-stroke;
+        }
+    }
+    fs := FocusScope {
+        enabled: !root.busy;
+        focus-on-click: false;
+        focus-gained(reason) => { root.ring = reason == FocusReason.tab-navigation; }
+        focus-lost(reason) => { root.ring = false; }
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: root.busy ? default : pointer;
+        clicked => { if !root.busy { root.clicked(); } }
+    }
+}
+
+// The strength meter under a new master password: four 3 px bars filled in the score's colour.
+export component AuthMeter inherits Rectangle {
+    in property <int> score;
+    property <color> ink: root.score == 1 ? Theme.danger : root.score == 2 ? Theme.warn : root.score == 3 ? Theme.accent : Theme.ok;
+    property <length> bar: (root.width - 12px) / 4;
+    height: 3px;
+    for i in 4: Rectangle {
+        x: round(i * (root.bar + 4px) / 1px) * 1px;
+        width: round((i * (root.bar + 4px) + root.bar) / 1px) * 1px - self.x;
+        y: AuthSnap.dy(root.absolute-position.y);
+        height: 3px;
+        border-radius: 2px;
+        property <color> fill: i < root.score ? root.ink : Theme.card-border;
+        animate fill { duration: Theme.d-drawer; easing: Ease.css; }
+        background: self.fill;
+    }
+}
+
+// The row of links under a view's button (`.alinks`): 12.5 px muted text, items spread to both ends.
+export component AuthLinks inherits HorizontalLayout {
+    height: 18.13px;
+    spacing: 12px;
+}
+
+// A "Back" style link: muted, the back arrow before it.
+export component AuthBack inherits AuthLink {
+    icon: Icons.arrow-left;
+    icon-size: 13px;
+    ink: Theme.muted;
+}
+
+// One view of a tab (`.sv`): its rows 15 px apart. It comes in fading up 4 px; `error` turning non-empty shakes it.
+export component AuthViewBody inherits Rectangle {
+    in property <string> error;
+    property <float> enter;
+    animate enter { duration: Theme.d-sidebar; easing: Ease.out; }
+    property <bool> entering: true;
+    init => {
+        root.enter = 1;
+        AuthSnap.loose = true;
+    }
+    Timer {
+        interval: max(1ms, Theme.d-sidebar);
+        running: root.entering;
+        triggered => {
+            root.entering = false;
+            AuthSnap.loose = false;
+        }
+    }
+    property <bool> shaking;
+    property <bool> restart;
+    property <float> shake: root.shaking ? 1 : 0;
+    animate shake { duration: root.shaking ? Theme.d-shake : 0ms; easing: Ease.css; }
+    // The shake's offset: 0, -6, 6, -6, 6, 0 px at 0, 20 … 100 %.
+    property <length> dx: !root.shaking ? 0px
+        : root.shake < 0.2 ? -30px * root.shake
+        : root.shake < 0.4 ? -6px + 60px * (root.shake - 0.2)
+        : root.shake < 0.6 ? 6px - 60px * (root.shake - 0.4)
+        : root.shake < 0.8 ? -6px + 60px * (root.shake - 0.6)
+        : 6px - 30px * (root.shake - 0.8);
+    changed error => {
+        if root.error != "" && Theme.d-shake > 0ms {
+            root.shaking = false;
+            root.restart = true;
+        }
+    }
+    Timer {
+        interval: 1ms;
+        running: root.restart;
+        triggered => {
+            root.restart = false;
+            root.shaking = true;
+        }
+    }
+    Timer {
+        interval: max(1ms, Theme.d-shake);
+        running: root.shaking;
+        triggered => { root.shaking = false; }
+    }
+    height: lay.preferred-height;
+    opacity: root.enter;
+    lay := VerticalLayout {
+        x: root.dx;
+        y: 4px * (1 - root.enter);
+        width: root.width;
+        height: self.preferred-height;
+        spacing: 15px;
+        @children
+    }
+}
+
+// The identity card of an unlock view (`.idcard`): the vault's tile, its name and kind, and the "Locked" chip.
+export component AuthIdCard inherits Rectangle {
+    in property <AuthMode> mode;
+    height: 64px;
+    Rectangle {
+        y: AuthSnap.dy(root.absolute-position.y);
+        border-radius: 10px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        if root.mode != AuthMode.cloud: Avatar {
+            x: 15px;
+            y: 13px;
+            size: 38px;
+            radius: 9px;
+            icon: AuthLook.icon(root.mode);
+            icon-size: 18px;
+            fill: root.mode == AuthMode.local ? Theme.ok-tint : Theme.violet-tint;
+            ink: root.mode == AuthMode.local ? Theme.ok : Theme.violet;
+        }
+        if root.mode == AuthMode.cloud: Avatar {
+            x: 15px;
+            y: 13px;
+            size: 38px;
+            radius: 19px;
+            monogram: AuthBridge.device-title.to-uppercase();
+            font-size: 15px;
+            fill: Theme.accent-tint;
+            ink: Theme.accent;
+        }
+        Text {
+            x: 65px;
+            y: 13.15px;
+            width: parent.width - 65px - 90px;
+            height: 20.3px;
+            text: AuthBridge.device-title;
+            color: Theme.text;
+            font-size: root.mode == AuthMode.self-hosted ? 13px : 14px;
+            font-family: root.mode == AuthMode.self-hosted ? Theme.mono : Theme.sans;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            x: 65px;
+            y: 33.45px;
+            height: 17.39px;
+            text: AuthBridge.device-sub;
+            color: Theme.muted;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        // The "Locked" chip, on whole pixels at the right end.
+        Rectangle {
+            // As wide as the boards set it (7 + dot 6 + 5 + text + 7).
+            width: 60px;
+            x: parent.width - self.width - 15px;
+            y: 22px;
+            height: 20px;
+            border-radius: Theme.radius-kbd;
+            background: Theme.ok-tint;
+            Rectangle { x: 7px; y: 7px; width: 6px; height: 6px; border-radius: 3px; background: Theme.ok; }
+            locked := Text { x: 18px; height: 20px; text: "Locked"; color: Theme.ok; font-size: 11px; font-weight: 600; vertical-alignment: center; }
+        }
+    }
+}
