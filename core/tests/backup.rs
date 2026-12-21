@@ -478,7 +478,7 @@ fn the_password_opens_the_file_however_the_keyboard_composed_it() {
 // Merge
 
 fn already(n: usize) -> Counts {
-    Counts { in_file: n, new: 0, already: n, copies: 0 }
+    Counts { in_file: n, already: n, ..Counts::default() }
 }
 
 #[test]
@@ -701,8 +701,9 @@ fn replace_leaves_exactly_the_backup_and_keeps_the_previous_content_aside() {
     }
 
     let bak = to.bak();
-    let done = backup::replace_all(&mut to.vault, payload, &bak).unwrap();
-    assert_eq!(done, Done { added: full().len(), copies: 0, already: 0 });
+    let replaced = backup::replace_all(&mut to.vault, payload, &bak).unwrap();
+    assert_eq!(replaced.done, Done { added: full().len(), copies: 0, already: 0 });
+    assert_eq!(replaced.previous.as_deref(), Some(bak.as_path()));
 
     let want = Device::new(&full()).items();
     assert_eq!(to.items(), want);
@@ -890,4 +891,399 @@ async fn a_restore_reaches_the_other_devices() {
     sync(&mut a, &cfg).await;
     sync(&mut b, &cfg).await;
     assert_eq!(b.items(), only.items());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replace: the backup file it leaves
+
+#[test]
+fn a_failed_replace_leaves_the_earlier_backup_as_it_was() {
+    let mut device = Device::new(&full());
+    let bak = device.bak();
+    // From here on the first content exists in the backup file only.
+    backup::replace_all(&mut device.vault, Device::new(&other_content()).payload(), &bak).unwrap();
+    let kept = std::fs::read(&bak).unwrap();
+    let (payload, _) = backup::open_vault_file(&bak, VAULT_PW).unwrap();
+
+    let sql = rusqlite::Connection::open(device.db()).unwrap();
+    sql.execute_batch("CREATE TRIGGER broken BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'disk'); END;").unwrap();
+    assert!(backup::replace_all(&mut device.vault, payload, &bak).is_err());
+    assert_eq!(std::fs::read(&bak).unwrap(), kept);
+    let files = std::fs::read_dir(device.dir.path()).unwrap().count();
+    assert!(files <= 5, "only the database, its three companions and the backup are left, not {files} files");
+}
+
+#[test]
+fn replacing_again_with_the_same_backup_leaves_the_backup_file_alone() {
+    let payload = Device::new(&full()).payload();
+    let deleted = |mut device: Device| {
+        for item in full() {
+            device.vault.delete(&item.id).unwrap();
+        }
+        device
+    };
+    let clash = |device: &mut Device| add_unknown_item(device, "k-admin");
+    let mut unreadable = Device::new(&other_content());
+    clash(&mut unreadable);
+    let vaults = [
+        ("other items", Device::new(&other_content())),
+        ("the same items, deleted", deleted(Device::new(&full()))),
+        ("an id in use for another kind", Device::new(&[group("h-web", "not a host", None)])),
+        ("an id in use for an item of a newer app", unreadable),
+    ];
+    for (what, mut device) in vaults {
+        let bak = device.bak();
+        backup::replace_all(&mut device.vault, payload.clone(), &bak).unwrap();
+        assert_eq!(described(&device.vault), described(&Device::new(&full()).vault), "{what}");
+        let (kept, rows) = (std::fs::read(&bak).unwrap(), device.rows());
+        let again = backup::replace_all(&mut device.vault, payload.clone(), &bak).unwrap();
+        assert_eq!(again.previous, None);
+        assert_eq!(device.rows(), rows, "{what}");
+        assert!(std::fs::read(&bak).unwrap() == kept, "{what}: the backup file changed");
+    }
+}
+
+/// Windows refuses to replace a file another program has open.
+#[cfg(windows)]
+#[test]
+fn replace_changes_nothing_while_another_program_holds_the_backup_file() {
+    let mut device = Device::new(&other_content());
+    let bak = device.bak();
+    backup::replace_all(&mut device.vault, Device::new(&[host("h-1", "one", None, None)]).payload(), &bak).unwrap();
+    let (rows, kept) = (device.rows(), std::fs::read(&bak).unwrap());
+    let held = rusqlite::Connection::open(&bak).unwrap();
+    held.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert!(backup::replace_all(&mut device.vault, Device::new(&full()).payload(), &bak).is_err());
+    assert_eq!(device.rows(), rows);
+    assert_eq!(std::fs::read(&bak).unwrap(), kept);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Merge into a vault that syncs
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_never_undoes_what_another_device_changed_or_deleted_meanwhile() {
+    let server_dir = TempDir::new().unwrap();
+    let cfg = server(&server_dir).await;
+    let mut a = Device::new(&[]);
+    sync(&mut a, &cfg).await;
+    let dir = TempDir::new().unwrap();
+    bootstrap(&cfg, VAULT_PW, &db_path(dir.path())).await.unwrap();
+    let vault = Vault::unlock(Store::open(&db_path(dir.path())).unwrap(), VAULT_PW).unwrap();
+    let mut b = Device { vault, dir };
+
+    // One device backs up two hosts, then edits one and deletes the other; the second has seen none of it.
+    a.vault.put(host("h-1", "before", None, Some("k-1"))).unwrap();
+    a.vault.put(host("h-2", "deleted", None, None)).unwrap();
+    a.vault.put(key("k-1", "signing", 1)).unwrap();
+    let payload = a.payload();
+    a.vault.put(host("h-1", "after", None, Some("k-1"))).unwrap();
+    a.vault.delete("h-2").unwrap();
+    sync(&mut a, &cfg).await;
+    b.vault.set_clock(|| 4_000_000_000_000);
+    b.merge(&payload);
+    sync(&mut b, &cfg).await;
+    sync(&mut a, &cfg).await;
+
+    for device in [&a, &b] {
+        assert_eq!(device.data("h-1").map(|d| d.kind()), Some("host"));
+        assert_eq!(device.host_item("after").0, "h-1");
+        assert_eq!(device.data("h-2"), None);
+        // What was restored is there too, on its own, and still knows its key.
+        let restored = device.host("before");
+        assert!(matches!(device.data(restored.key_id.as_deref().unwrap()), Some(ItemData::Key(k)) if k.label == "signing"));
+    }
+}
+
+fn account_item() -> Item {
+    let account = AccountSecret {
+        server_url: "https://account.example".into(),
+        login: "alex".into(),
+        secret_key: Zeroizing::new("key".into()),
+        sk_id: "id".into(),
+        pending_secret_key: None,
+        kit_saved: true,
+    };
+    item(ACCOUNT_SECRET_ID, ItemData::AccountSecret(account))
+}
+
+#[test]
+fn any_sign_that_a_vault_syncs_or_did_gives_merged_items_new_ids() {
+    let payload = Device::new(&full()).payload();
+    let token = SyncConfig { url: "https://mine.example".into(), token: "mine".into() };
+    let mut with_token = Device::new(&[]);
+    settings::save_to_vault(&mut with_token.vault, &Settings { sync: Some(token), ..Settings::default() }).unwrap();
+    let pulled = Device::new(&[]);
+    Store::open(&pulled.db()).unwrap().set_last_pulled_rev(3).unwrap();
+    let pushed = Device::new(&[]);
+    let store = Store::open(&pushed.db()).unwrap();
+    assert!(store.clear_vault_dirty(store.vault_row().unwrap().unwrap().updated_at).unwrap());
+    for (what, mut to) in [
+        ("a sync server", with_token),
+        ("an account", Device::new(&[account_item()])),
+        ("a pull in the past", pulled),
+        ("a push in the past", pushed),
+    ] {
+        to.merge(&payload);
+        assert_eq!(described(&to.vault).intersection(&described(&Device::new(&full()).vault)).count(), full().len(), "{what}");
+        assert!(full().iter().all(|i| to.data(&i.id).is_none()), "{what}");
+        assert_eq!(to.merge(&payload), Done { added: 0, copies: 0, already: full().len() }, "{what}");
+    }
+}
+
+#[test]
+fn a_plan_made_before_the_vault_changed_is_refused() {
+    let payload = Device::new(&[known("theirs", "srv.example.com", 21), host("h-1", "from the file", None, None)]).payload();
+    type Change = fn(&mut Device);
+    let changes: [(&str, Change); 5] = [
+        ("put", |d| d.vault.put(known("mine", "srv.example.com", 20)).unwrap()),
+        ("delete", |d| d.vault.delete("h-0").unwrap()),
+        ("batch", |d| d.vault.apply_batch(&[], vec![host("h-1", "mine", None, None)]).unwrap()),
+        ("reload", |d| d.vault.reload(&["h-0".to_owned()]).unwrap()),
+        ("another vault", |d| *d = Device::new(&[host("h-0", "zero", None, None)])),
+    ];
+    for (what, change) in changes {
+        let mut to = Device::new(&[host("h-0", "zero", None, None)]);
+        let plan = backup::plan(&to.vault, &payload, Mode::Merge);
+        change(&mut to);
+        let rows = to.rows();
+        assert!(matches!(backup::apply(&mut to.vault, plan), Err(BackupError::Stale)), "{what}");
+        assert_eq!(to.rows(), rows, "{what}");
+    }
+}
+
+#[test]
+fn a_plan_made_before_sync_stored_a_change_is_refused_and_the_next_one_knows_it() {
+    let payload = Device::new(&[known("theirs", "srv.example.com", 21)]).payload();
+    let mut to = Device::new(&[host("h-0", "zero", None, None)]);
+    // Sync has a handle of its own, and the open vault has not heard of what it stored.
+    let store = Store::open(&to.db()).unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    store.snapshot_to(&db_path(elsewhere.path())).unwrap();
+    let mut other = Vault::unlock(Store::open(&db_path(elsewhere.path())).unwrap(), VAULT_PW).unwrap();
+    other.put(known("mine", "srv.example.com", 20)).unwrap();
+    let row = Store::open(&db_path(elsewhere.path())).unwrap().row("mine").unwrap().unwrap();
+
+    let plan = backup::plan(&to.vault, &payload, Mode::Merge);
+    store.apply_remote(&row).unwrap();
+    let rows = to.rows();
+    assert!(matches!(backup::apply(&mut to.vault, plan), Err(BackupError::Stale)));
+    assert_eq!(to.rows(), rows);
+    assert_eq!(to.merge(&payload), Done { added: 0, copies: 0, already: 1 });
+    assert_eq!(to.count("known_host"), 1);
+}
+
+#[test]
+fn a_push_to_the_server_does_not_make_a_plan_stale() {
+    let mut to = Device::new(&full());
+    let payload = Device::new(&[host("h-9", "nine", None, None)]).payload();
+    let plan = backup::plan(&to.vault, &payload, Mode::Merge);
+    let store = Store::open(&to.db()).unwrap();
+    for (rev, row) in (1..).zip(to.rows()) {
+        store.mark_synced(&row.id, rev, row.updated_at).unwrap();
+        // The next pull brings the pushed version back.
+        store.apply_remote(&RawRow { rev, dirty: false, ..row }).unwrap();
+    }
+    assert_eq!(backup::apply(&mut to.vault, plan).unwrap().added, 1);
+}
+// ---------------------------------------------------------------------------------------------
+// Forwards that start by themselves
+
+fn listening(id: &str, host: &str, kind: ForwardKind, bind: &str, port: u16) -> Item {
+    let mut item = forward(id, id, host, port);
+    if let ItemData::Forward(f) = &mut item.data {
+        f.kind = kind;
+        f.bind_addr = bind.into();
+    }
+    item
+}
+
+fn auto_started(device: &Device) -> Vec<String> {
+    let mut labels: Vec<_> = device
+        .vault
+        .items()
+        .filter_map(|i| match &i.data {
+            ItemData::Forward(f) if f.auto_start => Some(f.label.clone()),
+            _ => None,
+        })
+        .collect();
+    labels.sort();
+    labels
+}
+
+#[test]
+fn a_restored_forward_does_not_start_by_itself_where_another_already_listens() {
+    use ForwardKind::{Dynamic, Local, Remote};
+    let mine = |kind, bind| vec![host("h-staging", "staging", None, None), listening("mine", "h-staging", kind, bind, 5432)];
+    let theirs = |kind, bind| vec![host("h-prod", "prod", None, None), listening("theirs", "h-prod", kind, bind, 5432)];
+    let cases = [
+        ((Local, "127.0.0.1"), (Local, "127.0.0.1"), false),
+        ((Local, "127.0.0.1"), (Dynamic, "localhost"), false),
+        ((Local, "0.0.0.0"), (Local, "127.0.0.1"), false),
+        ((Local, "10.0.0.5"), (Local, "::"), false),
+        ((Local, "[::1]"), (Local, "LOCALHOST"), false),
+        ((Local, "::1"), (Local, "0:0:0:0:0:0:0:1"), false),
+        ((Local, "[0:0::1]"), (Dynamic, "::1"), false),
+        ((Local, "10.0.0.5"), (Local, "127.0.0.1"), true),
+        // A remote rule listens on its host, not here.
+        ((Remote, "127.0.0.1"), (Local, "127.0.0.1"), true),
+        ((Remote, "127.0.0.1"), (Remote, "127.0.0.1"), true),
+    ];
+    for ((my_kind, my_bind), (kind, bind), starts) in cases {
+        let mut to = Device::new(&mine(my_kind, my_bind));
+        let payload = Device::new(&theirs(kind, bind)).payload();
+        assert_eq!(to.merge(&payload).added, 2);
+        let want: &[&str] = if starts { &["mine", "theirs"] } else { &["mine"] };
+        assert_eq!(auto_started(&to), want, "{my_bind} / {bind}");
+        assert_eq!(to.merge(&payload), Done { added: 0, copies: 0, already: 2 }, "{my_bind} / {bind}");
+    }
+}
+
+#[test]
+fn of_two_forwards_in_one_backup_only_the_first_starts_on_the_shared_port() {
+    let from = Device::new(&[
+        host("h-prod", "prod", None, None),
+        host("h-staging", "staging", None, None),
+        listening("f-1", "h-prod", ForwardKind::Local, "127.0.0.1", 5432),
+        listening("f-2", "h-staging", ForwardKind::Local, "127.0.0.1", 5432),
+        listening("f-3", "h-staging", ForwardKind::Local, "127.0.0.1", 5433),
+    ]);
+    let mut to = Device::new(&[]);
+    assert_eq!(backup::plan(&to.vault, &from.payload(), Mode::Merge).auto_start_off, 1);
+    to.merge(&from.payload());
+    assert_eq!(auto_started(&to), ["f-1", "f-3"]);
+    assert_eq!(to.merge(&from.payload()), Done { added: 0, copies: 0, already: 5 });
+}
+
+#[test]
+fn an_address_written_another_way_is_the_same_forward() {
+    let with = |bind| Device::new(&[host("h-a", "a", None, None), listening("f", "h-a", ForwardKind::Local, bind, 5432)]);
+    let done = with("::1").merge(&with("0:0:0:0:0:0:0:1").payload());
+    assert_eq!(done, Done { added: 0, copies: 0, already: 2 });
+}
+
+#[test]
+fn restoring_a_deleted_forward_does_not_double_the_one_that_shared_its_port() {
+    let from = Device::new(&[
+        host("h-prod", "prod", None, None),
+        host("h-staging", "staging", None, None),
+        listening("f-1", "h-prod", ForwardKind::Local, "127.0.0.1", 5432),
+        listening("f-2", "h-staging", ForwardKind::Local, "127.0.0.1", 5432),
+    ]);
+    let mut to = Device::new(&[]);
+    to.merge(&from.payload());
+    to.vault.delete("f-1").unwrap();
+    assert_eq!(to.merge(&from.payload()), Done { added: 1, copies: 0, already: 3 });
+    assert_eq!(auto_started(&to), ["f-1"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Known hosts whose name is not known
+
+#[test]
+fn a_hashed_known_host_nobody_can_name_is_left_out_when_it_could_be_a_second_key() {
+    // Neither side holds the host, so nothing tells whether the two records name the same one.
+    let payload = Device::new(&[known("theirs", HASHED_B, 21)]).payload();
+    let mut to = Device::new(&[known("mine", HASHED_A, 20)]);
+    let rows = backup::plan(&to.vault, &payload, Mode::Merge).rows;
+    assert_eq!(rows.known_hosts, Counts { in_file: 1, skipped: 1, ..Counts::default() });
+    assert_eq!(to.merge(&payload).added, 0);
+    assert_eq!(to.count("known_host"), 1);
+    // A key of another type is a second key too: a host is trusted with any of its keys.
+    let mut other_type = known("theirs", HASHED_B, 21);
+    if let ItemData::KnownHost(k) = &mut other_type.data {
+        (k.key_type, k.algorithm) = ("ssh-rsa".into(), "ssh-rsa".into());
+    }
+    let rows = backup::plan(&to.vault, &Device::new(&[other_type]).payload(), Mode::Merge).rows;
+    assert_eq!(rows.known_hosts, Counts { in_file: 1, skipped: 1, ..Counts::default() });
+    // The same key again is no second key, and with nothing to clash with all of it is restored.
+    let same_key = Device::new(&[known("theirs", HASHED_B, 20)]).payload();
+    assert_eq!(to.merge(&same_key).added, 1);
+    let both = Device::new(&[known("n-1", HASHED_A, 20), known("n-2", HASHED_B, 21)]).payload();
+    let mut empty = Device::new(&[]);
+    assert_eq!(empty.merge(&both).added, 2);
+    assert_eq!(empty.merge(&both), Done { added: 0, copies: 0, already: 2 });
+}
+
+// ---------------------------------------------------------------------------------------------
+// New account vaults, reserved ids and odd references
+
+#[test]
+fn a_new_account_vault_takes_the_appearance_and_keeps_its_own_sync_settings() {
+    let mut from = Device::new(&full());
+    settings::save_to_vault(&mut from.vault, &Settings { app_theme: AppTheme::Light, ..Settings::default() }).unwrap();
+    let sync = Some(SyncConfig { url: "https://mine.example".into(), token: "mine".into() });
+    let mut to = Device::new(&[account_item()]);
+    settings::save_to_vault(&mut to.vault, &Settings { sync: sync.clone(), ..Settings::default() }).unwrap();
+    to.merge(&from.payload());
+    let want = Settings { app_theme: AppTheme::Light, sync, ..Settings::default() };
+    assert_eq!(settings::load_from_vault(&to.vault), Some(want));
+    assert_eq!(to.data(ACCOUNT_SECRET_ID), Some(account_item().data));
+
+    // A vault whose items were all deleted is not a new one.
+    let mut emptied = Device::new(&[host("h-9", "nine", None, None)]);
+    emptied.vault.delete("h-9").unwrap();
+    emptied.merge(&from.payload());
+    assert_eq!(settings::load_from_vault(&emptied.vault), None);
+}
+
+#[test]
+fn a_restored_item_never_takes_the_place_of_the_settings_or_the_account() {
+    for id in [settings::VAULT_ITEM_ID, ACCOUNT_SECRET_ID] {
+        let payload = Device::new(&[host(id, "odd", None, None), forward("f", "through it", id, 80)]).payload();
+        let mut merged = Device::new(&[]);
+        merged.merge(&payload);
+        let mut replaced = Device::new(&[]);
+        let bak = replaced.bak();
+        backup::replace_all(&mut replaced.vault, payload, &bak).unwrap();
+        for device in [&merged, &replaced] {
+            assert_eq!(device.data(id), None);
+            let (host_id, _) = device.host_item("odd");
+            assert!(matches!(device.data("f"), Some(ItemData::Forward(f)) if f.host_id == Some(host_id)));
+        }
+    }
+}
+
+#[test]
+fn groups_that_contain_each_other_are_restored_once() {
+    let looped = [group("a", "A", Some("b")), group("b", "B", Some("a")), host("h", "inside", Some("a"), None)];
+    let payload = Device::new(&looped).payload();
+    let mut to = Device::new(&[]);
+    assert_eq!(to.merge(&payload).added, 3);
+    assert_eq!(to.host("inside").group_id.as_deref(), Some("a"));
+    assert_eq!(to.merge(&payload), Done { added: 0, copies: 0, already: 3 });
+}
+
+#[test]
+fn a_reference_is_kept_to_an_item_of_a_newer_app_and_cleared_when_it_names_the_wrong_kind() {
+    let hosts = [
+        host("h-new", "newer key", None, Some("from-newer-app")),
+        host("h-odd", "group as key", Some("k-mine"), Some("g-mine")),
+    ];
+    let payload = Device::new(&hosts).payload();
+    let vault = || {
+        let mut device = Device::new(&[group("g-mine", "Mine", None), key("k-mine", "mine", 1)]);
+        add_unknown_item(&mut device, "from-newer-app");
+        device
+    };
+    let mut merged = vault();
+    merged.merge(&payload);
+    assert_eq!(merged.merge(&payload), Done { added: 0, copies: 0, already: 2 });
+    let mut replaced = vault();
+    let bak = replaced.bak();
+    backup::replace_all(&mut replaced.vault, payload, &bak).unwrap();
+    for device in [&merged, &replaced] {
+        assert_eq!(device.host("newer key").key_id.as_deref(), Some("from-newer-app"));
+        let odd = device.host("group as key");
+        assert_eq!((odd.key_id, odd.group_id), (None, None));
+    }
+}
+
+#[test]
+fn an_id_in_use_for_another_kind_does_not_lose_the_restored_item() {
+    let mut merged = Device::new(&[group("h-web", "Mine", None)]);
+    merged.merge(&Device::new(&full()).payload());
+    assert_eq!(merged.data("h-web").map(|d| d.kind()), Some("group"));
+    let (web, _) = merged.host_item("web");
+    assert!(matches!(merged.data("f-web"), Some(ItemData::Forward(f)) if f.host_id == Some(web)));
 }

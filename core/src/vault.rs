@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Version};
@@ -583,6 +584,7 @@ impl Item {
 // ---------------------------------------------------------------------------------------------
 // Vault
 
+#[derive(PartialEq)]
 enum SlotState {
     Live(Item),
     Tombstone,
@@ -769,6 +771,13 @@ pub struct UnlockedVault {
     pub(crate) slots: BTreeMap<String, Slot>,
     now_ms: fn() -> i64,
     on_change: Option<ChangeListener>,
+    /// Another number after every change, never used twice in this process, by any vault: equal means nothing changed.
+    pub(crate) version: u64,
+}
+
+fn next_version() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Called after every local write, e.g. to wake the sync engine.
@@ -820,6 +829,7 @@ impl UnlockedVault {
             slots,
             now_ms: now_unix_ms,
             on_change: None,
+            version: next_version(),
         })
     }
 
@@ -827,6 +837,7 @@ impl UnlockedVault {
     /// decrypted again.
     pub fn reload(&mut self, ids: &[String]) -> Result<(), VaultError> {
         for id in ids {
+            self.version = next_version();
             match self.store.row(id)? {
                 Some(row) => {
                     let slot = slot_from_row(&self.key, &row);
@@ -838,6 +849,16 @@ impl UnlockedVault {
             }
         }
         Ok(())
+    }
+
+    /// The items whose stored row, of all `rows`, is not the one this vault holds: sync and other programs write to the
+    /// database without telling it. A push alone makes no difference.
+    pub(crate) fn outdated(&self, rows: &[RawRow]) -> Vec<String> {
+        let held = |row: &RawRow| {
+            let slot = self.slots.get(&row.id).filter(|slot| slot.updated_at == row.updated_at);
+            slot.is_some_and(|slot| slot.state == slot_from_row(&self.key, row).state)
+        };
+        rows.iter().filter(|row| !held(row)).map(|row| row.id.clone()).collect()
     }
 
     /// Registers the callback run after every local write (`None` removes it).
@@ -928,6 +949,7 @@ impl UnlockedVault {
             dirty: true,
         };
         self.store.put_row(&row)?;
+        self.version = next_version();
         self.changed();
         Ok((rev, updated_at))
     }
@@ -975,6 +997,16 @@ impl UnlockedVault {
     /// Deletes `deletes` and writes `puts` as one change: all of it is stored, or nothing is. The change listener runs
     /// once, after the commit. Refused as a whole when one of the rows is unreadable, or a deleted item is not live.
     pub fn apply_batch(&mut self, deletes: &[String], puts: Vec<Item>) -> Result<(), VaultError> {
+        self.write_batch(deletes, puts, |vault, rows| Ok(vault.store.put_rows(rows)?))
+    }
+
+    /// [`UnlockedVault::apply_batch`] with `store` writing the rows.
+    pub(crate) fn write_batch<E: From<VaultError>>(
+        &mut self,
+        deletes: &[String],
+        puts: Vec<Item>,
+        store: impl FnOnce(&UnlockedVault, &[RawRow]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut rows = Vec::with_capacity(deletes.len() + puts.len());
         for id in deletes {
             let kind = self.get(id)?.ok_or_else(|| VaultError::NotFound(id.clone()))?.data.kind();
@@ -982,14 +1014,15 @@ impl UnlockedVault {
         }
         for item in &puts {
             if !valid_label(&item.id) {
-                return Err(VaultError::InvalidId);
+                return Err(VaultError::InvalidId.into());
             }
             rows.push(self.batch_row(&item.id, item.data.kind(), &item.data.encode()?, false)?);
         }
         if rows.is_empty() {
             return Ok(());
         }
-        self.store.put_rows(&rows)?;
+        store(self, &rows)?;
+        self.version = next_version();
         let states = deletes.iter().map(|_| SlotState::Tombstone).chain(puts.into_iter().map(SlotState::Live));
         for (row, state) in rows.into_iter().zip(states) {
             self.slots.insert(row.id, Slot { rev: row.rev, updated_at: row.updated_at, state });

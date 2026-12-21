@@ -6,10 +6,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 /// File name of the local database inside the app data directory.
@@ -133,6 +134,8 @@ pub enum ApplyOutcome {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Raised by every row [`Store::apply_remote`] applies.
+    remote_changes: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Store {
@@ -160,6 +163,14 @@ fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
     })
 }
 
+fn all_items(conn: &Connection) -> StoreResult<Vec<RawRow>> {
+    let mut stmt = conn.prepare(&format!("SELECT {ITEM_COLUMNS} FROM items ORDER BY id"))?;
+    let rows = stmt
+        .query_map([], read_item)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 fn upsert_item(conn: &Connection, r: &RawRow) -> StoreResult<()> {
     conn.execute(
         &format!(
@@ -177,6 +188,24 @@ fn upsert_item(conn: &Connection, r: &RawRow) -> StoreResult<()> {
             r.updated_at,
             r.dirty as i64
         ],
+    )?;
+    Ok(())
+}
+
+fn read_meta(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
+    let v = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(v)
+}
+
+fn upsert_meta(conn: &Connection, key: &str, value: &str) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
     )?;
     Ok(())
 }
@@ -207,6 +236,7 @@ impl Store {
         }
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
+            remote_changes: Arc::default(),
         })
     }
 
@@ -298,12 +328,7 @@ impl Store {
 
     /// Every item row, tombstones and unknown kinds included, ordered by id.
     pub fn rows(&self) -> StoreResult<Vec<RawRow>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!("SELECT {ITEM_COLUMNS} FROM items ORDER BY id"))?;
-        let rows = stmt
-            .query_map([], read_item)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        all_items(&self.conn())
     }
 
     /// One item row by id.
@@ -333,6 +358,65 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// [`Store::put_rows`], and `meta` in the same transaction, if `check` accepts what the database holds: every item
+    /// row, and the present value of that `meta` key. Nothing, not even another program, writes between the check and
+    /// the commit. Returns whether it was written. With `meta`, it is on disk then: see [`Store::set_meta_flushed`].
+    pub(crate) fn put_rows_if(
+        &self,
+        rows: &[RawRow],
+        meta: Option<(&str, &str)>,
+        check: impl FnOnce(&[RawRow], Option<&str>) -> bool,
+    ) -> StoreResult<bool> {
+        let write = |conn: &mut Connection| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let held = match meta {
+                Some((key, _)) => read_meta(&tx, key)?,
+                None => None,
+            };
+            if !check(&all_items(&tx)?, held.as_deref()) {
+                return Ok(false);
+            }
+            for r in rows {
+                upsert_item(&tx, r)?;
+            }
+            if let Some((key, value)) = meta {
+                upsert_meta(&tx, key, value)?;
+            }
+            tx.commit()?;
+            Ok(true)
+        };
+        if meta.is_some() { self.flushed(write) } else { write(&mut self.conn()) }
+    }
+
+    /// Writes a `meta` value, on disk when this returns: a power loss can undo neither it nor anything committed before
+    /// it. Other writes only reach that point with a later checkpoint. `value` must differ from the stored one: SQLite
+    /// skips a write that changes nothing, and the flush with it.
+    pub(crate) fn set_meta_flushed(&self, key: &str, value: &str) -> StoreResult<()> {
+        self.flushed(|conn| upsert_meta(conn, key, value))
+    }
+
+    fn flushed<T>(&self, write: impl FnOnce(&mut Connection) -> StoreResult<T>) -> StoreResult<T> {
+        let mut conn = self.conn();
+        // fullfsync: on macOS a plain fsync leaves the data in the drive's cache.
+        conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+        let written = write(&mut conn);
+        // Only slower, not wrong, if this fails.
+        let _ = conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA fullfsync=OFF;");
+        written
+    }
+
+    /// Equal numbers: no clone of this handle applied a row from the sync server in between.
+    pub(crate) fn remote_changes(&self) -> u64 {
+        self.remote_changes.load(Ordering::SeqCst)
+    }
+
+    /// The database file, as SQLite resolved it.
+    pub(crate) fn path(&self) -> StoreResult<PathBuf> {
+        let conn = self.conn();
+        let path = conn.path().filter(|p| !p.is_empty());
+        Ok(path.map(PathBuf::from).ok_or_else(|| rusqlite::Error::InvalidPath(PathBuf::new()))?)
     }
 
     /// Writes a complete copy of the database, as it is now, to `path`, which must not exist yet. Works while the
@@ -379,23 +463,12 @@ impl Store {
 
     /// Reads a `meta` value (e.g. `last_pulled_rev`).
     pub fn meta(&self, key: &str) -> StoreResult<Option<String>> {
-        let conn = self.conn();
-        let v = conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(v)
+        read_meta(&self.conn(), key)
     }
 
     /// Writes a `meta` value.
     pub fn set_meta(&self, key: &str, value: &str) -> StoreResult<()> {
-        self.conn().execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
-        Ok(())
+        upsert_meta(&self.conn(), key, value)
     }
 
     /// Applies a verified row from the sync server, last-write-wins by `updated_at`, in one
@@ -446,6 +519,8 @@ impl Store {
                         r.updated_at
                     ],
                 )?;
+                // Before the commit: one that reports an error may still have happened.
+                self.remote_changes.fetch_add(1, Ordering::SeqCst);
                 ApplyOutcome::Applied
             }
         };
