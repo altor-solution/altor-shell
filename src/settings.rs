@@ -560,6 +560,9 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
 /// without settings keeps the current ones, except the sync server: that is the earlier vault's, and saving it here
 /// would hand this vault to it. Returns what is in effect now.
 pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
+    // Found while another vault may have been open: Replace would put this one aside for that server's.
+    store.other_vault.borrow_mut().take();
+    ui.global::<Prefs>().set_sync_mismatch(false);
     let from_vault = store.vault.borrow().as_ref().and_then(settings::load_from_vault);
     match from_vault {
         Some(s) => *store.settings.borrow_mut() = s,
@@ -616,6 +619,34 @@ mod tests {
             assert_eq!(saved.font_size, 15.0);
             assert!(!saved.select_to_copy);
             assert!(saved.sync.is_none(), "the new vault would sync with the server of the earlier one");
+            open.borrow_mut().take();
+        });
+    }
+
+    #[test]
+    fn a_server_found_holding_another_vault_is_not_offered_to_the_vault_opened_next() {
+        on_ui_thread(|| {
+            let (ui, open) = (test_app(), VaultCell::default());
+            overlay::install(&ui);
+            let (shared, store) = (shared(&open), Store::new(Settings::default(), None, open.clone()));
+            let _follow_os = install(&ui, &shared, store.clone());
+            let p = ui.global::<Prefs>();
+            let found = SyncConfig { url: "https://sync.example.net".into(), token: "token".into() };
+            let replace_is_asked = || {
+                overlay::close_modal(&ui);
+                p.invoke_sync_replace();
+                ui.global::<crate::Ov>().get_modal() == "confirm"
+            };
+
+            *store.other_vault.borrow_mut() = Some(found);
+            p.set_sync_mismatch(true);
+            assert!(replace_is_asked());
+
+            let dir = TempDir::new();
+            *open.borrow_mut() = Some(Vault::create(altor_shell_core::store::Store::open(&dir.db()).unwrap(), PW, cheap()).unwrap());
+            unlocked(&ui, &shared, &store);
+            assert!(!replace_is_asked());
+            assert!(!p.get_sync_mismatch());
             open.borrow_mut().take();
         });
     }

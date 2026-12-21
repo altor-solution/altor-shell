@@ -875,10 +875,12 @@ fn lock(ui: &App) {
     if ui.global::<VaultUi>().get_cp_busy() {
         return;
     }
+    // No dialog of the open vault stays over the lock screen.
+    overlay::close_modal(ui);
     // The engine's key copy goes with it, after a last push of what is still waiting.
     stop_engine(&gate, true);
     // A backup opened for a restore is a decrypted copy of items: it goes with the vault.
-    backup_ui::drop_held();
+    backup_ui::vault_locked(ui);
     // Dropping the vault zeroizes its key and decrypted secrets.
     drop(gate.vault.borrow_mut().take());
     gate.prompt.set(None);
@@ -1487,53 +1489,21 @@ fn submit_setup(ui: &App, url: &str, token: Zeroizing<String>, password: Zeroizi
 /// `altor.db.bak`) and opens it with the same password. Any failure leaves the current database as it was.
 fn run_setup(ui: &App, cfg: SyncConfig, password: Zeroizing<String>, remember: bool) {
     let Some(gate) = gate() else { return };
-    let Some(db) = gate.db.clone() else { return };
     let v = ui.global::<VaultUi>();
     if v.get_busy() {
         return;
     }
     v.set_password("".into());
     v.set_error("".into());
-    v.set_busy(true);
-    // The file is renamed: every handle on it is closed first (Windows refuses otherwise), the engine's included.
-    stop_engine(&gate, true);
-    wait_stopped(&gate);
-    drop(gate.vault.borrow_mut().take());
-    // The new vault's file starts without this device's choice of period.
-    let days = remember_days();
-    drop(gate.store.borrow_mut().take());
-
-    let keys = gate.keys.clone();
-    let saved = cfg.clone();
-    let weak = ui.as_weak();
-    let job = async move {
-        // The folder exists and an unfinished replace is settled before the database is swapped out.
-        let prepared = db.clone();
-        tokio::task::spawn_blocking(move || backup_ui::prepare_vault_swap(&prepared)).await.map_err(|e| e.to_string())??;
+    let (keys, settings_path) = (gate.keys.clone(), gate.settings_path.clone());
+    let job = move |db: PathBuf, days: u32| async move {
         sync::bootstrap_replacing(&cfg, &password, &db).await.map_err(|e| setup_error(&e))?;
-        // Key derivation is slow: kept off the runtime's workers, which also carry the SSH connections.
-        tokio::task::spawn_blocking(move || {
+        on_blocking_pool(move || {
             let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
             store.set_meta(META_REMEMBER_DAYS, &days.to_string()).map_err(|e| e.to_string())?;
-            let (vault, warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;
-            Ok((store, vault, warning))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    };
-    run_job(job, move |result: Result<(Store, UnlockedVault, Option<String>), String>| {
-        if let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) {
-            setup_done(&ui, &gate, saved, result);
-        }
-    });
-}
-
-fn setup_done(ui: &App, gate: &Gate, cfg: SyncConfig, result: Result<(Store, UnlockedVault, Option<String>), String>) {
-    match result {
-        Ok((store, mut vault, warning)) => {
-            gate.replace_confirmed.set(false);
+            let (mut vault, mut warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;
             // A settings file from before any vault existed moves in first, as on any first unlock.
-            if let Some(path) = &gate.settings_path {
+            if let Some(path) = &settings_path {
                 let _ = core_settings::import_into_vault(&mut vault, path);
             }
             // This device reached the server with `cfg`: it is kept, so sync starts at once.
@@ -1541,23 +1511,20 @@ fn setup_done(ui: &App, gate: &Gate, cfg: SyncConfig, result: Result<(Store, Unl
             if s.sync.as_ref() != Some(&cfg) {
                 s.sync = Some(cfg);
                 if let Err(e) = core_settings::save_to_vault(&mut vault, &s) {
-                    overlay::toast_error(&format!("Could not save the sync server: {e}"));
+                    warning.get_or_insert(format!("Could not save the sync server: {e}"));
                 }
             }
-            *gate.store.borrow_mut() = Some(store);
-            ui.global::<VaultUi>().set_creating(false);
-            opened(ui, gate, vault, None);
-            if let Some(w) = warning {
-                overlay::toast_error(&w);
-            }
+            Ok(Swapped { store, vault, warning, session: None, stay: false, value: () })
+        })
+        .await
+    };
+    swap_vault(ui, job, |ui, result: Result<(), String>| {
+        if let Err(why) = result {
+            ui.global::<VaultUi>().set_error(why.into());
+        } else if let Some(gate) = self::gate() {
+            gate.replace_confirmed.set(false);
         }
-        Err(why) => {
-            reopen_store(gate);
-            let v = ui.global::<VaultUi>();
-            v.set_busy(false);
-            v.set_error(why.into());
-        }
-    }
+    });
 }
 
 /// A job that replaces the vault left the database as it was, or absent: opens whatever is there again.
@@ -1971,7 +1938,13 @@ pub(crate) mod tests {
             });
 
             set_remember(&ui, remember);
+            // A restore runs in its dialog as the vault locks.
+            let backup = ui.global::<crate::BackupBridge>();
+            overlay::show_modal(&ui, "backup-restore");
+            backup.set_restore_status(crate::BackupStatus { busy: true, error: "".into() });
             lock(&ui);
+            assert_eq!(ui.global::<Ov>().get_modal(), "", "nothing sits over the lock screen");
+            assert!(!backup.get_restore_status().busy, "another backup can be restored from the lock screen");
             // What the lock screen runs as it comes in.
             crate::auth_ui::refresh_device(&ui);
             let offered = ui.global::<VaultUi>().get_remember();

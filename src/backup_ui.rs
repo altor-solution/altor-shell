@@ -395,6 +395,15 @@ pub(crate) fn drop_held() {
     });
 }
 
+/// The vault locked: the opened backup goes, and so does what the dialogs showed of work still running, whose outcome
+/// comes as a toast.
+pub(crate) fn vault_locked(ui: &App) {
+    drop_held();
+    let b = ui.global::<BackupBridge>();
+    b.set_export_status(status(false, ""));
+    b.set_restore_status(status(false, ""));
+}
+
 fn session() -> u64 {
     STATE.with(|s| s.borrow().session)
 }
@@ -1028,8 +1037,11 @@ fn settle_held(id: u64, result: &Result<Restored, String>) {
         // Without raising the session: the dialog that asked for it is still on screen to be closed.
         Ok(Restored::Done(..)) => STATE.with(|s| {
             let mut s = s.borrow_mut();
-            s.held = None;
-            s.preview_id = None;
+            // Another backup may have been opened while this one was restored.
+            if s.held.as_ref().is_some_and(|h| h.id == id) {
+                s.held = None;
+                s.preview_id = None;
+            }
         }),
         Ok(Restored::Changed(reviewed)) => STATE.with(|s| {
             if let Some(held) = s.borrow_mut().held.as_mut().filter(|h| h.id == id) {
@@ -1689,6 +1701,16 @@ mod tests {
 
         assert!(matches!(attempt(), Ok(Restored::Done(..))), "the second attempt works with what was held");
         assert!(held_for_apply(7).is_none(), "the items are gone once restored");
+    }
+
+    #[test]
+    fn a_restore_that_finishes_late_leaves_the_backup_opened_since() {
+        let device = TempDir::new("late");
+        let payload = open_export(&backup_file(&device, &[("b", "db")]), FILE_PW);
+        STATE.with(|s| s.borrow_mut().held = Some(Held { id: 8, payload, seen: Rows::default() }));
+        let done = RestoreDone { added: 1, copies: 0, already: 0, replaced: false, previous: None };
+        settle_held(7, &Ok(Restored::Done(done, Vec::new())));
+        assert!(held_for_apply(8).is_some(), "it can still be restored without typing its password again");
     }
 
     #[test]
