@@ -33,6 +33,8 @@ export global BackupBridge {
     in-out property <int> restore-step;
     in property <BackupFile> restore-file;
     in property <[BackupKindRow]> restore-rows;
+    // Short lines under the table for a merge: what it leaves out or adds switched off on its own. Empty for none.
+    in property <[string]> restore-notes;
     in-out property <RestoreMode> restore-mode: RestoreMode.merge;
     // The vault names a sync server: a replace reaches the other devices too.
     in property <bool> restore-synced;
@@ -176,6 +178,7 @@ export component BackupExportDialog inherits FocusScope {
     }
     preferred-height: body.preferred-height;
     min-height: body.min-height;
+    changed busy => { Ov.modal-busy = root.busy; }
     capture-key-pressed(e) => {
         if e.text == Key.Escape && !root.busy {
             Ov.modal = "";
@@ -244,7 +247,12 @@ export component BackupExportDialog inherits FocusScope {
                     height: 20px;
                     spacing: 10px;
                     alignment: start;
-                    Sw { on <=> root.same; enabled: !root.busy; }
+                    Sw {
+                        on <=> root.same;
+                        enabled: !root.busy;
+                        // Switched on for an open vault: the master password box below is where to type next.
+                        toggled(on) => { if on && !root.locked { master.focus-input(); } }
+                    }
                     Text { text: "Use my master password"; color: Theme.text-secondary; font-size: Theme.font-md; vertical-alignment: center; }
                 }
                 // An open vault is asked for its master password when the backup uses it (the lock screen's field is above).
@@ -252,7 +260,7 @@ export component BackupExportDialog inherits FocusScope {
                     open: root.same && !root.locked;
                     VerticalLayout {
                         padding-top: 2px;
-                        Field {
+                        master := Field {
                             password: true;
                             text <=> root.master-password;
                             revealable: true;
@@ -565,6 +573,7 @@ export component BackupRestoreDialog inherits FocusScope {
     }
     preferred-height: body.preferred-height;
     min-height: body.min-height;
+    changed busy => { Ov.modal-busy = root.busy; }
     capture-key-pressed(e) => {
         if e.text == Key.Escape && !root.busy {
             Ov.modal = "";
@@ -687,6 +696,10 @@ export component BackupRestoreDialog inherits FocusScope {
                             ReviewRow { y: 1px; height: parent.height - 1px; kind-row: r; }
                         }
                     }
+                }
+                if root.step == 2 && root.merge && BackupBridge.restore-notes.length > 0: VerticalLayout {
+                    spacing: 3px;
+                    for note in BackupBridge.restore-notes: Text { text: note; color: Theme.text-secondary; font-size: Theme.font-sm; wrap: word-wrap; }
                 }
                 if root.step == 2: VerticalLayout {
                     spacing: 8px;

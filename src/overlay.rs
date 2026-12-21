@@ -277,6 +277,8 @@ pub fn install(ui: &App) {
             handler();
         }
     });
+    // A confirm cancelled or dismissed keeps nothing: what it held for its Accept (a password, say) goes.
+    ov.on_modal_closed(|| ON_ACCEPT.with(|h| *h.borrow_mut() = None));
     ov.on_toast_dismiss(dismiss_toast);
     ov.on_toast_action(|id| {
         let action = TOAST_ACTIONS.with(|a| a.borrow_mut().remove(&id));

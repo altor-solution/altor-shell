@@ -5,18 +5,19 @@
 //! reads files or runs Argon2 works on a handle of its own on a worker thread and reports back through `done` on the
 //! event loop.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use altor_shell_core::backup::{self, BackupError, Mode, Payload, Rows};
 use altor_shell_core::store::Store;
 use altor_shell_core::vault::{ChangeListener, KEY_LEN, KIND_FORWARD, KIND_GROUP, KIND_HOST, KIND_KEY, KIND_KNOWN_HOST, KdfParams, Vault, VaultError};
 use altor_shell_core::{settings, store, sync};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
@@ -110,6 +111,8 @@ pub(crate) struct BackupPreview {
     pub id: u64,
     pub file: BackupFileInfo,
     pub rows: Vec<KindRow>,
+    /// Short lines under the table: what a merge leaves out or changes on its own.
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +121,17 @@ pub(crate) struct RestoreDone {
     pub copies: usize,
     pub already: usize,
     pub replaced: bool,
+    /// The file that holds the vault's content from before a replace; `None` when nothing needed saving.
+    pub previous: Option<PathBuf>,
+}
+
+/// How a restore the user asked for ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    Done(RestoreDone),
+    /// The vault changed while the user looked at the review and what the restore would add is no longer what they
+    /// saw: nothing was written, and this is the review as it is now.
+    Refreshed { rows: Vec<KindRow>, notes: Vec<String> },
 }
 
 #[derive(Default)]
@@ -127,15 +141,20 @@ struct State {
     /// The opened backup the Review step shows.
     preview_id: Option<u64>,
     /// The opened backup's items: held from the password step until the dialog closes, the vault locks or the
-    /// restore is applied.
+    /// restore is applied. A restore that fails leaves them, so it can be tried again without the password.
     held: Option<Held>,
     /// Number of the backup opened last.
     last_id: u64,
+    /// Raised when a dialog closes, the vault locks or another file is picked: a result of work started before that
+    /// no longer belongs to anything on screen and is dropped.
+    session: u64,
 }
 
 struct Held {
     id: u64,
     payload: Payload,
+    /// What the Review step showed the user a merge would do.
+    seen: Rows,
 }
 
 thread_local! {
@@ -254,6 +273,7 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
 /// Shows the Export dialog; `locked`: opened from the lock screen, so it asks for the vault's master password.
 pub(crate) fn open_export(ctx: &Rc<AppCtx>, locked: bool) {
     let Some(ui) = ctx.app.upgrade() else { return };
+    STATE.with(|s| s.borrow_mut().session += 1);
     let b = ui.global::<BackupBridge>();
     b.set_counts(live_counts());
     b.set_export_locked(locked);
@@ -272,6 +292,7 @@ pub(crate) fn open_restore(ctx: &Rc<AppCtx>) {
     b.set_restore_status(status(false, ""));
     b.set_restore_file(BackupFile::default());
     b.set_restore_rows(ModelRc::default());
+    b.set_restore_notes(ModelRc::default());
     b.set_restore_mode(crate::RestoreMode::Merge);
     refresh_old_vaults(&ui);
     overlay::show_modal(&ui, "backup-restore");
@@ -370,7 +391,32 @@ pub(crate) fn drop_held() {
         let mut s = s.borrow_mut();
         s.held = None;
         s.preview_id = None;
+        s.session += 1;
     });
+}
+
+fn session() -> u64 {
+    STATE.with(|s| s.borrow().session)
+}
+
+/// Whether the work started in `session` still has its dialog `modal` on screen.
+fn dialog_open(ui: &App, modal: &str, session: u64) -> bool {
+    self::session() == session && ui.global::<Ov>().get_modal() == modal
+}
+
+/// Holds a backup opened by work that started in `session`: `None` (the items are dropped) when the dialog closed, the
+/// vault locked or another file was picked since. Returns the number it is held under.
+fn hold_opened(session: u64, payload: Payload, seen: Rows) -> Option<u64> {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.session != session {
+            return None;
+        }
+        s.last_id += 1;
+        let id = s.last_id;
+        s.held = Some(Held { id, payload, seen });
+        Some(id)
+    })
 }
 
 /// Whether the open vault names a sync server: a replace then reaches the other devices too.
@@ -403,10 +449,23 @@ fn submit_export(ui: &App, include: &BackupIncludes, password: &str, confirm: &s
         password: (!use_master).then(|| Zeroizing::new(password.to_owned())),
         locked_master: needs_master.then(|| Zeroizing::new(locked_master.to_owned())),
     };
-    export_backup(ui, req, |ui, result| {
+    let session = session();
+    export_backup(ui, req, move |ui, result| {
         let b = ui.global::<BackupBridge>();
-        b.set_export_status(status_of(&result));
-        let Ok(done) = result else { return };
+        let here = dialog_open(ui, "backup-export", session);
+        if here {
+            b.set_export_status(status_of(&result));
+        }
+        let done = match result {
+            Ok(done) => done,
+            Err(e) => {
+                // The dialog is gone (the vault locked meanwhile): the outcome still has to reach the user.
+                if !here {
+                    overlay::toast_error(&e);
+                }
+                return;
+            }
+        };
         let toast = export_toast(&done);
         let last = LastExport { file: done.file, items: done.items, at: SystemTime::now() };
         let noted = vault_ui::store().ok_or_else(|| "the vault database is not available".to_owned()).and_then(|s| save_last_export(&s, &last));
@@ -414,7 +473,9 @@ fn submit_export(ui: &App, include: &BackupIncludes, password: &str, confirm: &s
             overlay::toast_error(&format!("The backup was saved, but the Backup page could not note it: {e}"));
         }
         b.set_last_export(last_export_text().into());
-        overlay::close_modal(ui);
+        if here {
+            overlay::close_modal(ui);
+        }
         overlay::toast(&toast, None);
     });
 }
@@ -430,23 +491,12 @@ fn submit_open(ui: &App, password: Zeroizing<String>) {
         let b = ui.global::<BackupBridge>();
         b.set_restore_status(status_of(&result));
         let Ok(preview) = result else { return };
-        let rows: Vec<BackupKindRow> = preview
-            .rows
-            .iter()
-            .map(|r| BackupKindRow {
-                kind: r.kind.as_str().into(),
-                in_file: count(r.in_file),
-                new: count(r.new),
-                already: count(r.already),
-                copies: count(r.copies),
-            })
-            .collect();
         b.set_restore_file(BackupFile {
             name: preview.file.name.as_str().into(),
             meta: preview.file.meta.as_str().into(),
             is_vault: preview.file.is_vault,
         });
-        b.set_restore_rows(ModelRc::new(VecModel::from(rows)));
+        show_review(&b, &preview.rows, &preview.notes);
         b.set_restore_step(2);
         STATE.with(|s| {
             let mut s = s.borrow_mut();
@@ -456,6 +506,17 @@ fn submit_open(ui: &App, password: Zeroizing<String>) {
     });
 }
 
+/// Puts the review's rows and the notes under them on the dialog.
+fn show_review(b: &BackupBridge, rows: &[KindRow], notes: &[String]) {
+    let rows: Vec<BackupKindRow> = rows
+        .iter()
+        .map(|r| BackupKindRow { kind: r.kind.as_str().into(), in_file: count(r.in_file), new: count(r.new), already: count(r.already), copies: count(r.copies) })
+        .collect();
+    b.set_restore_rows(ModelRc::new(VecModel::from(rows)));
+    let notes: Vec<SharedString> = notes.iter().map(|n| n.as_str().into()).collect();
+    b.set_restore_notes(ModelRc::new(VecModel::from(notes)));
+}
+
 fn submit_apply(ui: &App, mode: RestoreMode) {
     let b = ui.global::<BackupBridge>();
     let Some(id) = STATE.with(|s| s.borrow().preview_id) else {
@@ -463,18 +524,47 @@ fn submit_apply(ui: &App, mode: RestoreMode) {
         return;
     };
     b.set_restore_status(status(true, ""));
-    apply_restore(ui, id, mode, |ui, result| {
-        ui.global::<BackupBridge>().set_restore_status(status_of(&result));
-        let Ok(done) = result else { return };
-        overlay::close_modal(ui);
-        let text = if done.replaced {
-            "Vault replaced · previous content kept as altor.db.bak".to_owned()
-        } else {
-            let copies = if done.copies == 1 { "1 copy".to_owned() } else { format!("{} copies", done.copies) };
-            format!("Added {} new items and {copies} · {} were already here", done.added, done.already)
+    let session = session();
+    apply_restore(ui, id, mode, move |ui, result| {
+        let b = ui.global::<BackupBridge>();
+        let here = dialog_open(ui, "backup-restore", session);
+        let done = match result {
+            Ok(Applied::Done(done)) => done,
+            Ok(Applied::Refreshed { rows, notes }) => {
+                if here {
+                    show_review(&b, &rows, &notes);
+                    b.set_restore_status(status(false, "The vault changed while you were reviewing. Check the updated list, then restore again."));
+                }
+                return;
+            }
+            Err(e) => {
+                // The dialog is gone (the vault locked meanwhile): the outcome still has to reach the user.
+                if here {
+                    b.set_restore_status(status(false, &e));
+                } else {
+                    overlay::toast_error(&e);
+                }
+                return;
+            }
         };
-        overlay::toast(&text, None);
+        if here {
+            b.set_restore_status(status(false, ""));
+            overlay::close_modal(ui);
+        }
+        overlay::toast(&restore_toast(&done), None);
     });
+}
+
+/// The toast after a restore: what was added, or where the vault's previous content went.
+fn restore_toast(done: &RestoreDone) -> String {
+    if done.replaced {
+        return match &done.previous {
+            Some(file) => format!("Vault replaced · previous content kept as {}", file_name_of(file)),
+            None => "The vault already held exactly this backup · nothing was changed".to_owned(),
+        };
+    }
+    let copies = if done.copies == 1 { "1 copy".to_owned() } else { format!("{} copies", done.copies) };
+    format!("Added {} new items and {copies} · {} were already here", done.added, done.already)
 }
 
 fn now_secs() -> u64 {
@@ -651,16 +741,7 @@ fn choose_folder() -> Option<PathBuf> {
 
 /// `altor-backup-2026-12-10`: the name of a backup made at `now_ms`, without extension.
 fn export_stem(now_ms: i64) -> String {
-    // A proleptic Gregorian date from days since 1970-01-01.
-    let z = now_ms.div_euclid(86_400_000) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = files::civil(now_ms.div_euclid(86_400_000));
     format!("altor-backup-{year:04}-{month:02}-{day:02}")
 }
 
@@ -671,7 +752,9 @@ const MAX_SAME_DAY: u32 = 1000;
 /// that is already there is never replaced. `write` fills a temporary file, which is synced and only then given its
 /// final name, so the final name never holds half a backup; a failure leaves nothing behind.
 fn save_unique(dir: &Path, stem: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PathBuf> {
-    let temp = dir.join(format!("{stem}.{}.part", std::process::id()));
+    // Its own name for every call: two exports at once, in this app or in two copies of it, never share a file.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = dir.join(format!("{stem}.{}.{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let written = OpenOptions::new().write(true).create(true).truncate(true).open(&temp).and_then(|mut f| {
         write(&mut f)?;
         f.sync_all()
@@ -717,6 +800,7 @@ fn backup_error_text(e: &BackupError, vault_file: bool) -> String {
     match e {
         BackupError::WrongPassword if vault_file => "That password doesn't open this vault file.".to_owned(),
         BackupError::Io(e) => io_error_text(e, "read the file"),
+        BackupError::Busy => "The vault file is in use by another copy of Altor Shell or another program. Wait a moment, then try again.".to_owned(),
         BackupError::Vault(VaultError::SecretKeyRequired) => {
             "This vault file also needs its Secret Key, which isn't on this device.".to_owned()
         }
@@ -789,16 +873,61 @@ fn kind_rows(rows: &Rows) -> Vec<KindRow> {
     ]
 }
 
-/// The Review rows of `payload` merged into `vault`, as it is now.
-fn review_rows(vault: &altor_shell_core::vault::UnlockedVault, payload: &Payload) -> Vec<KindRow> {
-    kind_rows(&backup::plan(vault, payload, Mode::Merge).rows)
+/// What the Review step shows of a merge: the rows, the notes under them, and the plan's counts to compare with later.
+struct Reviewed {
+    rows: Vec<KindRow>,
+    notes: Vec<String>,
+    seen: Rows,
 }
 
-/// Plans a merge against the vault as it is now and carries it out. One place for the plan-then-apply step, so a
-/// failure that asks for a fresh plan is handled here.
-fn merge_into(vault: &mut altor_shell_core::vault::UnlockedVault, payload: &Payload) -> Result<backup::Done, BackupError> {
-    let plan = backup::plan(vault, payload, Mode::Merge);
-    backup::apply(vault, plan)
+/// Short lines for what a merge does on its own account: known hosts it leaves out and forwards it adds switched off.
+fn review_notes(skipped: usize, auto_start_off: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    match skipped {
+        0 => {}
+        1 => notes.push("1 known host is left out: it could conflict with one you already trust.".to_owned()),
+        n => notes.push(format!("{n} known hosts are left out: they could conflict with ones you already trust.")),
+    }
+    match auto_start_off {
+        0 => {}
+        1 => notes.push("1 port forward is added with auto-start off: another forward already starts on that port.".to_owned()),
+        n => notes.push(format!("{n} port forwards are added with auto-start off: other forwards already start on those ports.")),
+    }
+    notes
+}
+
+fn review_of(plan: &backup::Plan) -> Reviewed {
+    let r = &plan.rows;
+    let skipped = [r.groups, r.hosts, r.keys, r.known_hosts, r.forwards].iter().map(|c| c.skipped).sum();
+    Reviewed { rows: kind_rows(r), notes: review_notes(skipped, plan.auto_start_off), seen: *r }
+}
+
+/// The Review of `payload` merged into `vault`, as it is now.
+fn review_merge(vault: &altor_shell_core::vault::UnlockedVault, payload: &Payload) -> Reviewed {
+    review_of(&backup::plan(vault, payload, Mode::Merge))
+}
+
+enum Merged {
+    Done(backup::Done),
+    /// What the merge would add is not what `seen` says: nothing was written.
+    Changed(Reviewed),
+}
+
+/// Plans a merge against the vault as it is now and carries it out, unless that is not what the user saw in the
+/// review (`seen`). When the vault changes under the write (`Stale`), the plan is made once more; a merge is only
+/// carried out when its new plan still matches the review.
+fn merge_into(vault: &mut altor_shell_core::vault::UnlockedVault, payload: &Payload, seen: &Rows) -> Result<Merged, BackupError> {
+    let mut replanned = false;
+    loop {
+        let plan = backup::plan(vault, payload, Mode::Merge);
+        if plan.rows != *seen {
+            return Ok(Merged::Changed(review_of(&plan)));
+        }
+        match backup::apply(vault, plan) {
+            Err(BackupError::Stale) if !replanned => replanned = true,
+            applied => return applied.map(Merged::Done),
+        }
+    }
 }
 
 /// "Exported Dec 9 · 21 items · 14.2 KB", plus what this version could not read of an old vault.
@@ -822,60 +951,99 @@ pub(crate) fn open_backup(ui: &App, file: PathBuf, password: Zeroizing<String>, 
     let mut info = STATE.with(|s| s.borrow().file.clone()).filter(|f| f.path == file).unwrap_or_else(|| file_info(&file));
     let is_vault = info.is_vault;
     let handle = vault_ui::open_handle();
+    let session = session();
     let job = move || {
         let opened = read_backup(&file, is_vault, &password).map_err(|e| backup_error_text(&e, is_vault))?;
-        // Compared on a handle of the vault's own: the plan can take long with many known hosts.
+        // Compared on a handle of the vault's own, so the UI thread stays free (the plan can take long with many known
+        // hosts). Unlocking reads the database as it is now, with everything sync has pulled.
         let (store, key) = handle.ok_or("The vault is locked.")?;
         let vault = Vault::unlock_with_key(store, &key).map_err(|e| backup_error_text(&BackupError::Vault(e), false))?;
-        let rows = review_rows(&vault, &opened.payload);
-        Ok((opened, rows))
+        let reviewed = review_merge(&vault, &opened.payload);
+        Ok((opened, reviewed))
     };
-    run_off_loop(ui, job, move |ui, result| {
-        done(ui, result.map(|(opened, rows)| {
+    run_off_loop(ui, job, move |ui, result| match result {
+        Ok((opened, reviewed)) => {
             info.meta = backup_meta(&opened, &info.meta);
-            let id = STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                s.last_id += 1;
-                s.held = Some(Held { id: s.last_id, payload: opened.payload });
-                s.last_id
-            });
-            BackupPreview { id, file: info, rows }
-        }))
+            let Reviewed { rows, notes, seen } = reviewed;
+            // Dropped when the dialog closed or the vault locked while it was being opened.
+            if let Some(id) = hold_opened(session, opened.payload, seen) {
+                done(ui, Ok(BackupPreview { id, file: info, rows, notes }));
+            }
+        }
+        Err(e) => {
+            if self::session() == session {
+                done(ui, Err(e));
+            }
+        }
     });
 }
 
-/// Works on a handle of its own: the plan is made now, against the vault as it is, then carried out. Returns what
-/// was done and the ids of the items that were written, for the open vault to re-read.
+/// What a restore did on its handle.
+enum Restored {
+    /// Done, with the ids of the items written, for the open vault to re-read.
+    Done(RestoreDone, Vec<String>),
+    /// A merge that was not carried out: the vault is no longer what the review showed.
+    Changed(Reviewed),
+}
+
+/// Works on a handle of its own: the plan is made now, against the vault as it is, then carried out. `seen` is what the
+/// review showed a merge would do.
 fn restore_into(
     store: Store,
     key: &[u8; KEY_LEN],
     payload: Payload,
+    seen: Rows,
     mode: RestoreMode,
     previous: &Path,
     listener: Option<ChangeListener>,
-) -> Result<(RestoreDone, Vec<String>), String> {
+) -> Result<Restored, String> {
     let mut vault = Vault::unlock_with_key(store.clone(), key).map_err(|e| backup_error_text(&BackupError::Vault(e), false))?;
     // The sync engine hears of the change as of any other edit.
     vault.set_change_listener(listener);
-    let done = match mode {
-        RestoreMode::Merge => merge_into(&mut vault, &payload),
-        RestoreMode::Replace => backup::replace_all(&mut vault, payload, previous).map(|replaced| replaced.done),
-    }
-    .map_err(|e| backup_error_text(&e, false))?;
+    let (done, kept) = match mode {
+        RestoreMode::Merge => match merge_into(&mut vault, &payload, &seen).map_err(|e| backup_error_text(&e, false))? {
+            Merged::Done(done) => (done, None),
+            Merged::Changed(reviewed) => return Ok(Restored::Changed(reviewed)),
+        },
+        RestoreMode::Replace => {
+            let replaced = backup::replace_all(&mut vault, payload, previous).map_err(|e| backup_error_text(&e, false))?;
+            (replaced.done, replaced.previous)
+        }
+    };
     let written = store.dirty_rows().map_err(|e| e.to_string())?.into_iter().map(|r| r.id).collect();
-    Ok((RestoreDone { added: done.added, copies: done.copies, already: done.already, replaced: mode == RestoreMode::Replace }, written))
+    let replaced = mode == RestoreMode::Replace;
+    Ok(Restored::Done(RestoreDone { added: done.added, copies: done.copies, already: done.already, replaced, previous: kept }, written))
+}
+
+/// The items and review of the opened backup `id`, copied for one restore attempt: the held ones stay, so a restore that
+/// fails can be tried again without typing the backup password.
+fn held_for_apply(id: u64) -> Option<(Payload, Rows)> {
+    STATE.with(|s| s.borrow().held.as_ref().filter(|h| h.id == id).map(|h| (h.payload.clone(), h.seen)))
+}
+
+/// What a finished attempt does to the held backup: a restore that is done lets it go, one that found the vault changed
+/// keeps it with the new review, and a failure leaves it as it is.
+fn settle_held(id: u64, result: &Result<Restored, String>) {
+    match result {
+        // Without raising the session: the dialog that asked for it is still on screen to be closed.
+        Ok(Restored::Done(..)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.held = None;
+            s.preview_id = None;
+        }),
+        Ok(Restored::Changed(reviewed)) => STATE.with(|s| {
+            if let Some(held) = s.borrow_mut().held.as_mut().filter(|h| h.id == id) {
+                held.seen = reviewed.seen;
+            }
+        }),
+        Err(_) => {}
+    }
 }
 
 /// Restores the opened backup `preview_id` into the vault: adds what is missing, or replaces the whole vault.
-pub(crate) fn apply_restore(ui: &App, preview_id: u64, mode: RestoreMode, done: impl FnOnce(&App, Result<RestoreDone, String>) + 'static) {
+pub(crate) fn apply_restore(ui: &App, preview_id: u64, mode: RestoreMode, done: impl FnOnce(&App, Result<Applied, String>) + 'static) {
     let Some((store, key)) = vault_ui::open_handle() else { return done(ui, Err("The vault is locked.".to_owned())) };
-    // The items leave the held slot here: they are gone once applied, and also when the attempt fails.
-    let payload = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.preview_id = None;
-        s.held.take_if(|h| h.id == preview_id).map(|h| h.payload)
-    });
-    let Some(payload) = payload else {
+    let Some((payload, seen)) = held_for_apply(preview_id) else {
         return done(ui, Err("This backup is no longer open. Go back and enter its password again.".to_owned()));
     };
     let Some(db) = data_dir().map(|dir| store::db_path(&dir)) else {
@@ -883,13 +1051,17 @@ pub(crate) fn apply_restore(ui: &App, preview_id: u64, mode: RestoreMode, done: 
     };
     let previous = sync::backup_path(&db);
     let listener = vault_ui::change_notifier();
-    let job = move || restore_into(store, &key, payload, mode, &previous, listener);
+    let job = move || restore_into(store, &key, payload, seen, mode, &previous, listener);
     run_off_loop(ui, job, move |ui, result| {
-        done(ui, result.map(|(restored, written)| {
-            if let Err(e) = vault_ui::reload_items(ui, &written) {
-                overlay::toast_error(&format!("The restore is done, but the lists could not be refreshed: {e}"));
+        settle_held(preview_id, &result);
+        done(ui, result.map(|restored| match restored {
+            Restored::Done(restored, written) => {
+                if let Err(e) = vault_ui::reload_items(ui, &written) {
+                    overlay::toast_error(&format!("The restore is done, but the lists could not be refreshed: {e}"));
+                }
+                Applied::Done(restored)
             }
-            restored
+            Restored::Changed(Reviewed { rows, notes, .. }) => Applied::Refreshed { rows, notes },
         }))
     });
 }
@@ -897,46 +1069,83 @@ pub(crate) fn apply_restore(ui: &App, preview_id: u64, mode: RestoreMode, done: 
 // ---------------------------------------------------------------------------------------------
 // Restore into a new vault (the lock screen)
 
-/// Renames a closed database, with the write-ahead log it left, to `to`. All of it moves or none of it does.
-fn move_database(from: &Path, to: &Path) -> io::Result<()> {
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
-        let (mut src, mut dst) = (from.as_os_str().to_owned(), to.as_os_str().to_owned());
-        src.push(suffix);
-        dst.push(suffix);
-        let (src, dst) = (PathBuf::from(src), PathBuf::from(dst));
-        if !suffix.is_empty() && !src.exists() {
-            continue;
-        }
-        if let Err(e) = fs::rename(&src, &dst) {
-            for (s, d) in moved.iter().rev() {
-                let _ = fs::rename(d, s);
-            }
-            return Err(e);
-        }
-        moved.push((src, dst));
-    }
-    Ok(())
+/// Settles a replace of the vault at `db` that was cut short (the app was closed or killed in the middle of one), so
+/// that the previous content is at `altor.db.bak` again. Does nothing when there is nothing to settle.
+/// `BackupError::Busy`: another copy of the app is in the middle of a replace.
+fn settle_pending_replace(store: &Store, db: &Path) -> Result<(), BackupError> {
+    backup::finish_replace(store, &sync::backup_path(db))
 }
 
-/// Puts the finished database `temp` at `target`; one already there is kept as `altor.db.bak` (replacing an older
-/// one) and comes back when the new one cannot be put in place.
-fn install_database(temp: &Path, target: &Path) -> io::Result<()> {
-    if !target.exists() {
-        return fs::rename(temp, target);
+/// Whether a database error says the file is not a readable database at all.
+fn unreadable_database(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("not a database") || error.contains("malformed")
+}
+
+/// What a swap of the vault file at `db` needs first: its folder (a new machine has none yet), and an unfinished
+/// replace settled. The reason in plain words when it cannot be done.
+pub(crate) fn prepare_vault_swap(db: &Path) -> Result<(), String> {
+    if let Some(dir) = db.parent() {
+        fs::create_dir_all(dir).map_err(|e| io_error_text(&e, "create the vault folder"))?;
     }
-    let kept = sync::backup_path(target);
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut name = kept.as_os_str().to_owned();
-        name.push(suffix);
-        let _ = fs::remove_file(PathBuf::from(name));
+    settle_before_swap(db)
+}
+
+/// Settles a replace cut short on the vault at `db` before the file is swapped out, with the plain reason when that
+/// cannot be done. A file that is no database at all has nothing to settle: it is only renamed, so it is let through.
+/// Busy (another copy of the app is replacing), locked or any other failure refuses. The handle is closed on return.
+pub(crate) fn settle_before_swap(db: &Path) -> Result<(), String> {
+    if !db.exists() {
+        return Ok(());
     }
-    move_database(target, &kept)?;
-    if let Err(e) = fs::rename(temp, target) {
-        let _ = move_database(&kept, target);
-        return Err(e);
+    let store = match Store::open(db) {
+        Ok(store) => store,
+        Err(e) if unreadable_database(&e.to_string()) => return Ok(()),
+        Err(e) => return Err(format!("Could not open this device's vault: {e}")),
+    };
+    match settle_pending_replace(&store, db) {
+        Err(e) if unreadable_database(&e.to_string()) => Ok(()),
+        Err(e) => Err(backup_error_text(&e, false)),
+        Ok(()) => Ok(()),
     }
-    Ok(())
+}
+
+/// How often, and how many times, a replace that another copy of the app is making is looked at again.
+const SETTLE_RETRY: Duration = Duration::from_secs(5);
+const SETTLE_TRIES: u32 = 12;
+
+thread_local! {
+    static SETTLE_TIMER: Timer = Timer::default();
+}
+
+/// Called when the app starts, with the database just opened and before anything reads, moves or replaces it or its
+/// `.bak`. Never holds the start up: a replace that cannot be settled yet (another copy of the app is making it) is
+/// tried again every few seconds.
+pub(crate) fn settle_at_start(store: &Store, db: &Path) {
+    if settle_pending_replace(store, db).is_err() {
+        retry_settle(db.to_owned());
+    }
+}
+
+fn retry_settle(db: PathBuf) {
+    let tries = Cell::new(0);
+    SETTLE_TIMER.with(|timer| {
+        timer.start(TimerMode::Repeated, SETTLE_RETRY, move || {
+            tries.set(tries.get() + 1);
+            let settled = vault_ui::store().map(|store| settle_pending_replace(&store, &db));
+            let finished = match settled {
+                Some(Ok(())) => true,
+                Some(Err(e)) if tries.get() >= SETTLE_TRIES => {
+                    overlay::toast_error(&format!("Could not finish an earlier restore: {}", backup_error_text(&e, false)));
+                    true
+                }
+                Some(Err(_)) | None => tries.get() >= SETTLE_TRIES,
+            };
+            if finished {
+                SETTLE_TIMER.with(Timer::stop);
+            }
+        });
+    });
 }
 
 /// Builds a new vault with `password` next to `db`, fills it with `payload` and returns how many items it holds.
@@ -949,12 +1158,14 @@ fn build_restored(temp: &Path, payload: &Payload, password: &str) -> Result<usiz
 }
 
 /// Restores `file` into a new vault at `db`: its password is checked first, the vault is built beside `db` and only
-/// a complete one replaces it. The vault that was at `db` is kept as `altor.db.bak`. Any failure leaves `db` as it
-/// was. The new vault's password is `master`, or the backup password when there is none. Every handle on `db` must be
-/// closed. Returns the number of items restored. Runs Argon2: call off the UI thread.
+/// a complete one replaces it. The vault that was at `db` is kept as `altor.db.bak`; one kept before moves on to
+/// `altor.db.bak.<n>`. Any failure leaves `db` as it was. The new vault's password is `master`, or the backup password
+/// when there is none. Every handle on `db` must be closed. Returns the number of items restored. Runs Argon2: call off
+/// the UI thread.
 pub(crate) fn restore_into_db(db: &Path, file: &Path, backup_password: &str, master: Option<&str>) -> Result<usize, String> {
     let is_vault = file_info(file).is_vault;
     let opened = read_backup(file, is_vault, backup_password).map_err(|e| backup_error_text(&e, is_vault))?;
+    prepare_vault_swap(db)?;
     let temp = sync::bootstrap_path(db);
     sync::remove_stale_bootstrap(db);
     let built = build_restored(&temp, &opened.payload, master.unwrap_or(backup_password));
@@ -966,7 +1177,7 @@ pub(crate) fn restore_into_db(db: &Path, file: &Path, backup_password: &str, mas
             return Err(e);
         }
     };
-    if let Err(e) = install_database(&temp, db) {
+    if let Err(e) = sync::swap_in(&temp, db) {
         sync::remove_stale_bootstrap(db);
         return Err(format!("Could not replace the vault file: {e}. This device's vault is unchanged."));
     }
@@ -978,20 +1189,42 @@ fn data_dir() -> Option<PathBuf> {
     settings::default_path()?.parent().map(Path::to_path_buf)
 }
 
-/// Old vault files kept on this device: the copy a replace leaves beside the vault database (`altor.db.bak`).
+/// Old vault files kept on this device: the copy a replace leaves beside the vault database (`altor.db.bak`), the
+/// earlier ones it moved on (`altor.db.bak.<n>`) and a copy set aside because the `.bak` was read-only.
 pub(crate) fn old_vaults() -> Vec<OldVaultInfo> {
     data_dir().map(|dir| old_vaults_in(&dir)).unwrap_or_default()
 }
 
-/// The old vault files in `dir`: only the one name a replace writes there, never any other file.
-fn old_vaults_in(dir: &Path) -> Vec<OldVaultInfo> {
-    let path = sync::backup_path(&store::db_path(dir));
-    let Ok(meta) = std::fs::metadata(&path) else { return Vec::new() };
-    if !meta.is_file() {
-        return Vec::new();
+/// Where an old vault file sorts: the `.bak` first, then the numbered ones in order, then the set-aside ones. `None` for
+/// a name that is not one, such as a copy a replace is still settling or a file SQLite keeps beside a database.
+fn old_vault_rank(name: &str, bak: &str) -> Option<(u8, u64)> {
+    if name == bak {
+        return Some((0, 0));
     }
-    let replaced_at = meta.modified().unwrap_or(UNIX_EPOCH);
-    vec![OldVaultInfo { name: file_name_of(&path), path, replaced_at, size: meta.len() }]
+    let rest = name.strip_prefix(bak)?.strip_prefix('.')?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        return rest.parse().ok().map(|n| (1, n));
+    }
+    let id = rest.strip_prefix("read-only-")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')).then_some((2, 0))
+}
+
+/// The old vault files in `dir`: only the names a replace writes there, never any other file.
+fn old_vaults_in(dir: &Path) -> Vec<OldVaultInfo> {
+    let bak = file_name_of(&sync::backup_path(&store::db_path(dir)));
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<((u8, u64), String, OldVaultInfo)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rank) = old_vault_rank(&name, &bak) else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            let replaced_at = meta.modified().unwrap_or(UNIX_EPOCH);
+            found.push((rank, name.clone(), OldVaultInfo { name, path: entry.path(), replaced_at, size: meta.len() }));
+        }
+    }
+    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    found.into_iter().map(|(_, _, v)| v).collect()
 }
 
 /// The path of the old vault file `name`; only a name `old_vaults` lists has one.
@@ -1089,6 +1322,28 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "altor.db.bak");
         assert_eq!(found[0].size, 1);
+    }
+
+    #[test]
+    fn every_earlier_copy_a_replace_kept_is_listed_as_an_old_vault() {
+        let dir = TempDir::new("numbered");
+        for name in [
+            "altor.db.bak",
+            "altor.db.bak.10",
+            "altor.db.bak.2",
+            "altor.db.bak.read-only-3f2a-91",
+            // Not vaults to restore from: sidecar files, a copy a replace is still settling, other names.
+            "altor.db.bak.2-wal",
+            "altor.db.bak.read-only-3f2a-91-wal",
+            "altor.db.bak.3f2a9c1e-7b1d-4c55-9d0e-1a2b3c4d5e6f",
+            "altor.db.bak.old",
+            "altor.db.bak.",
+            "altor.db.2",
+        ] {
+            dir.touch(name);
+        }
+        let names: Vec<String> = old_vaults_in(&dir.0).into_iter().map(|v| v.name).collect();
+        assert_eq!(names, ["altor.db.bak", "altor.db.bak.2", "altor.db.bak.10", "altor.db.bak.read-only-3f2a-91"]);
     }
 
     #[test]
@@ -1302,6 +1557,23 @@ mod tests {
     }
 
     #[test]
+    fn a_second_restore_from_the_lock_screen_keeps_the_first_earlier_vault_too() {
+        let device = TempDir::new("device-twice");
+        let db = make_vault(&device, MASTER, &[("old", "old-host")]);
+        let file = backup_file(&device, &[("a", "web")]);
+
+        restore_into_db(&db, &file, FILE_PW, Some("second master password")).unwrap();
+        restore_into_db(&db, &file, FILE_PW, Some("third master password")).unwrap();
+
+        let bak = sync::backup_path(&db);
+        assert_eq!(host_labels(&open_vault(&db, "third master password")), ["web"]);
+        assert_eq!(host_labels(&open_vault(&bak, "second master password")), ["web"], "the vault replaced last is at altor.db.bak");
+        let first = PathBuf::from(format!("{}.1", bak.display()));
+        assert_eq!(host_labels(&open_vault(&first, MASTER)), ["old-host"], "the first one is not lost");
+        assert_eq!(old_vaults_in(&device.0).len(), 2, "both are offered as old vaults");
+    }
+
+    #[test]
     fn restoring_on_a_device_without_a_vault_can_use_the_backup_password_as_the_master_password() {
         let device = TempDir::new("device-first-run");
         let file = backup_file(&device, &[("a", "web")]);
@@ -1323,7 +1595,8 @@ mod tests {
         let store = Store::open(&db).unwrap();
         let mut open = Vault::unlock(store.clone(), MASTER).unwrap();
         let key = open.export_key();
-        let (done, written) = restore_into(store, &key, payload, RestoreMode::Merge, &sync::backup_path(&db), None).unwrap();
+        let seen = backup::plan(&open, &payload, Mode::Merge).rows;
+        let (done, written) = restored(restore_into(store, &key, payload, seen, RestoreMode::Merge, &sync::backup_path(&db), None));
 
         assert_eq!((done.added, done.replaced), (1, false));
         assert_eq!(host_labels(&open), ["web"], "the open vault has not re-read yet");
@@ -1342,12 +1615,111 @@ mod tests {
         let mut open = Vault::unlock(store.clone(), MASTER).unwrap();
         let key = open.export_key();
         let bak = sync::backup_path(&db);
-        let (done, written) = restore_into(store, &key, payload, RestoreMode::Replace, &bak, None).unwrap();
+        let (done, written) = restored(restore_into(store, &key, payload, Rows::default(), RestoreMode::Replace, &bak, None));
 
         assert!(done.replaced);
         open.reload(&written).unwrap();
         assert_eq!(host_labels(&open), ["db"], "the vault is exactly the backup");
         assert_eq!(host_labels(&open_vault(&bak, MASTER)), ["cache", "web"], "what it held is kept");
+    }
+
+    /// A restore that was carried out; fails the test when it was held back or failed.
+    fn restored(result: Result<Restored, String>) -> (RestoreDone, Vec<String>) {
+        match result.unwrap() {
+            Restored::Done(done, written) => (done, written),
+            Restored::Changed(_) => panic!("the restore was held back"),
+        }
+    }
+
+    #[test]
+    fn a_merge_that_finds_the_vault_changed_since_the_review_shows_the_new_review_and_writes_nothing() {
+        let device = TempDir::new("stale-changed");
+        let db = make_vault(&device, MASTER, &[("a", "web")]);
+        let payload = open_export(&backup_file(&device, &[("b", "db")]), FILE_PW);
+        let mut open = open_vault(&db, MASTER);
+        let seen = backup::plan(&open, &payload, Mode::Merge).rows;
+        assert_eq!(seen.hosts.new, 1, "the review promised one new host");
+
+        // Sync stores the same host before the restore is confirmed.
+        open_vault(&db, MASTER).put(host("b", "db")).unwrap();
+        let before = host_labels(&open_vault(&db, MASTER));
+
+        match merge_into(&mut open, &payload, &seen).unwrap() {
+            Merged::Changed(now) => assert_eq!((now.rows[0].new, now.rows[0].already), (0, 1), "the host is already here now"),
+            Merged::Done(_) => panic!("written from a review that no longer holds"),
+        }
+        assert_eq!(host_labels(&open_vault(&db, MASTER)), before, "nothing was written");
+    }
+
+    #[test]
+    fn a_merge_goes_ahead_when_the_vault_changed_in_a_way_that_leaves_the_review_true() {
+        let device = TempDir::new("stale-same");
+        let db = make_vault(&device, MASTER, &[("a", "web")]);
+        let payload = open_export(&backup_file(&device, &[("b", "db")]), FILE_PW);
+        let mut open = open_vault(&db, MASTER);
+        let seen = backup::plan(&open, &payload, Mode::Merge).rows;
+
+        open_vault(&db, MASTER).put(host("c", "cache")).unwrap();
+
+        assert!(matches!(merge_into(&mut open, &payload, &seen), Ok(Merged::Done(done)) if done.added == 1));
+        assert_eq!(host_labels(&open_vault(&db, MASTER)), ["cache", "db", "web"]);
+    }
+
+    #[test]
+    fn a_restore_that_fails_can_be_tried_again_without_the_backup_password() {
+        let device = TempDir::new("retry");
+        let db = make_vault(&device, MASTER, &[("a", "web")]);
+        let payload = open_export(&backup_file(&device, &[("b", "db")]), FILE_PW);
+        STATE.with(|s| s.borrow_mut().held = Some(Held { id: 7, payload, seen: Rows::default() }));
+        let store = Store::open(&db).unwrap();
+        let key = Vault::unlock(store.clone(), MASTER).unwrap().export_key();
+        let bak = sync::backup_path(&db);
+        let attempt = || {
+            let (payload, seen) = held_for_apply(7).expect("the opened backup is still held");
+            let result = restore_into(store.clone(), &key, payload, seen, RestoreMode::Replace, &bak, None);
+            settle_held(7, &result);
+            result
+        };
+
+        // Another copy of the app is in the middle of a replace of this vault.
+        let busy = File::options().write(true).create(true).truncate(false).open(format!("{}.lock", db.display())).unwrap();
+        busy.try_lock().unwrap();
+        assert!(attempt().is_err());
+        drop(busy);
+
+        assert!(matches!(attempt(), Ok(Restored::Done(..))), "the second attempt works with what was held");
+        assert!(held_for_apply(7).is_none(), "the items are gone once restored");
+    }
+
+    #[test]
+    fn a_replace_cut_short_is_finished_when_the_app_starts() {
+        let device = TempDir::new("pending");
+        let before = TempDir::new("pending-before");
+        let db = make_vault(&device, MASTER, &[("new", "after-replace")]);
+        let before_db = make_vault(&before, "old master password", &[("old", "before-replace")]);
+        // The state a killed replace leaves: the vault holds the new content, and the content it had before sits in a
+        // file beside the .bak, noted as saved. The note's key and wording are core's.
+        let id = "5b0f3c1e-1111-4222-8333-944455556666";
+        let saved = PathBuf::from(format!("{}.{id}", sync::backup_path(&db).display()));
+        fs::copy(&before_db, &saved).unwrap();
+        let store = Store::open(&db).unwrap();
+        store.set_meta("replace", &format!("replaced {id}")).unwrap();
+
+        settle_pending_replace(&store, &db).unwrap();
+        drop(store);
+
+        assert!(!saved.exists());
+        assert_eq!(host_labels(&open_vault(&sync::backup_path(&db), "old master password")), ["before-replace"]);
+        assert_eq!(host_labels(&open_vault(&db, MASTER)), ["after-replace"], "the vault itself is as the replace left it");
+    }
+
+    #[test]
+    fn what_a_merge_leaves_out_or_changes_on_its_own_is_said_under_the_review() {
+        assert!(review_notes(0, 0).is_empty());
+        assert_eq!(review_notes(2, 0).len(), 1);
+        assert!(review_notes(2, 0)[0].starts_with("2 known hosts are left out"));
+        assert!(review_notes(0, 1)[0].starts_with("1 port forward is added with auto-start off"));
+        assert_eq!(review_notes(1, 3).len(), 2);
     }
 
     #[test]
@@ -1378,6 +1750,98 @@ mod tests {
         save_last_export(&Store::open(&db).unwrap(), &last).unwrap();
         assert_eq!(load_last_export(&Store::open(&db).unwrap()), Some(last));
         assert_eq!(load_last_export(&Store::open(&store::db_path(&TempDir::new("never").0)).unwrap()), None);
+    }
+
+    #[test]
+    fn a_lock_screen_restore_works_on_a_new_machine_where_the_data_folder_does_not_exist_yet() {
+        let device = TempDir::new("first-run");
+        let file = backup_file(&device, &[("a", "web")]);
+        let db = store::db_path(&device.0.join("altor-shell"));
+
+        assert_eq!(restore_into_db(&db, &file, FILE_PW, None), Ok(1));
+        assert_eq!(host_labels(&open_vault(&db, FILE_PW)), ["web"]);
+    }
+
+    #[test]
+    fn a_damaged_vault_file_does_not_stop_the_restore_that_is_needed_because_of_it() {
+        let device = TempDir::new("damaged");
+        let file = backup_file(&device, &[("a", "web")]);
+        let db = store::db_path(&device.0);
+        let damaged = vec![7u8; 8192];
+        fs::write(&db, &damaged).unwrap();
+
+        assert_eq!(restore_into_db(&db, &file, FILE_PW, None), Ok(1));
+
+        assert_eq!(host_labels(&open_vault(&db, FILE_PW)), ["web"]);
+        assert_eq!(fs::read(sync::backup_path(&db)).unwrap(), damaged, "the damaged file is kept, not deleted");
+    }
+
+    #[test]
+    fn a_restore_is_refused_while_another_copy_is_replacing_the_vault_and_changes_nothing() {
+        let device = TempDir::new("pending-busy");
+        let before = TempDir::new("pending-busy-before");
+        let db = make_vault(&device, MASTER, &[("new", "after-replace")]);
+        let before_db = make_vault(&before, "old master password", &[("old", "before-replace")]);
+        let file = backup_file(&device, &[("a", "web")]);
+        let id = "5b0f3c1e-1111-4222-8333-944455556666";
+        let saved = PathBuf::from(format!("{}.{id}", sync::backup_path(&db).display()));
+        fs::copy(&before_db, &saved).unwrap();
+        Store::open(&db).unwrap().set_meta("replace", &format!("replaced {id}")).unwrap();
+        let busy = File::options().write(true).create(true).truncate(false).open(format!("{}.lock", db.display())).unwrap();
+        busy.try_lock().unwrap();
+
+        let refused = restore_into_db(&db, &file, FILE_PW, None).unwrap_err();
+
+        assert!(refused.contains("try again"), "{refused}");
+        assert!(saved.exists() && !sync::backup_path(&db).exists(), "nothing was settled or moved");
+        assert_eq!(host_labels(&open_vault(&db, MASTER)), ["after-replace"]);
+    }
+
+    #[test]
+    fn two_exports_at_once_do_not_write_into_each_others_file() {
+        let out = TempDir::new("parallel");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let slow = std::thread::scope(|scope| {
+            let dir = &out.0;
+            let slow = scope.spawn(move || {
+                save_unique(dir, "altor-backup-2026-12-10", |f| {
+                    f.write_all(b"first-half|")?;
+                    started_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    f.write_all(b"second-half")
+                })
+            });
+            started_rx.recv().unwrap();
+            let quick = save_unique(&out.0, "altor-backup-2026-12-10", |f| f.write_all(b"the other export"));
+            go_tx.send(()).unwrap();
+            (slow.join().unwrap(), quick)
+        });
+        let (slow, quick) = (slow.0.unwrap(), slow.1.unwrap());
+
+        assert_eq!(fs::read(slow).unwrap(), b"first-half|second-half");
+        assert_eq!(fs::read(quick).unwrap(), b"the other export");
+    }
+
+    #[test]
+    fn a_backup_that_finished_opening_after_the_dialog_closed_is_not_held() {
+        let payload = || Payload::default();
+        let open_at = session();
+        // The dialog is closed (or the vault locked) while the backup is being decrypted.
+        drop_held();
+        assert_eq!(hold_opened(open_at, payload(), Rows::default()), None);
+        assert!(STATE.with(|s| s.borrow().held.is_none()), "the decrypted items did not land anywhere");
+
+        assert!(hold_opened(session(), payload(), Rows::default()).is_some(), "an open dialog still gets its backup");
+    }
+
+    #[test]
+    fn the_restore_toast_names_the_file_the_previous_content_went_to_and_says_nothing_when_there_is_none() {
+        let done = |previous| RestoreDone { added: 0, copies: 0, already: 0, replaced: true, previous };
+        let moved = restore_toast(&done(Some(PathBuf::from("data").join("altor.db.bak.7b3c"))));
+        assert!(moved.contains("altor.db.bak.7b3c"), "{moved}");
+        let unchanged = restore_toast(&done(None));
+        assert!(!unchanged.contains(".bak") && !unchanged.contains("kept"), "{unchanged}");
     }
 
     #[test]

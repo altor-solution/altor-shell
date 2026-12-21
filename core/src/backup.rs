@@ -30,6 +30,7 @@ use crate::known_hosts::{base64_decode, host_port};
 use crate::secret_key::SecretKey;
 use crate::settings::{self, Settings, VAULT_ITEM_ID};
 use crate::store::{RawRow, Store, StoreError, db_path};
+use crate::sync::{DB_FILE_SUFFIXES, db_files_exist, free_numbered, move_db};
 use crate::vault::{
     ACCOUNT_SECRET_ID, Forward, ForwardKind, Group, Host, Item, ItemData, KEY_LEN, KIND_GROUP, KIND_HOST, KIND_KEY, KdfParams, Key, KnownHost, NONCE_LEN,
     SALT_LEN, TAG_LEN, UnlockedVault, Vault, VaultError, derive_kek, normalize_password_v2, random_bytes,
@@ -554,11 +555,14 @@ const STEP_SAVING: &str = "saving";
 const STEP_REPLACED: &str = "replaced";
 /// `meta` key that only exists to be written, with a value never used before.
 const META_REPLACE_FLUSH: &str = "replace_flush";
+/// `meta` key of the id of a replace, and the number under which it keeps the backup that was there before it.
+const META_REPLACE_KEPT: &str = "replace_kept";
 
 /// Makes the backup's items the vault's content, in one transaction, after saving the vault as it is now; that copy
-/// then takes the place of the file at `backup_path`. Password, account, sync settings and items of kinds this build
-/// does not know stay as they are. After an error the vault and the file at `backup_path` are as they were. When the
-/// vault already holds exactly the backup's items, neither is touched.
+/// then moves to `backup_path`. A backup already there is never deleted: it moves on to a free `<backup_path>.<n>`, as
+/// it may be the only copy of a vault. Password, account, sync settings and items of kinds this build does not know
+/// stay as they are. After an error the vault and the file at `backup_path` are as they were. When the vault already
+/// holds exactly the backup's items, neither is touched.
 ///
 /// What sync or another program stores meanwhile is replaced and saved too; [`BackupError::Busy`] when that does not
 /// stop, or while another running copy of the app replaces the content of the same vault.
@@ -596,7 +600,8 @@ pub fn replace_all(vault: &mut UnlockedVault, payload: Payload, backup_path: &Pa
 }
 
 /// Settles a [`replace_all`] that was cut short. If the vault was replaced, its previous content moves to
-/// `backup_path`; if not, the copy made of it is deleted and the file at `backup_path` stays. Needs no password and
+/// `backup_path`, and an earlier backup from there to a free `<backup_path>.<n>`; if not, the copy made of that
+/// content is deleted and the file at `backup_path` stays. Needs no password and
 /// does nothing when there is nothing to settle. Call when the app starts, with the vault's database open and before
 /// anything reads, moves or replaces it or the backup file. After an error, everything is still there for another try.
 /// [`BackupError::Busy`] means that another running copy of the app is in the middle of a replace, and settles it.
@@ -621,12 +626,11 @@ fn lock_replace(store: &Store) -> Result<File, BackupError> {
     }
 }
 
-/// The step the last replace reached and the file it saved the previous content to, while that file is there.
-fn unsettled(store: &Store, backup_path: &Path) -> Result<Option<(String, PathBuf)>, BackupError> {
+/// The step the last replace reached and its id, while the file it saved the previous content to is there.
+fn unsettled(store: &Store, backup_path: &Path) -> Result<Option<(String, String)>, BackupError> {
     let Some(state) = store.meta(META_REPLACE).map_err(VaultError::Store)? else { return Ok(None) };
     let Some((step, id)) = state.split_once(' ') else { return Ok(None) };
-    let saved = saved_path(backup_path, id);
-    Ok(saved.try_exists()?.then(|| (step.to_owned(), saved)))
+    Ok(saved_path(backup_path, id).try_exists()?.then(|| (step.to_owned(), id.to_owned())))
 }
 
 /// [`finish_replace`] for the holder of the lock.
@@ -639,9 +643,19 @@ fn settle_replace(store: &Store, backup_path: &Path) -> Result<(), BackupError> 
     // after one of the two files is gone.
     let unused = uuid::Uuid::new_v4().to_string();
     store.set_meta_flushed(META_REPLACE_FLUSH, &unused).map_err(VaultError::Store)?;
-    let Some((step, saved)) = unsettled(store, backup_path)? else { return Ok(()) };
+    let Some((step, id)) = unsettled(store, backup_path)? else { return Ok(()) };
+    let saved = saved_path(backup_path, &id);
     match step.as_str() {
-        STEP_REPLACED => rename_database(&saved, backup_path).map_err(|e| naming(backup_path, e))?,
+        STEP_REPLACED => {
+            check_replaceable(backup_path)?;
+            if db_files_exist(backup_path) {
+                let kept = place_for_earlier(store, backup_path, &id)?;
+                move_db(backup_path, &kept).map_err(|e| naming(backup_path, e))?;
+                // On disk before its name is taken.
+                flush_dir_of(backup_path)?;
+            }
+            fs::rename(&saved, backup_path).map_err(|e| naming(backup_path, e))?;
+        }
         STEP_SAVING => {
             // SQLite leaves one when it is killed while it writes the copy. First, as the copy is what is looked for.
             match fs::remove_file(with_suffix(&saved, "-journal")) {
@@ -653,6 +667,25 @@ fn settle_replace(store: &Store, backup_path: &Path) -> Result<(), BackupError> 
     }
     flush_dir_of(backup_path)?;
     Ok(())
+}
+
+/// Where the earlier backup goes to make room in the replace `id`. The number is noted before the first file moves: a
+/// kill can part a database from its log, and the next try has to bring the rest to the same place.
+fn place_for_earlier(store: &Store, backup_path: &Path, id: &str) -> Result<PathBuf, BackupError> {
+    let noted = store.meta(META_REPLACE_KEPT).map_err(VaultError::Store)?;
+    if let Some((of, n)) = noted.as_deref().and_then(|noted| noted.split_once(' '))
+        && of == id
+    {
+        let kept = saved_path(backup_path, n);
+        // Someone else's file in the way is not overwritten.
+        let taken = |suffix: &str| with_suffix(backup_path, suffix).exists() && with_suffix(&kept, suffix).exists();
+        if !DB_FILE_SUFFIXES.iter().any(|suffix| taken(suffix)) {
+            return Ok(kept);
+        }
+    }
+    let (n, kept) = free_numbered(backup_path);
+    store.set_meta_flushed(META_REPLACE_KEPT, &format!("{id} {n}")).map_err(VaultError::Store)?;
+    Ok(kept)
 }
 
 /// Moves the previous content of a vault just replaced to `backup_path`, and returns the file that holds it. The vault
@@ -670,15 +703,13 @@ fn saved_path(backup_path: &Path, id: &str) -> PathBuf {
     with_suffix(backup_path, &format!(".{id}"))
 }
 
-/// Fails when a file at `path` could not be replaced, before anything depends on it.
+/// Fails when a file at `path` could not make room, before anything depends on it.
 fn check_replaceable(path: &Path) -> io::Result<()> {
     let checked = match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => {
             Err(io::Error::new(io::ErrorKind::IsADirectory, "a folder is in the place of the backup file"))
         }
-        Ok(meta) if is_protected(&meta) => {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "the backup file is read-only"))
-        }
+
         // Onto itself: changes nothing, and Windows refuses it while another program has the file open.
         Ok(_) => fs::rename(path, path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -687,10 +718,6 @@ fn check_replaceable(path: &Path) -> io::Result<()> {
     checked.map_err(|e| naming(path, e))
 }
 
-/// Whether the system refuses to replace the file. Elsewhere than on Windows only its folder decides that.
-fn is_protected(meta: &fs::Metadata) -> bool {
-    cfg!(windows) && meta.permissions().readonly()
-}
 
 /// `e` with the file the user has to look at.
 fn naming(path: &Path, e: io::Error) -> io::Error {
@@ -726,46 +753,6 @@ fn flush_dir_of(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     let _ = path;
-    Ok(())
-}
-
-/// Renames a closed database together with its log, if it has one, to a name not in use.
-fn rename_with_log(from: &Path, to: &Path) -> io::Result<()> {
-    let (wal, new_wal) = (with_suffix(from, "-wal"), with_suffix(to, "-wal"));
-    match fs::rename(&wal, &new_wal) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    fs::rename(from, to).inspect_err(|_| {
-        let _ = fs::rename(&new_wal, &wal);
-    })
-}
-
-/// Renames a closed database without a log onto `to`. A write-ahead log of the database that was there would be
-/// replayed into the new one, so it steps aside first, and comes back when the rename fails.
-fn rename_database(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::metadata(to).is_ok_and(|meta| is_protected(&meta)) {
-        // Protected since the replace began. Waiting for that to end would block every later replace, so the file the
-        // user wants to keep makes room instead, under a name of its own.
-        let kept = with_suffix(to, &format!(".read-only-{}", uuid::Uuid::new_v4()));
-        rename_with_log(to, &kept)?;
-    }
-    let wal = with_suffix(to, "-wal");
-    let aside = with_suffix(to, "-wal.old");
-    let moved = match fs::rename(&wal, &aside) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e),
-    };
-    if let Err(e) = fs::rename(from, to) {
-        if moved {
-            let _ = fs::rename(&aside, &wal);
-        }
-        return Err(e);
-    }
-    // Best effort: neither file is ever read again.
-    let _ = fs::remove_file(&aside);
-    let _ = fs::remove_file(with_suffix(to, "-shm"));
     Ok(())
 }
 
@@ -1467,6 +1454,11 @@ mod tests {
             names
         }
 
+        /// Where the earlier backup goes when it makes room.
+        fn kept(&self) -> PathBuf {
+            with_suffix(&self.bak, ".1")
+        }
+
         /// What the next start does.
         fn restart(&self) -> Result<(), BackupError> {
             finish_replace(&Store::open(&self.db).unwrap(), &self.bak)
@@ -1507,7 +1499,44 @@ mod tests {
                 scene.restart().unwrap();
             }
             assert_eq!((labels(&scene.db), labels(&scene.bak)), (vec!["restored".into()], vec!["current".into()]));
-            assert_eq!(scene.files(), ["altor.db", "altor.db.bak"]);
+            assert_eq!(labels(&scene.kept()), ["earlier"]);
+            assert_eq!(scene.files(), ["altor.db", "altor.db.bak", "altor.db.bak.1"]);
+        }
+    }
+
+    #[test]
+    fn a_kill_while_the_earlier_backup_makes_room_loses_no_file() {
+        // The files that had moved by then, in any order the disk may have kept.
+        let moved: [&[&str]; 7] =
+            [&[], &[""], &["-wal"], &["-journal"], &["", "-wal"], &["-wal", "-journal"], &["", "-wal", "-journal"]];
+        for moved in moved {
+            let (scene, mut vault) = Scene::new();
+            // The earlier backup has its content in the log only.
+            let other = tempfile::tempdir().unwrap();
+            let open = vault_at(&db_path(other.path()), &["earlier"]);
+            for suffix in ["", "-wal"] {
+                fs::copy(with_suffix(&db_path(other.path()), suffix), with_suffix(&scene.bak, suffix)).unwrap();
+            }
+            drop(open);
+            fs::write(with_suffix(&scene.bak, "-journal"), b"").unwrap();
+            // A log nobody claims has the first number.
+            fs::write(with_suffix(&scene.kept(), "-wal"), b"stray").unwrap();
+            let kept = with_suffix(&scene.bak, ".2");
+
+            let id = save_previous(&vault.store, &scene.bak).unwrap();
+            commit(&mut vault, &scene, &id).unwrap();
+            assert_eq!(place_for_earlier(&vault.store, &scene.bak, &id).unwrap(), kept);
+            for suffix in moved {
+                fs::rename(with_suffix(&scene.bak, suffix), with_suffix(&kept, suffix)).unwrap();
+            }
+            drop(vault);
+            for _ in 0..2 {
+                scene.restart().unwrap();
+                let files = [&scene.db, &scene.bak, &kept].map(|file| labels(file));
+                assert_eq!(files, [["restored"], ["current"], ["earlier"]], "{moved:?}");
+                assert_eq!(scene.files(), ["altor.db", "altor.db.bak", "altor.db.bak.2", "altor.db.bak.2-journal"]);
+                assert!(!with_suffix(&scene.bak, "-wal").exists());
+            }
         }
     }
 
@@ -1537,42 +1566,18 @@ mod tests {
         fs::set_permissions(path, permissions).unwrap();
     }
 
-    /// Windows refuses to replace a read-only file, and would do so only after the vault was replaced.
+    /// Windows refuses to replace a read-only file, but not to rename it.
     #[cfg(windows)]
     #[test]
-    fn a_write_protected_backup_file_refuses_a_replace_before_anything_is_written() {
+    fn a_write_protected_backup_file_makes_room_like_any_other() {
         let (scene, mut vault) = Scene::new();
         set_read_only(&scene.bak, true);
-        let rows = vault.store.rows().unwrap();
-        let refused = replace_all(&mut vault, scene.payload.clone(), &scene.bak);
-        set_read_only(&scene.bak, false);
-        assert!(refused.unwrap_err().to_string().contains("altor.db.bak"));
-        assert_eq!(vault.store.rows().unwrap(), rows);
-        assert_eq!(vault.store.meta(META_REPLACE).unwrap(), None);
-        assert_eq!(labels(&scene.bak), ["earlier"]);
-
-        replace_all(&mut vault, scene.payload.clone(), &scene.bak).unwrap();
-        assert_eq!(labels(&scene.bak), ["current"]);
+        let replaced = replace_all(&mut vault, scene.payload.clone(), &scene.bak).unwrap();
+        assert_eq!(replaced.previous.as_ref(), Some(&scene.bak));
+        assert_eq!((labels(&scene.bak), labels(&scene.kept())), (vec!["current".into()], vec!["earlier".into()]));
+        assert!(fs::metadata(scene.kept()).unwrap().permissions().readonly());
+        set_read_only(&scene.kept(), false);
     }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_backup_file_protected_after_a_replace_neither_blocks_the_next_one_nor_is_lost() {
-        let (scene, mut vault) = Scene::new();
-        let id = save_previous(&vault.store, &scene.bak).unwrap();
-        commit(&mut vault, &scene, &id).unwrap();
-        set_read_only(&scene.bak, true);
-        scene.restart().unwrap();
-        assert_eq!(labels(&scene.bak), ["current"]);
-        let files = scene.files();
-        assert_eq!(files.len(), 3, "{files:?}");
-        let kept = scene.dir.path().join(files.iter().find(|name| name.contains("read-only")).unwrap());
-        assert_eq!(labels(&kept), ["earlier"]);
-        set_read_only(&kept, false);
-        replace_all(&mut vault, Payload::default(), &scene.bak).unwrap();
-        assert_eq!(labels(&scene.bak), ["restored"]);
-    }
-
     /// Not a test by itself: the other process of the test below.
     #[test]
     fn a_vault_opened_and_closed_in_a_process_of_its_own() {
@@ -1758,7 +1763,8 @@ mod tests {
             scene.restart().unwrap();
             let want = if killed { ["current", "earlier"] } else { ["restored", "current"] };
             assert_eq!((labels(&scene.db), labels(&scene.bak)), (vec![want[0].into()], vec![want[1].into()]));
-            assert_eq!(scene.files(), ["altor.db", "altor.db.bak"]);
+            let files = ["altor.db", "altor.db.bak", "altor.db.bak.1"];
+            assert_eq!(scene.files(), files[..if killed { 2 } else { 3 }]);
         }
     }
 
@@ -1817,7 +1823,7 @@ mod tests {
         assert_eq!(vault.items().count(), 1);
         drop(vault);
         assert_eq!((labels(&scene.db), labels(&scene.bak)), (vec!["restored".into()], vec!["current".into(), "late-0".into()]));
-        assert_eq!(scene.files(), ["altor.db", "altor.db.bak"]);
+        assert_eq!(scene.files(), ["altor.db", "altor.db.bak", "altor.db.bak.1"]);
     }
 
     #[test]

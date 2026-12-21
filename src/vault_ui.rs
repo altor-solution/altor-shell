@@ -189,6 +189,8 @@ fn boot_at(db: &Path, keys: &dyn KeyStore, now: i64) -> Result<(Boot, Option<Str
         return Ok((Boot::Create(None), None));
     }
     let store = Store::open(db).map_err(|e| e.to_string())?;
+    // A replace cut short last time is settled before anything reads the database or moves it.
+    backup_ui::settle_at_start(&store, db);
     let Some(row) = store.vault_row().map_err(|e| e.to_string())? else {
         return Ok((Boot::Create(Some(store)), None));
     };
@@ -1477,6 +1479,9 @@ fn run_setup(ui: &App, cfg: SyncConfig, password: Zeroizing<String>, remember: b
     let saved = cfg.clone();
     let weak = ui.as_weak();
     let job = async move {
+        // The folder exists and an unfinished replace is settled before the database is swapped out.
+        let prepared = db.clone();
+        tokio::task::spawn_blocking(move || backup_ui::prepare_vault_swap(&prepared)).await.map_err(|e| e.to_string())??;
         sync::bootstrap_replacing(&cfg, &password, &db).await.map_err(|e| setup_error(&e))?;
         // Key derivation is slow: kept off the runtime's workers, which also carry the SSH connections.
         tokio::task::spawn_blocking(move || {
@@ -1558,16 +1563,35 @@ where
 {
     let Some(gate) = gate() else { return done(ui, Err("The vault is not ready.".to_owned().into())) };
     let Some(db) = gate.db.clone() else { return done(ui, Err("No home directory: the vault cannot be stored.".to_owned().into())) };
+    let v = ui.global::<VaultUi>();
+    if v.get_busy() {
+        return done(ui, Err("Another step is still running. Wait for it to finish, then try again.".to_owned().into()));
+    }
+    v.set_busy(true);
     // The new vault's file starts without this device's choice of period.
     let days = remember_days();
     // The file is renamed: every handle on it is closed first (Windows refuses otherwise), the engine's included.
     stop_engine(&gate, true);
-    wait_stopped(&gate);
+    // The engine lets go of its handle within its final push; the worker waits for that, not the window.
+    let stopping = gate.sync.borrow_mut().stopping.take();
     drop(gate.vault.borrow_mut().take());
     drop(gate.store.borrow_mut().take());
     let weak = ui.as_weak();
-    run_job(job(db, days), move |result: Result<Swapped<T>, E>| {
+    let swap = job(db.clone(), days);
+    let job = async move {
+        on_blocking_pool(move || {
+            if let Some((stopped, _events, deadline)) = stopping {
+                let _ = stopped.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            // The folder exists and an unfinished replace is settled before the database is swapped out.
+            backup_ui::prepare_vault_swap(&db)
+        })
+        .await?;
+        swap.await
+    };
+    run_job(job, move |result: Result<Swapped<T>, E>| {
         let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) else { return };
+        ui.global::<VaultUi>().set_busy(false);
         match result {
             Ok(Swapped { store, vault, warning, session, value }) => {
                 *gate.store.borrow_mut() = Some(store);
