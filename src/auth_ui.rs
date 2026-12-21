@@ -13,11 +13,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use altor_shell_core::account::{self as core_account, AccountError, ServerMode, SetupLink};
 use altor_shell_core::secret_key::{SecretKey, SecretKeyError};
 use altor_shell_core::store::Store;
-use altor_shell_core::vault::{KIND_HOST, KIND_KEY, Vault};
+use altor_shell_core::vault::{KIND_HOST, KIND_KEY, KIND_SETTINGS, Vault};
 use slint::{ComponentHandle, Timer, TimerMode};
 use zeroize::Zeroizing;
 
-use crate::account::{NewAccount, SetUp, SetUpError, SignIn, SignInError, VaultAccount};
+use crate::account::{Earlier, NewAccount, SetUp, SetUpError, SignIn, SignInError, VaultAccount};
 use crate::app_ctx::AppCtx;
 use crate::backup_ui::{NOT_BUILT, file_name_of};
 use crate::vault_ui::{Prompt, Swapped};
@@ -859,7 +859,7 @@ fn clear_setup_form(ui: &App) {
 
 /// Sets an account up with the link or code in the form, in a new vault under `password`. Over another vault the user
 /// is asked first, once the server is known to keep accounts; the vault an earlier try of the same setup left is gone on
-/// with.
+/// with, after asking when there is something in it: the account gets that too.
 fn setup_with_code(ui: &App, password: Zeroizing<String>, confirm: &str, remember: bool) {
     let b = ui.global::<AuthBridge>();
     if b.get_setup_status().busy {
@@ -886,7 +886,7 @@ fn setup_with_code(ui: &App, password: Zeroizing<String>, confirm: &str, remembe
     let (store, asked) = (vault_ui::store(), req.clone());
     let job = async move {
         let server = asked.link.server.clone();
-        let find = move || store.map_or(Ok(false), |s| account::earlier_setup(&s, &asked.link, &asked.password).map(|vault| vault.is_some()));
+        let find = move || store.map_or(Ok(false), |s| account::earlier_setup(&s, &asked.link, &asked.password).map(|earlier| matches!(earlier, Earlier::GoesOn(_))));
         let goes_on = vault_ui::on_blocking_pool(find).await?;
         if !goes_on {
             account::expect_accounts(&server).await.map_err(|e| account::set_up_error(&e, &server))?;
@@ -898,7 +898,24 @@ fn setup_with_code(ui: &App, password: Zeroizing<String>, confirm: &str, remembe
         let Some(ui) = weak.upgrade() else { return };
         let b = ui.global::<AuthBridge>();
         match goes_on {
-            Ok(true) => return run_account_setup(&ui, req, false),
+            Ok(true) => {
+                let counts = vault_ui::live_counts().unwrap_or_default();
+                if !counts.iter().any(|(kind, n)| *n > 0 && kind != KIND_SETTINGS) {
+                    return run_account_setup(&ui, req, false);
+                }
+                b.set_setup_status(status(false, ""));
+                let title = format!("Set up {} with this device's vault?", req.link.login);
+                let body = format!(
+                    "This vault has the Secret Key of an earlier setup of this account, so it is used again instead of a new one. Everything in it ({}) goes to the account and to its other devices.",
+                    counts_text(&counts)
+                );
+                let (held, weak) = (RefCell::new(Some(req)), ui.as_weak());
+                return overlay::show_confirm(&ui, &title, &body, "Use this vault", "Cancel", false, move || {
+                    if let (Some(ui), Some(req)) = (weak.upgrade(), held.borrow_mut().take()) {
+                        run_account_setup(&ui, req, false);
+                    }
+                });
+            }
             Ok(false) => b.set_setup_status(status(false, "")),
             Err(why) => return b.set_setup_status(status(false, &why)),
         }
@@ -944,7 +961,7 @@ fn run_account_setup(ui: &App, req: SetUp, replacing: bool) {
                 b.set_setup_pending(account::setup_pending(&e, &server).into());
                 String::new()
             }
-            Err(SetUpError::Undone(e) | SetUpError::Kept { error: e, .. }) => account::set_up_error(&e, &server),
+            Err(SetUpError::Undone(e) | SetUpError::SetAside(e) | SetUpError::OtherPassword(e) | SetUpError::Kept { error: e, .. }) => account::set_up_error(&e, &server),
             Err(SetUpError::Failed(why)) => why,
         };
         b.set_setup_finishing(false);
@@ -1739,11 +1756,11 @@ pub(crate) mod tests {
             let dir = TempDir::new();
             let store = Store::open(&dir.db()).unwrap();
             let mut vault = Vault::create(store.clone(), PW, altor_shell_core::vault::KdfParams::default()).unwrap();
-            let submit = |app: &Launched, server: &str, code: &str, password: &str| {
+            let submit = |app: &Launched, server: &str, login: &str, code: &str, password: &str| {
                 let b = app.ui.global::<AuthBridge>();
                 b.set_setup_text(code.into());
                 b.set_setup_server(server.into());
-                b.set_setup_login("alice".into());
+                b.set_setup_login(login.into());
                 b.invoke_setup_with_code(password.into(), password.into(), false);
                 app.wait(|ui| !ui.global::<AuthBridge>().get_setup_status().busy);
                 let modal = app.ui.global::<Ov>().get_modal();
@@ -1752,22 +1769,30 @@ pub(crate) mod tests {
             };
 
             let app = Launched::over(&dir, MemDeviceSecrets::default());
-            let (modal, error) = submit(&app, "http://127.0.0.1:9", &alice.code, NEW_PW);
+            let (modal, error) = submit(&app, "http://127.0.0.1:9", "alice", &alice.code, NEW_PW);
             assert_eq!(modal, "", "the server cannot be reached");
             assert_ne!(error, "");
-            assert_eq!(submit(&app, &alice.server, &alice.code, NEW_PW), (REPLACE_MODAL.to_owned(), String::new()));
+            assert_eq!(submit(&app, &alice.server, "alice", &alice.code, NEW_PW), (REPLACE_MODAL.to_owned(), String::new()));
             drop(app);
 
             // Left unfinished, under the password of that time.
-            let mistyped = SetupLink { code: Zeroizing::new("not-the-code".into()), ..bob };
+            let mistyped = SetupLink { code: Zeroizing::new("not-the-code".into()), ..bob.clone() };
             let device = account::this_device(None);
             let sent = core_account::register(&server.url, &mistyped, &store, &mut vault, PW, &device, |_: &SecretKey| Ok(()));
             assert!(runtime.block_on(sent).is_err());
-            drop((vault, store));
+            vault.put(crate::account::tests::host("web")).unwrap();
+            drop(vault);
             let app = Launched::over(&dir, MemDeviceSecrets::default());
-            let (modal, error) = submit(&app, &alice.server, &alice.code, NEW_PW);
+            let (modal, error) = submit(&app, &alice.server, "alice", &alice.code, NEW_PW);
             assert_eq!(modal, "", "its Secret Key must not go out of sight");
             assert!(error.contains("isn't finished"), "{error}");
+            drop(app);
+
+            // Given up, then set up again: the account would get what is in the vault.
+            core_account::cancel_register(&store, &Vault::unlock(store.clone(), PW).unwrap()).unwrap();
+            let app = Launched::over(&dir, MemDeviceSecrets::default());
+            assert_eq!(submit(&app, &bob.server, "bob", &bob.code, PW).0, "confirm");
+            assert!(app.ui.global::<Ov>().get_modal_body().contains("1 host"));
         });
     }
 
