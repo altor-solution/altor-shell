@@ -43,6 +43,12 @@ export component AuthAccountForm inherits VerticalLayout {
             pw.focus-input();
         }
     }
+    // What was typed goes when another tab is picked: the form itself stays in place, out of sight.
+    property <AuthMode> tab: AuthBridge.mode;
+    changed tab => {
+        root.password = "";
+        root.secret-key = "";
+    }
     function edited() {
         AuthBridge.login-refused = false;
         AuthBridge.cloud-status = { busy: false, error: "" };
@@ -180,6 +186,12 @@ export component AuthAccountUnlock inherits AuthViewBody {
     error: AuthBridge.cloud-unlock-status.error;
     property <int> tick: AuthBridge.focus-tick;
     changed tick => { if root.active { pw.focus-input(); } }
+    // As in the sign-in form, what was typed does not outlast its tab.
+    property <AuthMode> tab: AuthBridge.mode;
+    changed tab => {
+        root.password = "";
+        root.secret-key = "";
+    }
     function edited() {
         AuthBridge.cloud-unlock-status = { busy: false, error: "" };
     }
@@ -199,6 +211,9 @@ export component AuthAccountUnlock inherits AuthViewBody {
     if root.needs-key && AuthBridge.unlock-key-mismatch: AuthCallout {
         AuthNote { text: "The Secret Key saved on this device doesn't match this vault. Enter the one from your Emergency Kit; it may be an older or newer key than the one saved here."; }
     }
+    if AuthBridge.unlock-key-changed: AuthCallout {
+        AuthNote { text: "Your Secret Key was changed on another device, and maybe your master password too. Enter the new ones. Your earlier password still opens this vault if you leave the Secret Key empty."; }
+    }
     pw := AuthField {
         label: "Master password";
         placeholder: "Master password";
@@ -217,7 +232,7 @@ export component AuthAccountUnlock inherits AuthViewBody {
         letter-spacing: 0.39px;
         enabled: !root.busy;
         text <=> root.secret-key;
-        hint: AuthBridge.unlock-key-mismatch ? "In your Emergency Kit, or in Settings → Account on a signed-in device." : "No Secret Key is saved on this device. Enter the one from your Emergency Kit.";
+        hint: AuthBridge.unlock-key-mismatch || AuthBridge.unlock-key-changed ? "In your Emergency Kit, or in Settings → Account on a signed-in device." : "No Secret Key is saved on this device. Enter the one from your Emergency Kit.";
         edited(t) => {
             root.secret-key = AuthBridge.format-secret-key(t);
             root.edited();

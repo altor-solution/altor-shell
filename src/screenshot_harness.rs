@@ -42,7 +42,8 @@
 //! - account vaults, first run: auth-cloud-server (the account server unfolded), auth-cloud-error (a refused sign-in),
 //!   auth-cloud-narrow (the smallest window), auth-self-accounts / auth-self-error (a server that keeps accounts); over
 //!   the locked demo vault, drawn as an account's: auth-unlock-account, auth-unlock-self (on a server of one's own),
-//!   auth-unlock-key (its Secret Key asked for), auth-unlock-key-wrong; auth-replace (the question before an account
+//!   auth-unlock-key (its Secret Key asked for), auth-unlock-key-wrong, auth-unlock-key-changed (changed on another
+//!   device); auth-replace (the question before an account
 //!   replaces the demo vault); once open: account-new-password, account-new-key, account-finish, account-finish-code,
 //!   account-finish-out, settings-account, settings-signed-out, settings-signed-out-key;
 //! - more of the lock screen's motion:
@@ -174,7 +175,7 @@ const EXPORT_SAME_SWITCH: (f32, f32) = (465.0, 464.0);
 const OLD_VAULT_REPLACED_AT: u64 = 1_796_731_200;
 /// Lock-screen pages: they show once the lock screen is up, the vault still locked. The first-run ones run without the
 /// demo vault (`ALTOR_NO_SEED`); the others keep it locked (`LOCKED_VAULT_PAGES`).
-const LOCK_PAGES: [&str; 21] = [
+const LOCK_PAGES: [&str; 22] = [
     "auth-local",
     "auth-local-restore",
     "auth-unlock",
@@ -195,9 +196,10 @@ const LOCK_PAGES: [&str; 21] = [
     "auth-unlock-self",
     "auth-unlock-key",
     "auth-unlock-key-wrong",
+    "auth-unlock-key-changed",
     "auth-replace",
 ];
-const LOCKED_VAULT_PAGES: [&str; 8] = [
+const LOCKED_VAULT_PAGES: [&str; 9] = [
     "auth-unlock",
     "auth-switch",
     "export-locked",
@@ -205,6 +207,7 @@ const LOCKED_VAULT_PAGES: [&str; 8] = [
     "auth-unlock-self",
     "auth-unlock-key",
     "auth-unlock-key-wrong",
+    "auth-unlock-key-changed",
     "auth-replace",
 ];
 /// How long after the lock screen comes up a lock-screen page sets itself up: the window is showing by then.
@@ -566,6 +569,11 @@ fn show_on_lock_screen(ui: &App, page: &str, scale: f32) {
             account_vault(ui, AuthMode::Cloud, false);
             b.set_unlock_key_mismatch(true);
             b.set_cloud_unlock_status(refused("That Secret Key doesn't match this vault."));
+        }
+        "auth-unlock-key-changed" => {
+            account_vault(ui, AuthMode::SelfHosted, false);
+            b.set_unlock_key_changed(true);
+            b.set_cloud_unlock_status(refused("That password doesn't open this vault."));
         }
         "auth-replace" => {
             b.set_mode(AuthMode::Cloud);

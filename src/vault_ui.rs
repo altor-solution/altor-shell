@@ -571,6 +571,11 @@ fn keychain() -> Arc<dyn KeyStore> {
 
 /// Where accounts' Secret Keys and sessions are kept; debug builds pointed at a throwaway data directory keep none.
 pub(crate) fn device_secrets() -> Arc<dyn DeviceSecrets> {
+    // A test never reaches the OS keychain.
+    #[cfg(test)]
+    if let Some(secrets) = crate::device_secrets::tests::ON_THIS_THREAD.with_borrow(Clone::clone) {
+        return secrets;
+    }
     #[cfg(debug_assertions)]
     if crate::screenshot_harness::active() {
         return Arc::new(crate::screenshot_harness::NoKeychain);
@@ -1924,16 +1929,24 @@ pub(crate) mod tests {
         assert!(matches!(boot(&dir.db(), &keys), Ok((Boot::Unlocked(..), None))));
     }
 
-    /// The app on this test's thread: Windows lets winit's event loop live off the main thread. The loop never runs,
-    /// and winit allows one per process, so only this test builds it.
+    /// The app, on the thread of `auth_ui::tests::on_ui_thread`: Windows lets winit's event loop live off the main thread.
     #[cfg(windows)]
-    fn test_app() -> App {
+    pub(crate) fn test_app() -> App {
         use slint::winit_030::winit::event_loop::EventLoop;
         use slint::winit_030::winit::platform::windows::EventLoopBuilderExtWindows;
-        let mut events = EventLoop::with_user_event();
-        events.with_any_thread(true);
-        slint::BackendSelector::new().with_winit_event_loop_builder(events).select().unwrap();
+        static BACKEND: std::sync::Once = std::sync::Once::new();
+        BACKEND.call_once(|| {
+            let mut events = EventLoop::with_user_event();
+            events.with_any_thread(true);
+            slint::BackendSelector::new().with_winit_event_loop_builder(events).select().unwrap();
+        });
         App::new().unwrap()
+    }
+
+    /// Lets go of the vault gate, and so of the files it holds open.
+    #[cfg(windows)]
+    pub(crate) fn drop_gate() {
+        GATE.with(|g| g.borrow_mut().take());
     }
 
     /// Settings → Security → Remember on this device, then Lock: the lock screen's switch shows the choice the user
@@ -1942,6 +1955,11 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn locking_shows_remember_as_the_user_left_it() {
+        crate::auth_ui::tests::on_ui_thread(remember_as_the_user_left_it);
+    }
+
+    #[cfg(windows)]
+    fn remember_as_the_user_left_it() {
         let ui = test_app();
         for remember in [false, true] {
             let dir = TempDir::new();
