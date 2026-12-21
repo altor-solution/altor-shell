@@ -15,8 +15,12 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::secret_key::{self, SecretKey};
 use crate::settings::Settings;
 use crate::store::{RawRow, Store, StoreError, VaultRow};
+
+mod credentials;
+pub use credentials::*;
 
 /// Length of the vault key and the KEK.
 pub const KEY_LEN: usize = 32;
@@ -50,6 +54,7 @@ pub const KIND_KEY: &str = "key";
 pub const KIND_FORWARD: &str = "forward";
 pub const KIND_KNOWN_HOST: &str = "known_host";
 pub const KIND_SETTINGS: &str = "settings";
+pub const KIND_ACCOUNT_SECRET: &str = "account_secret";
 
 // ---------------------------------------------------------------------------------------------
 // Errors
@@ -76,6 +81,14 @@ pub enum VaultError {
     /// `create` was called on a store that already holds a vault.
     AlreadyExists,
     WrongPassword,
+    /// The vault belongs to an account: the password alone does not open it.
+    SecretKeyRequired,
+    /// The Secret Key is not the one this vault names.
+    WrongSecretKey,
+    /// Not possible on an account vault, whose credentials change together with the server's.
+    AccountVault,
+    /// The vault row was replaced after the change was prepared; nothing was written.
+    Stale,
     /// A remembered key that does not belong to this vault.
     WrongKey,
     /// KDF parameters outside the accepted bounds; Argon2 was not run.
@@ -102,6 +115,10 @@ impl fmt::Display for VaultError {
             VaultError::NoVault => f.write_str("no vault has been created yet"),
             VaultError::AlreadyExists => f.write_str("a vault already exists"),
             VaultError::WrongPassword => f.write_str("wrong master password"),
+            VaultError::SecretKeyRequired => f.write_str("this vault needs the Secret Key of its account"),
+            VaultError::WrongSecretKey => f.write_str("this Secret Key does not belong to this vault"),
+            VaultError::AccountVault => f.write_str("the password of an account vault is changed through its account"),
+            VaultError::Stale => f.write_str("the vault changed in the meantime"),
             VaultError::WrongKey => f.write_str("the remembered key does not unlock this vault"),
             VaultError::BadKdfParams => f.write_str("vault key derivation parameters are invalid"),
             VaultError::CorruptVaultRow => f.write_str("vault record is corrupt"),
@@ -147,7 +164,7 @@ impl From<StoreError> for VaultError {
 
 /// Argon2id parameters, stored as JSON `{alg, m, t, p, v}` next to the salt and always read
 /// back from the row, so raising [`KdfParams::default`] never locks out an existing vault.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct KdfParams {
     pub alg: String,
     /// Memory in KiB.
@@ -157,6 +174,19 @@ pub struct KdfParams {
     /// Lanes.
     pub p: u32,
     pub v: u32,
+    /// [`KDF_PASSWORD_ONLY`] or [`KDF_WITH_SECRET_KEY`]. This and the fields below are stored for account vaults only.
+    #[serde(default = "first_version")]
+    pub kdf_version: u32,
+    /// Id of the Secret Key an account vault needs.
+    #[serde(default)]
+    pub sk_id: Option<String>,
+    /// Counts the vault keys an account vault has had.
+    #[serde(default = "first_version")]
+    pub key_version: u32,
+}
+
+fn first_version() -> u32 {
+    1
 }
 
 impl Default for KdfParams {
@@ -168,6 +198,9 @@ impl Default for KdfParams {
             t: 3,
             p: 4,
             v: KDF_VERSION,
+            kdf_version: KDF_PASSWORD_ONLY,
+            sk_id: None,
+            key_version: first_version(),
         }
     }
 }
@@ -176,7 +209,13 @@ impl KdfParams {
     /// Rejects parameters (and salt) outside the hard bounds. Must pass before Argon2 runs on
     /// any params that came from storage or the network: Argon2 caps neither memory nor time.
     pub fn check(&self, salt: &[u8]) -> Result<(), VaultError> {
-        let ok = self.alg == KDF_ALG
+        let versions_ok = match (self.kdf_version, &self.sk_id) {
+            (KDF_PASSWORD_ONLY, None) => self.key_version == first_version(),
+            (KDF_WITH_SECRET_KEY, Some(id)) => secret_key::is_valid_id(id),
+            _ => false,
+        };
+        let ok = versions_ok
+            && self.alg == KDF_ALG
             && self.v == KDF_VERSION
             && self.m <= KDF_MAX_M_KIB
             && (1..=KDF_MAX_T).contains(&self.t)
@@ -203,6 +242,18 @@ impl KdfParams {
 }
 
 fn derive_kek(
+    password: &str,
+    salt: &[u8],
+    params: &KdfParams,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
+    // A password-only key under params that name a Secret Key would make a vault nothing can open.
+    if params.kdf_version != KDF_PASSWORD_ONLY {
+        return Err(VaultError::SecretKeyRequired);
+    }
+    argon2id(password, salt, params)
+}
+
+fn argon2id(
     password: &str,
     salt: &[u8],
     params: &KdfParams,
@@ -279,7 +330,9 @@ fn item_aad(id: &str, kind: &str, deleted: bool, updated_at: i64) -> Vec<u8> {
 
 /// The vault document fields the MAC covers, length-prefixed so no two documents encode alike: `vault_id`, `salt`,
 /// the KDF parameters (as parsed values, so the JSON key order the sync server may change does not matter),
-/// `wrapped_key`, `key_check` and `updated_at`. `None` when the parameters do not parse.
+/// `wrapped_key`, `key_check` and `updated_at`; for an account vault also its versions and Secret Key id (a
+/// password-only vault encodes as it always has, or the MACs already stored would stop verifying). `None` when the
+/// parameters do not parse.
 fn doc_aad(row: &VaultRow) -> Option<Vec<u8>> {
     let params: KdfParams = serde_json::from_str(&row.kdf_params).ok()?;
     let mut aad = DOC_AAD_PREFIX.to_vec();
@@ -289,6 +342,13 @@ fn doc_aad(row: &VaultRow) -> Option<Vec<u8>> {
     }
     for n in [params.m, params.t, params.p, params.v] {
         aad.extend_from_slice(&n.to_be_bytes());
+    }
+    if params.kdf_version != KDF_PASSWORD_ONLY {
+        let sk_id = params.sk_id?;
+        aad.extend_from_slice(&params.kdf_version.to_be_bytes());
+        aad.extend_from_slice(&u32::try_from(sk_id.len()).ok()?.to_be_bytes());
+        aad.extend_from_slice(sk_id.as_bytes());
+        aad.extend_from_slice(&params.key_version.to_be_bytes());
     }
     aad.extend_from_slice(&row.updated_at.to_be_bytes());
     aad.extend_from_slice(DOC_AAD_SUFFIX);
@@ -460,6 +520,7 @@ pub enum ItemData {
     Forward(Forward),
     KnownHost(KnownHost),
     Settings(Settings),
+    AccountSecret(AccountSecret),
 }
 
 impl ItemData {
@@ -471,6 +532,7 @@ impl ItemData {
             ItemData::Forward(_) => KIND_FORWARD,
             ItemData::KnownHost(_) => KIND_KNOWN_HOST,
             ItemData::Settings(_) => KIND_SETTINGS,
+            ItemData::AccountSecret(_) => KIND_ACCOUNT_SECRET,
         }
     }
 
@@ -482,6 +544,7 @@ impl ItemData {
             ItemData::Forward(v) => serde_json::to_vec(v),
             ItemData::KnownHost(v) => serde_json::to_vec(v),
             ItemData::Settings(v) => serde_json::to_vec(v),
+            ItemData::AccountSecret(v) => serde_json::to_vec(v),
         };
         bytes.map(Zeroizing::new).map_err(VaultError::Encode)
     }
@@ -495,6 +558,7 @@ impl ItemData {
             KIND_FORWARD => serde_json::from_slice(bytes).ok().map(ItemData::Forward),
             KIND_KNOWN_HOST => serde_json::from_slice(bytes).ok().map(ItemData::KnownHost),
             KIND_SETTINGS => serde_json::from_slice(bytes).ok().map(ItemData::Settings),
+            KIND_ACCOUNT_SECRET => serde_json::from_slice(bytes).ok().map(ItemData::AccountSecret),
             _ => None,
         }
     }
@@ -573,7 +637,7 @@ impl Vault {
     pub fn unlock(store: Store, password: &str) -> Result<UnlockedVault, VaultError> {
         let row = store.vault_row()?.ok_or(VaultError::NoVault)?;
         let key = match open_vault_row(&row, password) {
-            Err(VaultError::WrongPassword) => unlock_pending(&store, &row, password)?,
+            Err(VaultError::WrongPassword) => unlock_pending(&store, &row, password, None)?,
             other => other?,
         };
         UnlockedVault::load(store, row.vault_id, key)
@@ -642,11 +706,13 @@ pub fn verify_vault_row(key: &[u8; KEY_LEN], row: &VaultRow) -> Result<(), Vault
 /// Adopts the vault row queued by sync when `password` opens it and the key inside is this
 /// vault's key: it must open the current row's key check, which only the current vault key
 /// does. A queued row that opens to another key, or is malformed, is discarded; one the password
-/// simply does not open stays queued. Promotion is skipped if the local row changed meanwhile.
+/// simply does not open, or that needs a Secret Key other than `sk`, stays queued. Promotion is
+/// skipped if the local row changed meanwhile.
 fn unlock_pending(
     store: &Store,
     current: &VaultRow,
     password: &str,
+    sk: Option<&SecretKey>,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> {
     let Some(pending) = store.pending_vault()? else {
         return Err(VaultError::WrongPassword);
@@ -662,9 +728,15 @@ fn unlock_pending(
         store.discard_pending_vault()?;
         return Err(VaultError::WrongPassword);
     }
-    let key = match open_vault_row(&pending, password) {
+    let opened = match sk {
+        Some(sk) => open_vault_row_v2(&pending, password, sk),
+        None => open_vault_row(&pending, password),
+    };
+    let key = match opened {
         Ok(key) => key,
-        Err(VaultError::WrongPassword) => return Err(VaultError::WrongPassword),
+        Err(VaultError::WrongPassword | VaultError::WrongSecretKey | VaultError::SecretKeyRequired) => {
+            return Err(VaultError::WrongPassword);
+        }
         Err(VaultError::Store(e)) => return Err(VaultError::Store(e)),
         Err(_) => {
             store.discard_pending_vault()?;
@@ -1022,6 +1094,9 @@ impl UnlockedVault {
     pub fn change_password(&mut self, old: &str, new: &str) -> Result<(), VaultError> {
         let row = self.store.vault_row()?.ok_or(VaultError::NoVault)?;
         let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
+        if params.kdf_version != KDF_PASSWORD_ONLY {
+            return Err(VaultError::AccountVault);
+        }
         let old_kek = derive_kek(old, &row.salt, &params)?;
         let current = unwrap_key(&old_kek, &row)?;
         if *current != *self.key {

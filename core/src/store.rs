@@ -245,6 +245,27 @@ impl Store {
         Ok(())
     }
 
+    /// Replaces the vault row, but only while it is still the one stamped `expected_updated_at`. Returns whether it was
+    /// replaced.
+    pub fn replace_vault_row_if(&self, expected_updated_at: i64, v: &VaultRow) -> StoreResult<bool> {
+        let n = self.conn().execute(
+            "UPDATE vault SET vault_id = ?2, salt = ?3, kdf_params = ?4, wrapped_key = ?5, key_check = ?6, \
+             updated_at = ?7, dirty = ?8, mac = ?9 WHERE updated_at = ?1",
+            params![
+                expected_updated_at,
+                v.vault_id,
+                v.salt,
+                v.kdf_params,
+                v.wrapped_key,
+                v.key_check,
+                v.updated_at,
+                v.dirty as i64,
+                v.mac
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Clears the vault row's dirty flag, but only if it was not rewritten since `updated_at`.
     pub fn clear_vault_dirty(&self, updated_at: i64) -> StoreResult<bool> {
         let n = self.conn().execute(
