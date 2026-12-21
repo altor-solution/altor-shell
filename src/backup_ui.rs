@@ -874,7 +874,7 @@ fn restore_into(
     vault.set_change_listener(listener);
     let done = match mode {
         RestoreMode::Merge => merge_into(&mut vault, &payload),
-        RestoreMode::Replace => backup::replace_all(&mut vault, payload, previous),
+        RestoreMode::Replace => backup::replace_all(&mut vault, payload, previous).map(|replaced| replaced.done),
     }
     .map_err(|e| backup_error_text(&e, false))?;
     let written = store.dirty_rows().map_err(|e| e.to_string())?.into_iter().map(|r| r.id).collect();
