@@ -625,8 +625,14 @@ fn show_on_lock_screen(ui: &App, page: &str, scale: f32) {
 
 /// The setup form as `page` shows it: from the Altor Cloud tab with a link, from the Self-hosted one with a code.
 fn setup_form(ui: &App, page: &str) {
+    ui.global::<AuthBridge>().set_mode(if page == "auth-setup-code" { AuthMode::SelfHosted } else { AuthMode::Cloud });
+    // Picking another tab closes the form and empties the fields, once the change is noticed.
+    let page = page.to_owned();
+    later(ui, DIALOG_AFTER, move |ui| fill_setup_form(ui, &page));
+}
+
+fn fill_setup_form(ui: &App, page: &str) {
     let (b, v) = (ui.global::<AuthBridge>(), ui.global::<VaultUi>());
-    b.set_mode(if page == "auth-setup-code" { AuthMode::SelfHosted } else { AuthMode::Cloud });
     b.set_setup_code_open(true);
     b.set_setup_host("api-shell.altor.dev".into());
     if page == "auth-setup" {
