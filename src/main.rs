@@ -1,8 +1,12 @@
 //! altor-shell desktop app: one window with a title bar, a sidebar and any number of local terminals in tabs.
 
+#[allow(dead_code, reason = "the Secret Key and sync choices are read once signing in to an account is built")]
+mod account;
 mod app_ctx;
 mod auth_ui;
 mod backup_ui;
+#[allow(dead_code, reason = "read once signing in to an account is built")]
+mod device_secrets;
 mod files;
 mod files_address;
 mod forwards;

@@ -23,17 +23,29 @@ export global AuthBridge {
     // Identity card of the unlock view.
     in property <string> device-title;
     in property <string> device-sub;
+    // First letter of an account's login, on its round tile.
+    in property <string> device-initial;
     // "6 hosts, 3 keys": what switching to another mode would leave behind.
     in property <string> device-counts;
     // Cloud unlock: "Secret Key found on this device".
     in property <bool> secret-key-found;
+    // The vault on this device belongs to an account: it opens with the master password and the Secret Key.
+    in property <bool> device-account;
+    // No Secret Key on this device fits that vault, so its unlock view asks for it; `unlock-key-mismatch`: one is
+    // kept here, but for an older or newer state of the vault.
+    in property <bool> unlock-needs-key;
+    in property <bool> unlock-key-mismatch;
+    // The account just entered in a sign-in is the one this device already holds.
+    in property <bool> unlock-same-account;
+    // How long "Remember on this device" keeps the vault key, as picked in Settings → Security.
+    in property <string> remember-period: "7 days";
     // The tab shown.
     in-out property <AuthMode> mode;
     // The view each tab shows.
     in-out property <AuthView> local-view;
     in-out property <AuthView> self-view;
     in-out property <AuthView> cloud-view;
-    // The two-step code step over the Cloud tab.
+    // The two-step code step over the tab signing in (Altor Cloud, or Self-hosted with accounts).
     in-out property <bool> totp-open;
     in-out property <string> totp-email;
     in-out property <AuthStatus> cloud-status;
@@ -43,6 +55,12 @@ export global AuthBridge {
     // The Self-hosted address check.
     in property <ProbeKind> probe;
     in property <string> probe-text;
+    // That server keeps accounts: the tab signs in to one instead of asking for an access token.
+    in property <bool> self-accounts;
+    // The login typed breaks the rule for logins: the field says what it may hold.
+    in-out property <bool> login-refused;
+    // Seconds the server asked to wait before the next sign-in (0 = none).
+    in property <int> sign-in-wait;
     // File picked in the Local restore view ("" = none).
     in property <string> restore-file-name;
     // Account server of the Cloud sign-in.
@@ -52,6 +70,15 @@ export global AuthBridge {
     in-out property <string> cloud-fill-sk;
     // Bumped by Rust a moment after a tab or view slid in: the view shown then puts the focus in its first field.
     in property <int> focus-tick;
+    // Replacing this device's vault: "Signing in as alex", and whether it is under way.
+    in property <string> replace-action;
+    in property <bool> replace-busy;
+    // The prompt for the master password another device set.
+    in-out property <AuthStatus> new-password-status;
+    // The prompt that finishes an account setup: the server's host, and whether it could not be reached just now.
+    in property <string> finish-server;
+    in-out property <AuthStatus> finish-status;
+    in property <bool> finish-offline;
     // The vault opened: the screen fades out and grows a little before it is removed.
     in property <bool> leaving;
 
@@ -67,13 +94,19 @@ export global AuthBridge {
     callback cloud-sign-in(string, string, string, string, bool);
     callback cloud-totp(string);
     callback paste-add-device-link();
-    callback use-recovery-code();
+    // master password, Secret Key, remember.
+    callback account-unlock-with-key(string, string, bool);
+    callback open-setup-code();
+    callback replace-confirmed();
+    callback submit-new-password(string);
+    // master password.
+    callback finish-connecting(string);
     callback pick-restore-file();
     // backup password, use it as the master password, master password, remember.
     callback restore-local(string, bool, string, bool);
     // The switch warning's "export a backup first".
     callback export-first();
-    // A fixed link id ("self-hosting-guide", "sign-up") opened in the browser.
+    // A fixed link id ("self-hosting-guide", "sign-up", "support") opened in the browser.
     callback open-link(string);
     // A tab or view slid in: Rust bumps `focus-tick` once the slide has settled.
     callback slid();
@@ -106,6 +139,14 @@ export global AuthLook {
     // A vault exists on this device and lives in `m`: that tab opens on its unlock view.
     pure public function holds(m: AuthMode) -> bool {
         return AuthBridge.device-has-vault && AuthBridge.device-mode == m;
+    }
+    // The two-step code is being asked in place of the tab's view.
+    pure public function asks-code() -> bool {
+        return AuthBridge.totp-open && AuthBridge.mode != AuthMode.local;
+    }
+    // The Self-hosted tab is about a server that keeps accounts: its vault's, or the one at the address typed.
+    pure public function self-has-accounts() -> bool {
+        return AuthBridge.self-view == AuthView.unlock && self.holds(AuthMode.self-hosted) ? AuthBridge.device-account : AuthBridge.self-accounts;
     }
     pure public function name(m: AuthMode) -> string {
         return m == AuthMode.local ? "Local" : m == AuthMode.self-hosted ? "Self-hosted" : "Altor Cloud";
@@ -493,13 +534,15 @@ export component AuthError inherits HorizontalLayout {
 }
 
 // The big primary button of a view (`.btn-pri.big`): 38 px, the mode's colour. Busy: the refresh glyph turning
-// before the label, faded, and it takes no presses.
+// before the label, faded, and it takes no presses; disabled it is faded the same way.
 export component AuthButton inherits Rectangle {
     in property <string> label;
     in property <color> fill: Theme.btn-primary;
     in property <bool> busy;
+    in property <bool> enabled: true;
     callback clicked;
-    property <bool> down: ta.pressed && !root.busy;
+    property <bool> live: root.enabled && !root.busy;
+    property <bool> down: ta.pressed && root.live;
     property <color> ink: root.down ? Theme.btn-on-primary-pressed : Theme.btn-on-primary;
     property <bool> ring;
     height: 38px;
@@ -513,7 +556,7 @@ export component AuthButton inherits Rectangle {
         animate background { duration: Theme.d-hover; easing: Ease.css; }
         border-width: 1px;
         border-color: Theme.btn-primary-border;
-        opacity: root.busy ? 0.38 : 1.0;
+        opacity: root.live ? 1.0 : 0.38;
         animate opacity { duration: Theme.d-press; easing: Ease.css; }
         // The darker bottom edge, curving up the corners (inside the box, outside the same shape raised by 1 px, in the
         // bottom two rows).
@@ -569,7 +612,7 @@ export component AuthButton inherits Rectangle {
         }
     }
     fs := FocusScope {
-        enabled: !root.busy;
+        enabled: root.live;
         focus-on-click: false;
         focus-gained(reason) => { root.ring = reason == FocusReason.tab-navigation; }
         focus-lost(reason) => { root.ring = false; }
@@ -582,8 +625,8 @@ export component AuthButton inherits Rectangle {
         }
     }
     ta := TouchArea {
-        mouse-cursor: root.busy ? default : pointer;
-        clicked => { if !root.busy { root.clicked(); } }
+        mouse-cursor: root.live ? pointer : default;
+        clicked => { if root.live { root.clicked(); } }
     }
 }
 
@@ -681,6 +724,8 @@ export component AuthViewBody inherits Rectangle {
 // The identity card of an unlock view (`.idcard`): the vault's tile, its name and kind, and the "Locked" chip.
 export component AuthIdCard inherits Rectangle {
     in property <AuthMode> mode;
+    // A token-synced vault is named by its server's address, any other by a name.
+    property <bool> address: root.mode == AuthMode.self-hosted && !AuthBridge.device-account;
     height: 64px;
     Rectangle {
         y: AuthSnap.dy(root.absolute-position.y);
@@ -703,7 +748,7 @@ export component AuthIdCard inherits Rectangle {
             y: 13px;
             size: 38px;
             radius: 19px;
-            monogram: AuthBridge.device-title.to-uppercase();
+            monogram: AuthBridge.device-initial;
             font-size: 15px;
             fill: Theme.accent-tint;
             ink: Theme.accent;
@@ -715,8 +760,8 @@ export component AuthIdCard inherits Rectangle {
             height: 20.3px;
             text: AuthBridge.device-title;
             color: Theme.text;
-            font-size: root.mode == AuthMode.self-hosted ? 13px : 14px;
-            font-family: root.mode == AuthMode.self-hosted ? Theme.mono : Theme.sans;
+            font-size: root.address ? 13px : 14px;
+            font-family: root.address ? Theme.mono : Theme.sans;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;

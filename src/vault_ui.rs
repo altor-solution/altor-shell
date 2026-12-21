@@ -26,7 +26,7 @@ use altor_shell_core::vault::{KEY_LEN, KIND_FORWARD, KIND_HOST, KIND_KEY, KdfPar
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use zeroize::Zeroizing;
 
-use crate::{App, Nav, Ov, Prefs, Tone, VaultUi, auth_ui, overlay};
+use crate::{App, AuthBridge, Nav, Ov, Prefs, Tone, VaultUi, auth_ui, overlay};
 
 /// The open vault, `None` while locked. Shared with the screens that read and write items.
 pub type VaultCell = Rc<RefCell<Option<UnlockedVault>>>;
@@ -35,6 +35,12 @@ pub type VaultCell = Rc<RefCell<Option<UnlockedVault>>>;
 const KEYRING_SERVICE: &str = "altor-shell";
 /// `meta` key recording that this device keeps the vault key in the keychain ("1") or not.
 const META_REMEMBER: &str = "remember_device";
+/// `meta` key: when the remembered key stops opening the vault (Unix ms).
+const META_REMEMBER_UNTIL: &str = "remember_until";
+/// `meta` key: how many days a key is remembered for, as picked in Settings → Security.
+const META_REMEMBER_DAYS: &str = "remember_days";
+const DEFAULT_REMEMBER_DAYS: u32 = 7;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Modal id of the change-password dialog in `ui/vault-unlock.slint`.
 const PASSWORD_MODAL: &str = "vault-password";
 pub const MIN_PASSWORD_CHARS: usize = 8;
@@ -112,11 +118,35 @@ fn remembered(store: &Store) -> bool {
     store.meta(META_REMEMBER).ok().flatten().as_deref() == Some("1")
 }
 
+/// How many days this device remembers the vault key for.
+fn period_of(store: &Store) -> u32 {
+    store.meta(META_REMEMBER_DAYS).ok().flatten().and_then(|d| d.parse().ok()).filter(|d| *d > 0).unwrap_or(DEFAULT_REMEMBER_DAYS)
+}
+
+/// Starts the remembered key's period at `now`.
+fn restart_period(store: &Store, now: i64) -> Result<i64, String> {
+    let until = now.saturating_add(i64::from(period_of(store)).saturating_mul(DAY_MS));
+    store.set_meta(META_REMEMBER_UNTIL, &until.to_string()).map_err(|e| e.to_string())?;
+    Ok(until)
+}
+
+/// The remembered key's period has ended by `now`. A key remembered before periods were kept has none yet: it starts
+/// now. A time that does not read counts as past.
+fn remember_expired(store: &Store, now: i64) -> Result<bool, String> {
+    let until = match store.meta(META_REMEMBER_UNTIL).map_err(|e| e.to_string())? {
+        Some(until) => until.parse().unwrap_or(i64::MIN),
+        None => restart_period(store, now)?,
+    };
+    Ok(now >= until)
+}
+
 /// Keeps (`on`) or forgets the vault key in the keychain, then records the choice for the next launch. The choice is
-/// recorded only once the keychain did what was asked, so a failure leaves the password prompt in place.
+/// recorded only once the keychain did what was asked, so a failure leaves the password prompt in place. Keeping it
+/// starts its period anew.
 fn set_remembered(store: &Store, keys: &dyn KeyStore, vault_id: &str, key: &[u8; KEY_LEN], on: bool) -> Result<(), String> {
     if on {
         keys.set(vault_id, key)?;
+        restart_period(store, now_ms())?;
     } else if remembered(store) {
         keys.delete(vault_id)?;
     } else {
@@ -136,8 +166,13 @@ enum Boot {
 }
 
 /// No vault → Create. A remembered key that opens this vault → unlocked without a prompt. Anything else → the
-/// password prompt; a keychain failure is returned as a warning and falls back to the password too.
+/// password prompt; a keychain failure is returned as a warning and falls back to the password too. A key past its
+/// period is deleted, and the password decides; the choice to remember stays, so the next unlock starts a new period.
 fn boot(db: &Path, keys: &dyn KeyStore) -> Result<(Boot, Option<String>), String> {
+    boot_at(db, keys, now_ms())
+}
+
+fn boot_at(db: &Path, keys: &dyn KeyStore, now: i64) -> Result<(Boot, Option<String>), String> {
     // The database is created together with the vault, so a first launch writes nothing.
     if !db.exists() {
         return Ok((Boot::Create(None), None));
@@ -148,6 +183,14 @@ fn boot(db: &Path, keys: &dyn KeyStore) -> Result<(Boot, Option<String>), String
     };
     if !remembered(&store) {
         return Ok((Boot::Locked(store), None));
+    }
+    match remember_expired(&store, now) {
+        Ok(false) => {}
+        Ok(true) => {
+            let warning = keys.delete(&row.vault_id).err().map(|e| format!("Could not remove the expired key: {e}"));
+            return Ok((Boot::Locked(store), warning));
+        }
+        Err(e) => return Ok((Boot::Locked(store), Some(format!("Could not check how long the key is remembered for: {e}")))),
     }
     match keys.get(&row.vault_id) {
         Ok(Some(key)) => match Vault::unlock_with_key(store.clone(), &key) {
@@ -459,6 +502,8 @@ fn show_locked(ui: &App, gate: &Gate, creating: bool) {
     v.set_creating(creating);
     v.set_counts(store.as_ref().map(counts_text).unwrap_or_default().into());
     v.set_remember(store.as_ref().is_some_and(remembered));
+    let days = store.as_ref().map_or(DEFAULT_REMEMBER_DAYS, period_of);
+    ui.global::<AuthBridge>().set_remember_period(if days == 1 { "1 day".into() } else { format!("{days} days").into() });
     v.set_busy(false);
     v.set_error("".into());
     v.set_password("".into());
@@ -656,6 +701,22 @@ fn submit_change_password(ui: &App, old: Zeroizing<String>, new: Zeroizing<Strin
             }
         },
     );
+}
+
+/// How many days this device remembers the vault key for (the Settings select).
+pub fn remember_days() -> u32 {
+    gate().and_then(|g| g.store.borrow().as_ref().map(period_of)).unwrap_or(DEFAULT_REMEMBER_DAYS)
+}
+
+/// Settings → Security → Remember on this device, a period picked: the key is kept that long from now on.
+pub fn remember_for(ui: &App, days: u32) {
+    let Some(gate) = gate() else { return };
+    let saved = gate.store.borrow().as_ref().map(|s| s.set_meta(META_REMEMBER_DAYS, &days.to_string()));
+    if let Some(Err(e)) = saved {
+        overlay::toast_error(&format!("Could not save how long to remember the key: {e}"));
+        return;
+    }
+    set_remember(ui, true);
 }
 
 /// Settings → Security → Remember on this device. A keychain failure is reported and the switch goes back.
@@ -1052,6 +1113,8 @@ fn run_setup(ui: &App, cfg: SyncConfig, password: Zeroizing<String>, remember: b
     stop_engine(&gate, true);
     wait_stopped(&gate);
     drop(gate.vault.borrow_mut().take());
+    // The new vault's file starts without this device's choice of period.
+    let days = remember_days();
     drop(gate.store.borrow_mut().take());
 
     let keys = gate.keys.clone();
@@ -1062,6 +1125,7 @@ fn run_setup(ui: &App, cfg: SyncConfig, password: Zeroizing<String>, remember: b
         // Key derivation is slow: kept off the runtime's workers, which also carry the SSH connections.
         tokio::task::spawn_blocking(move || {
             let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
+            store.set_meta(META_REMEMBER_DAYS, &days.to_string()).map_err(|e| e.to_string())?;
             let (vault, warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;
             Ok((store, vault, warning))
         })
@@ -1224,6 +1288,61 @@ mod tests {
         let id = new_vault(&dir, &keys, false);
         assert!(keys.get(&id).unwrap().is_none());
         assert!(is_locked(&boot(&dir.db(), &keys)));
+    }
+
+    #[test]
+    fn a_remembered_key_past_its_period_is_deleted_and_the_password_is_asked() {
+        let dir = TempDir::new();
+        let keys = MemKeys::default();
+        let id = new_vault(&dir, &keys, true);
+        let start = now_ms();
+        assert!(matches!(boot_at(&dir.db(), &keys, start + 6 * DAY_MS), Ok((Boot::Unlocked(..), None))));
+
+        assert!(is_locked(&boot_at(&dir.db(), &keys, start + 8 * DAY_MS)));
+        assert!(keys.get(&id).unwrap().is_none(), "the key is gone from the keychain");
+
+        // Typing the password with Remember on starts a new period.
+        let store = Store::open(&dir.db()).unwrap();
+        unlock_with_password(store, PW, true, &keys).unwrap();
+        assert!(matches!(boot_at(&dir.db(), &keys, now_ms() + 6 * DAY_MS), Ok((Boot::Unlocked(..), None))));
+    }
+
+    #[test]
+    fn an_expired_key_the_keychain_will_not_delete_still_does_not_open_the_vault() {
+        let dir = TempDir::new();
+        new_vault(&dir, &MemKeys::default(), true);
+        let broken = MemKeys { broken: true, ..MemKeys::default() };
+        let b = boot_at(&dir.db(), &broken, now_ms() + 8 * DAY_MS);
+        assert!(is_locked(&b));
+        assert!(matches!(b, Ok((_, Some(_)))), "the failure is reported");
+    }
+
+    #[test]
+    fn a_vault_remembered_before_periods_existed_counts_from_its_next_launch() {
+        let dir = TempDir::new();
+        let keys = MemKeys::default();
+        let (store, vault, _) = create_vault(&dir.db(), None, PW, false, &keys, cheap()).unwrap();
+        // As earlier versions left it: the key kept, the choice recorded, no period.
+        keys.set(vault.vault_id(), &vault.export_key()).unwrap();
+        store.set_meta(META_REMEMBER, "1").unwrap();
+        drop((store, vault));
+
+        let update = now_ms() + 100 * DAY_MS;
+        assert!(matches!(boot_at(&dir.db(), &keys, update), Ok((Boot::Unlocked(..), None))));
+        assert!(matches!(boot_at(&dir.db(), &keys, update + 6 * DAY_MS), Ok((Boot::Unlocked(..), None))));
+        assert!(is_locked(&boot_at(&dir.db(), &keys, update + 8 * DAY_MS)));
+    }
+
+    #[test]
+    fn the_period_picked_decides_how_long_the_key_opens_the_vault() {
+        let dir = TempDir::new();
+        let keys = MemKeys::default();
+        new_vault(&dir, &keys, false);
+        let store = Store::open(&dir.db()).unwrap();
+        store.set_meta(META_REMEMBER_DAYS, "30").unwrap();
+        unlock_with_password(store, PW, true, &keys).unwrap();
+        assert!(matches!(boot_at(&dir.db(), &keys, now_ms() + 29 * DAY_MS), Ok((Boot::Unlocked(..), None))));
+        assert!(is_locked(&boot_at(&dir.db(), &keys, now_ms() + 31 * DAY_MS)));
     }
 
     #[test]

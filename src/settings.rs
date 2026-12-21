@@ -29,9 +29,9 @@ const SCHEME_INKS: [(&str, [u32; 4]); 3] = [
     ("Altor Light", [0x0f7b0f, 0x005fb8, 0x9d5d00, 0x8e8e8e]),
     ("Solarized Dark", [0x859900, 0x268bd2, 0xb58900, 0x586e75]),
 ];
-/// Id of the Remember list in the shared select, and its choices: forget the key, or keep it for a while.
+/// Id of the Remember list in the shared select, and its choices: forget the key (0), or keep it for so many days.
 const REMEMBER_SELECT: &str = "remember";
-const REMEMBER_FOR: [&str; 4] = ["Never", "For 1 day", "For 7 days", "For 30 days"];
+const REMEMBER_FOR: [(&str, u32); 4] = [("Never", 0), ("For 1 day", 1), ("For 7 days", 7), ("For 30 days", 30)];
 /// Index of the Sync pill on the page.
 const SYNC_SECTION: i32 = 2;
 
@@ -101,7 +101,7 @@ fn scheme_chip(t: &TerminalTheme) -> ThemeChip {
 
 /// What the Remember select shows: "Never" while the key is not kept, else the duration picked.
 fn remember_label(ui: &App) -> String {
-    if ui.global::<VaultUi>().get_remember() { ui.global::<Prefs>().get_remember_for().to_string() } else { REMEMBER_FOR[0].to_owned() }
+    if ui.global::<VaultUi>().get_remember() { ui.global::<Prefs>().get_remember_for().to_string() } else { REMEMBER_FOR[0].0.to_owned() }
 }
 
 fn font_label(family: Option<&str>) -> String {
@@ -125,6 +125,10 @@ fn show(ui: &App, s: &Settings) {
     p.set_confirm_paste(s.confirm_multiline_paste);
     p.set_option_as_alt(s.option_as_alt);
     p.set_autoreconnect(s.autoreconnect);
+    let days = vault_ui::remember_days();
+    if let Some((label, _)) = REMEMBER_FOR.iter().find(|(_, d)| *d == days) {
+        p.set_remember_for((*label).into());
+    }
     // The saved token is never put back on screen; the field only takes a new one.
     p.set_sync_url(s.sync.as_ref().map(|c| c.url.as_str()).unwrap_or_default().into());
     p.set_sync_token("".into());
@@ -376,22 +380,22 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
             let current = remember_label(&ui);
             let rows: Vec<MenuRow> = REMEMBER_FOR
                 .iter()
-                .map(|&label| MenuRow { id: label.into(), label: label.into(), check: label == current, ..Default::default() })
+                .map(|&(label, _)| MenuRow { id: label.into(), label: label.into(), check: label == current, ..Default::default() })
                 .collect();
             ui.global::<Ov>().set_sel_options(ModelRc::new(VecModel::from(rows)));
         }
     });
-    // "Never" forgets the key; a duration keeps it (the duration is only shown: the key stays until turned off).
+    // "Never" forgets the key; a duration keeps it that long from now.
     overlay::on_sel_pick(REMEMBER_SELECT, {
         let weak = ui.as_weak();
         move |value| {
             let Some(ui) = weak.upgrade() else { return };
-            let on = value != REMEMBER_FOR[0];
-            if on {
+            let days = REMEMBER_FOR.iter().find(|(label, _)| value == *label).map_or(0, |(_, days)| *days);
+            if days > 0 {
                 ui.global::<Prefs>().set_remember_for(value.into());
-            }
-            if on != ui.global::<VaultUi>().get_remember() {
-                vault_ui::set_remember(&ui, on);
+                vault_ui::remember_for(&ui, days);
+            } else if ui.global::<VaultUi>().get_remember() {
+                vault_ui::set_remember(&ui, false);
             }
         }
     });

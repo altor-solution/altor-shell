@@ -1,0 +1,400 @@
+import { Theme, Ease } from "theme.slint";
+import { Icon, Icons } from "primitives.slint";
+import { Btn, Field, DialogFooter } from "controls.slint";
+import { VaultUi, FieldLabel } from "vault-unlock.slint";
+import { Ov } from "state.slint";
+import {
+    AuthMode, AuthView, AuthBridge, AuthLook, AuthLink, AuthField, AuthToggle, AuthCallout, AuthError, AuthButton,
+    AuthLinks, AuthViewBody, AuthIdCard
+} from "auth-parts.slint";
+
+// Signing in to an account and opening its vault, on the Altor Cloud tab and, for a server that keeps accounts, on the
+// Self-hosted one; and the prompts an account vault can raise.
+
+// The text of a callout or a dialog, in lines of 1.5 font sizes.
+component AuthNote inherits Text {
+    color: Theme.callout-warn-text;
+    font-size: 12.5px;
+    wrap: word-wrap;
+    line-height-factor: 1.125;
+}
+
+// Sign in to an account: login (an email on Altor Cloud), master password, Secret Key. The Self-hosted tab puts its
+// server address above it; Altor Cloud keeps its own folded away at the bottom.
+export component AuthAccountForm inherits VerticalLayout {
+    in property <AuthMode> mode;
+    in property <bool> active;
+    in-out property <string> login;
+    in-out property <string> password;
+    in-out property <string> secret-key;
+    property <bool> cloud: root.mode == AuthMode.cloud;
+    property <bool> forgot;
+    property <bool> server-open;
+    property <bool> busy: AuthBridge.cloud-status.busy;
+    property <int> tick: AuthBridge.focus-tick;
+    changed tick => { if root.active && root.cloud { id.focus-input(); } }
+    // "Paste add-device link" fills the login and the Secret Key, then the password is what is left to type.
+    property <string> fill-login: AuthBridge.cloud-fill-email;
+    property <string> fill-sk: AuthBridge.cloud-fill-sk;
+    changed fill-login => {
+        if root.active {
+            root.login = root.fill-login;
+            pw.focus-input();
+        }
+    }
+    changed fill-sk => { if root.active { root.secret-key = root.fill-sk; } }
+    function edited() {
+        AuthBridge.login-refused = false;
+        AuthBridge.cloud-status = { busy: false, error: "" };
+    }
+    function submit() {
+        if !root.busy && AuthBridge.sign-in-wait == 0 {
+            AuthBridge.cloud-sign-in(root.login, root.password, root.secret-key, root.cloud ? AuthBridge.cloud-server : VaultUi.setup-url, VaultUi.remember);
+        }
+    }
+    spacing: 15px;
+    id := AuthField {
+        label: root.cloud ? "Email" : "Login";
+        placeholder: root.cloud ? "you@company.com" : "Your login on this server";
+        hint: AuthBridge.login-refused && !root.cloud ? "Letters, numbers and . _ @ + - . It can be a plain name." : "";
+        enabled: !root.busy;
+        text <=> root.login;
+        edited => { root.edited(); }
+        accepted => { pw.focus-input(); }
+    }
+    pw := AuthField {
+        label: "Master password";
+        link: "Forgot it?";
+        placeholder: "Master password";
+        password: true;
+        enabled: !root.busy;
+        text <=> root.password;
+        edited => { root.edited(); }
+        accepted => { root.submit(); }
+        link-clicked => { root.forgot = !root.forgot; }
+        Rectangle {
+            height: root.forgot ? forgot-note.preferred-height + 4px : 0px;
+            animate height { duration: Theme.d-collapse; easing: Ease.out; }
+            clip: true;
+            opacity: root.forgot ? 1 : 0;
+            animate opacity { duration: Theme.d-overlay; easing: Ease.css; }
+            forgot-note := AuthCallout {
+                y: 4px;
+                info: true;
+                Text {
+                    text: "We can't reset it: that is what keeps your vault private. If another device is still signed in, change the password there.";
+                    color: Theme.text-secondary;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    AuthField {
+        label: "Secret Key";
+        link: "Paste add-device link";
+        link-icon: Icons.link;
+        placeholder: "A1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX-X";
+        mono: true;
+        font-size: 13px;
+        letter-spacing: 0.39px;
+        enabled: !root.busy;
+        text <=> root.secret-key;
+        hint: "In your Emergency Kit, or in Settings → Account on a signed-in device.";
+        edited(t) => {
+            root.secret-key = AuthBridge.format-secret-key(t);
+            root.edited();
+        }
+        accepted => { root.submit(); }
+        link-clicked => { AuthBridge.paste-add-device-link(); }
+    }
+    AuthToggle { text: "Remember on this device for " + AuthBridge.remember-period; enabled: !root.busy; on <=> VaultUi.remember; }
+    if AuthBridge.cloud-status.error != "": AuthError { text: AuthBridge.cloud-status.error; }
+    VerticalLayout {
+        padding-top: 4px;
+        AuthButton {
+            label: root.busy ? "Signing in…" : AuthBridge.sign-in-wait > 0 ? "Try again in " + AuthBridge.sign-in-wait + " s" : "Sign in";
+            fill: AuthLook.c(AuthBridge.mode);
+            busy: root.busy;
+            enabled: AuthBridge.sign-in-wait == 0;
+            clicked => { root.submit(); }
+        }
+    }
+    if root.cloud: AuthLinks {
+        spacing: 0px;
+        Text { text: "New to Altor Cloud? "; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
+        AuthLink {
+            text: "Create an account";
+            icon: Icons.open;
+            icon-after: true;
+            clicked => { AuthBridge.open-link("sign-up"); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        AuthLink {
+            text: AuthBridge.cloud-server == "https://api-shell.altor.dev" ? "api-shell.altor.dev" : AuthBridge.cloud-server;
+            ink: Theme.muted;
+            clicked => { root.server-open = !root.server-open; }
+        }
+    }
+    AuthLinks {
+        AuthLink {
+            text: "Have a setup code?";
+            clicked => { AuthBridge.open-setup-code(); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if !root.cloud: AuthLink {
+            text: "Self-hosting guide";
+            icon: Icons.open;
+            icon-after: true;
+            ink: Theme.muted;
+            clicked => { AuthBridge.open-link("self-hosting-guide"); }
+        }
+    }
+    // Folded away it still keeps the view's 15 px gap under the links, as the boards' closed collapse does.
+    if root.cloud: Rectangle {
+        height: root.server-open ? server.preferred-height : 0px;
+        animate height { duration: Theme.d-collapse; easing: Ease.out; }
+        clip: true;
+        opacity: root.server-open ? 1 : 0;
+        animate opacity { duration: Theme.d-overlay; easing: Ease.css; }
+        server := AuthField {
+            y: 0px;
+            height: self.preferred-height;
+            label: "Account server";
+            mono: true;
+            font-size: 13px;
+            enabled: !root.busy;
+            text <=> AuthBridge.cloud-server;
+        }
+    }
+}
+
+// Unlock an account's vault: the master password, and the Secret Key when this device has none that fits.
+export component AuthAccountUnlock inherits AuthViewBody {
+    in property <AuthMode> mode;
+    in property <bool> active;
+    in-out property <string> password;
+    in-out property <string> secret-key;
+    property <bool> busy: AuthBridge.cloud-unlock-status.busy;
+    property <bool> needs-key: AuthBridge.unlock-needs-key;
+    error: AuthBridge.cloud-unlock-status.error;
+    property <int> tick: AuthBridge.focus-tick;
+    changed tick => { if root.active { pw.focus-input(); } }
+    function edited() {
+        AuthBridge.cloud-unlock-status = { busy: false, error: "" };
+    }
+    function submit() {
+        if root.busy { return; }
+        if root.needs-key {
+            AuthBridge.account-unlock-with-key(root.password, root.secret-key, VaultUi.remember);
+        } else {
+            AuthBridge.unlock(root.mode, root.password, VaultUi.remember);
+        }
+    }
+    if AuthBridge.unlock-same-account: AuthCallout {
+        info: true;
+        AuthNote { text: "This account's vault is already on this device. Unlock it instead of signing in again."; color: Theme.text-secondary; }
+    }
+    AuthIdCard { mode: root.mode; }
+    if root.needs-key && AuthBridge.unlock-key-mismatch: AuthCallout {
+        AuthNote { text: "The Secret Key saved on this device doesn't match this vault. Enter the one from your Emergency Kit; it may be an older or newer key than the one saved here."; }
+    }
+    pw := AuthField {
+        label: "Master password";
+        placeholder: "Master password";
+        password: true;
+        invalid: root.error != "" && !root.needs-key;
+        enabled: !root.busy;
+        text <=> root.password;
+        edited => { root.edited(); }
+        accepted => { root.submit(); }
+    }
+    if root.needs-key: AuthField {
+        label: "Secret Key";
+        placeholder: "A1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX-X";
+        mono: true;
+        font-size: 13px;
+        letter-spacing: 0.39px;
+        enabled: !root.busy;
+        text <=> root.secret-key;
+        hint: AuthBridge.unlock-key-mismatch ? "In your Emergency Kit, or in Settings → Account on a signed-in device." : "No Secret Key is saved on this device. Enter the one from your Emergency Kit.";
+        edited(t) => {
+            root.secret-key = AuthBridge.format-secret-key(t);
+            root.edited();
+        }
+        accepted => { root.submit(); }
+    }
+    if !root.needs-key && AuthBridge.secret-key-found: Rectangle {
+        height: 17.39px - 6px;
+        HorizontalLayout {
+            y: -6px;
+            height: 17.39px;
+            spacing: 6px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                Icon { source: Icons.key; width: 13px; height: 13px; tint: Theme.ok; }
+            }
+            Text { text: "Secret Key found on this device"; color: Theme.ok; font-size: 12px; vertical-alignment: center; }
+        }
+    }
+    AuthToggle { text: "Remember on this device for " + AuthBridge.remember-period; enabled: !root.busy; on <=> VaultUi.remember; }
+    if root.error != "": AuthError { text: root.error; }
+    VerticalLayout {
+        padding-top: 4px;
+        AuthButton {
+            label: root.busy ? "Unlocking…" : "Unlock";
+            fill: AuthLook.c(AuthBridge.mode);
+            busy: root.busy;
+            clicked => { root.submit(); }
+        }
+    }
+    AuthLinks {
+        AuthLink {
+            text: "Sign in with another account →";
+            clicked => {
+                if root.mode == AuthMode.self-hosted {
+                    AuthBridge.self-view = AuthView.setup;
+                } else {
+                    AuthBridge.cloud-view = AuthView.setup;
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Prompts, each a dialog of `ModalHost`.
+
+// A prompt's card: title, what it is about, then the children, over the footer the dialog adds. Escape closes it
+// unless its work is running.
+component AuthPrompt inherits FocusScope {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> busy;
+    preferred-height: body.preferred-height;
+    min-height: body.min-height;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape && !root.busy {
+            Ov.modal = "";
+            return accept;
+        }
+        return reject;
+    }
+    body := VerticalLayout {
+        VerticalLayout {
+            padding-left: 25px;
+            padding-right: 25px;
+            padding-top: 23px;
+            spacing: 8px;
+            Text { text: root.title; color: Theme.text; font-size: 18px; font-weight: 600; wrap: word-wrap; }
+            Text { text: root.text; color: Theme.text-secondary; font-size: 13.5px; wrap: word-wrap; line-height-factor: 1.085; }
+        }
+        @children
+    }
+}
+
+// The rows between a prompt's text and its footer.
+component AuthPromptBody inherits VerticalLayout {
+    padding-left: 25px;
+    padding-right: 25px;
+    padding-top: 16px;
+    padding-bottom: 22px;
+    spacing: 16px;
+}
+
+// Before an account replaces the vault on this device.
+export component AuthReplaceDialog inherits AuthPrompt {
+    title: "Replace this device's vault?";
+    text: AuthBridge.replace-action + " creates a new vault on this device. Your current " + AuthLook.name(AuthBridge.device-mode) + " vault (" + AuthBridge.device-counts + ") stays here as altor.db.bak and still opens with its old master password.";
+    busy: AuthBridge.replace-busy;
+    AuthPromptBody {
+        AuthCallout {
+            AuthNote { text: "An older altor.db.bak is overwritten. Export a backup first if you want to keep it."; }
+        }
+    }
+    DialogFooter {
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            Btn { label: "Export a backup first"; kind: 4; enabled: !AuthBridge.replace-busy; clicked => { AuthBridge.export-first(); } }
+        }
+        Btn { label: "Cancel"; kind: 4; enabled: !AuthBridge.replace-busy; clicked => { Ov.modal = ""; } }
+        Btn {
+            label: AuthBridge.replace-busy ? "Replacing…" : "Replace vault";
+            kind: 5;
+            busy: AuthBridge.replace-busy;
+            clicked => { AuthBridge.replace-confirmed(); }
+        }
+    }
+}
+
+// The master password was changed on another device: the new one is needed to go on syncing.
+export component AuthNewPasswordDialog inherits AuthPrompt {
+    property <string> error: AuthBridge.new-password-status.error;
+    function submit() {
+        if !self.busy { AuthBridge.submit-new-password(field.text); }
+    }
+    title: "Your master password was changed on another device";
+    text: "Enter the new master password to keep syncing. Your offline changes are kept.";
+    busy: AuthBridge.new-password-status.busy;
+    AuthPromptBody {
+        FieldLabel {
+            text: "New master password";
+            field := Field {
+                placeholder: "New master password";
+                password: true;
+                revealable: true;
+                enabled: !root.busy;
+                edited => { AuthBridge.new-password-status = { busy: false, error: "" }; }
+                accepted => { root.submit(); }
+                init => { self.focus-input(); }
+            }
+            Text { height: 17px; text: "Use the new password, not the old one."; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+        }
+        if root.error != "": AuthError { text: root.error; }
+    }
+    DialogFooter {
+        Btn { label: "Not now"; kind: 4; enabled: !root.busy; clicked => { Ov.modal = ""; } }
+        Btn { label: "Keep syncing"; kind: 1; busy: root.busy; clicked => { root.submit(); } }
+    }
+}
+
+// The account setup of this vault did not finish last time.
+export component AuthFinishDialog inherits AuthPrompt {
+    property <string> error: AuthBridge.finish-status.error;
+    function submit() {
+        if !self.busy { AuthBridge.finish-connecting(field.text); }
+    }
+    title: "Finish connecting to " + AuthBridge.finish-server;
+    text: "Setup didn't finish last time. Enter your master password to finish; nothing is lost.";
+    busy: AuthBridge.finish-status.busy;
+    AuthPromptBody {
+        FieldLabel {
+            text: "Master password";
+            field := Field {
+                placeholder: "Master password";
+                password: true;
+                revealable: true;
+                enabled: !root.busy;
+                edited => { AuthBridge.finish-status = { busy: false, error: "" }; }
+                accepted => { root.submit(); }
+                init => { self.focus-input(); }
+            }
+        }
+        if root.error != "": AuthError { text: root.error; }
+        if AuthBridge.finish-offline: AuthCallout {
+            AuthNote { text: "Can't reach " + AuthBridge.finish-server + ". It will finish the next time you unlock."; }
+        }
+    }
+    DialogFooter {
+        Btn { label: AuthBridge.finish-offline ? "Close" : "Not now"; kind: 4; enabled: !root.busy; clicked => { Ov.modal = ""; } }
+        Btn {
+            label: root.busy ? "Connecting…" : AuthBridge.finish-offline ? "Try again" : "Finish connecting";
+            kind: 1;
+            busy: root.busy;
+            clicked => { root.submit(); }
+        }
+    }
+}

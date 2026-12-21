@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
 use crate::backup_ui::{NOT_BUILT, PREVIEW, file_name_of, finish, not_built};
-use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Prefs, ProbeKind, Theme, VaultUi, backup_ui, overlay, vault_ui};
+use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Prefs, ProbeKind, Theme, VaultUi, account, backup_ui, overlay, vault_ui};
 
 /// How long after a tab or view slid in its first field takes the focus (the slide has settled by then).
 const AUTH_FOCUS_AFTER: Duration = Duration::from_millis(460);
@@ -163,12 +163,23 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move |mode, password, remember| {
             let Some(ui) = ctx.app.upgrade() else { return };
-            if mode != AuthMode::Cloud {
+            if mode != AuthMode::Cloud && !ui.global::<AuthBridge>().get_device_account() {
                 ui.global::<VaultUi>().invoke_unlock(password, remember);
                 return;
             }
             ui.global::<AuthBridge>().set_cloud_unlock_status(status(true, ""));
             cloud_unlock(&ui, Zeroizing::new(password.to_string()), remember, |ui, result| {
+                ui.global::<AuthBridge>().set_cloud_unlock_status(status_of(&result));
+            });
+        }
+    });
+    b.on_account_unlock_with_key({
+        let ctx = ctx.clone();
+        move |password, secret_key, remember| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            ui.global::<AuthBridge>().set_cloud_unlock_status(status(true, ""));
+            let (password, secret_key) = (Zeroizing::new(password.to_string()), Zeroizing::new(secret_key.to_string()));
+            account_unlock_with_key(&ui, password, secret_key, remember, |ui, result| {
                 ui.global::<AuthBridge>().set_cloud_unlock_status(status_of(&result));
             });
         }
@@ -242,7 +253,8 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
         let ctx = ctx.clone();
         move |email, password, secret_key, server, remember| {
             let Some(ui) = ctx.app.upgrade() else { return };
-            if let Err(why) = check_sign_in(&email, &password, &secret_key) {
+            if let Err(why) = check_sign_in(&email, &password, &secret_key, &server) {
+                ui.global::<AuthBridge>().set_login_refused(why == account::LOGIN_RULE);
                 ui.global::<AuthBridge>().set_cloud_status(status(false, why));
                 return;
             }
@@ -292,11 +304,26 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
             }
         }
     });
-    b.on_use_recovery_code(|| {
-        if PREVIEW {
-            overlay::toast("Recovery code accepted in the real app (preview, nothing changed)", None);
-        } else {
-            overlay::toast_error(NOT_BUILT);
+    b.on_open_setup_code(|| overlay::toast_error(NOT_BUILT));
+    b.on_replace_confirmed(|| overlay::toast_error(NOT_BUILT));
+    b.on_submit_new_password({
+        let ctx = ctx.clone();
+        move |password| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            ui.global::<AuthBridge>().set_new_password_status(status(true, ""));
+            adopt_new_password(&ui, Zeroizing::new(password.to_string()), |ui, result| {
+                ui.global::<AuthBridge>().set_new_password_status(status_of(&result));
+            });
+        }
+    });
+    b.on_finish_connecting({
+        let ctx = ctx.clone();
+        move |password| {
+            let Some(ui) = ctx.app.upgrade() else { return };
+            ui.global::<AuthBridge>().set_finish_status(status(true, ""));
+            finish_account_setup(&ui, Zeroizing::new(password.to_string()), |ui, result| {
+                ui.global::<AuthBridge>().set_finish_status(status_of(&result));
+            });
         }
     });
     b.on_pick_restore_file({
@@ -338,6 +365,11 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
         move || backup_ui::open_export(&ctx, true)
     });
     b.on_open_link(|id| {
+        // Altor Cloud has no support address yet.
+        if id == "support" {
+            overlay::toast_error(NOT_BUILT);
+            return;
+        }
         let result = link_url(id.as_str()).ok_or_else(|| format!("unknown link {id}")).and_then(crate::open_url);
         if let Err(e) = result {
             overlay::toast_error(&format!("Could not open the link: {e}"));
@@ -367,6 +399,7 @@ pub(crate) fn refresh_device(ui: &App) {
     b.set_device_mode(to_slint(id.mode));
     b.set_device_title(id.title.as_str().into());
     b.set_device_sub(id.sub.as_str().into());
+    b.set_device_initial(id.title.chars().take(1).flat_map(char::to_uppercase).collect::<String>().into());
     b.set_device_counts(vault_ui::live_counts().map(|c| counts_text(&c)).unwrap_or_default().into());
     b.set_secret_key_found(PREVIEW);
     b.set_mode(to_slint(id.mode));
@@ -387,9 +420,11 @@ pub(crate) fn counts_text(counts: &BTreeMap<String, usize>) -> String {
     format!("{}, {}", plural(n(KIND_HOST), "host"), plural(n(KIND_KEY), "key"))
 }
 
-/// What is missing from an Altor Cloud sign-in before it is sent, as the form says it.
-fn check_sign_in(email: &str, password: &str, secret_key: &str) -> Result<(), &'static str> {
-    let email = email.trim().to_lowercase();
+/// What is missing from an account sign-in before it is sent, as the form says it. Altor Cloud signs in with an email,
+/// a self-hosted server with whatever login its admin gave out.
+fn check_sign_in(login: &str, password: &str, secret_key: &str, server: &str) -> Result<(), &'static str> {
+    let cloud = account::is_altor_cloud(server);
+    let email = login.trim().to_lowercase();
     let plausible = email.split_once('@').is_some_and(|(user, domain)| {
         let tld = domain.rsplit_once('.').map_or("", |(_, tld)| tld);
         !user.is_empty()
@@ -399,8 +434,11 @@ fn check_sign_in(email: &str, password: &str, secret_key: &str) -> Result<(), &'
             && tld.len() >= 2
             && tld.chars().all(|c| c.is_ascii_lowercase())
     });
-    if !plausible {
+    if cloud && !plausible {
         return Err("Enter the email of your Altor account.");
+    }
+    if !cloud && !account::is_valid_login(&email) {
+        return Err(account::LOGIN_RULE);
     }
     if password.is_empty() {
         return Err("Enter your master password.");
@@ -486,6 +524,45 @@ fn cloud_unlock_with(preview: bool, password: &str, _remember: bool) -> Result<(
         return Err("That password doesn't open this vault.".to_owned());
     }
     Err("Altor Cloud is not connected yet (preview).".to_owned())
+}
+
+/// Unlocks the account vault this device holds with a Secret Key typed by the user, none kept here fitting it.
+pub(crate) fn account_unlock_with_key(
+    ui: &App,
+    password: Zeroizing<String>,
+    secret_key: Zeroizing<String>,
+    remember: bool,
+    done: impl FnOnce(&App, Result<(), String>) + 'static,
+) {
+    finish(ui, PREVIEW, Duration::from_millis(700), account_unlock_with_key_with(PREVIEW, &password, &secret_key, remember), done);
+}
+
+fn account_unlock_with_key_with(preview: bool, password: &str, _secret_key: &str, remember: bool) -> Result<(), String> {
+    cloud_unlock_with(preview, password, remember)
+}
+
+/// Takes over the master password another device set, so this one goes on syncing.
+pub(crate) fn adopt_new_password(ui: &App, password: Zeroizing<String>, done: impl FnOnce(&App, Result<(), String>) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(700), adopt_new_password_with(PREVIEW, &password), done);
+}
+
+fn adopt_new_password_with(preview: bool, password: &str) -> Result<(), String> {
+    if !preview {
+        return not_built();
+    }
+    if password == "wrong" {
+        return Err("That isn't the new master password.".to_owned());
+    }
+    Err("Altor Cloud is not connected yet (preview).".to_owned())
+}
+
+/// Finishes an account setup whose answer from the server was lost.
+pub(crate) fn finish_account_setup(ui: &App, password: Zeroizing<String>, done: impl FnOnce(&App, Result<(), String>) + 'static) {
+    finish(ui, PREVIEW, Duration::from_millis(900), finish_account_setup_with(PREVIEW, &password), done);
+}
+
+fn finish_account_setup_with(preview: bool, password: &str) -> Result<(), String> {
+    cloud_unlock_with(preview, password, false)
 }
 
 /// Creates a new local vault while one already exists on this device: refused until replacing a vault is built here.
@@ -648,10 +725,27 @@ mod tests {
     #[test]
     fn a_sign_in_is_refused_before_sending_until_the_form_is_complete() {
         let sk = "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7";
-        assert_eq!(check_sign_in("tu@altor", "pw", sk), Err("Enter the email of your Altor account."));
-        assert_eq!(check_sign_in(" Tu@Altor.dev ", "", sk), Err("Enter your master password."));
-        assert_eq!(check_sign_in("tu@altor.dev", "pw", "A1-7KQ2MX"), Err("Enter the whole Secret Key, it starts with A1."));
-        assert_eq!(check_sign_in("tu@altor.dev", "pw", sk), Ok(()));
+        let cloud = "https://api-shell.altor.dev";
+        assert_eq!(check_sign_in("tu@altor", "pw", sk, cloud), Err("Enter the email of your Altor account."));
+        assert_eq!(check_sign_in(" Tu@Altor.dev ", "", sk, cloud), Err("Enter your master password."));
+        assert_eq!(check_sign_in("tu@altor.dev", "pw", "A1-7KQ2MX", cloud), Err("Enter the whole Secret Key, it starts with A1."));
+        assert_eq!(check_sign_in("tu@altor.dev", "pw", sk, cloud), Ok(()));
+    }
+
+    #[test]
+    fn a_login_that_is_not_an_email_signs_in_to_a_self_hosted_server_only() {
+        let sk = "A1-7KQ2MX-4HV9T-PJ2WD-8RNXZ-C3F6Q-HKMTBW-7";
+        let sign_in = |login: &str, server: &str| check_sign_in(login, "pw", sk, server);
+        assert_eq!(sign_in(" Alice ", "https://sync.example.net"), Ok(()));
+        assert_eq!(sign_in("alice@corp.example", "https://sync.example.net"), Ok(()));
+        for server in ["https://api-shell.altor.dev", " https://API-shell.altor.dev/ "] {
+            assert_eq!(sign_in("alice", server), Err("Enter the email of your Altor account."), "{server}");
+        }
+        // What no server would hold as a login is refused before it is sent.
+        for login in ["", "alice smith", "álice", "a/b", &"a".repeat(255)] {
+            assert!(sign_in(login, "https://sync.example.net").is_err(), "{login:?}");
+        }
+        assert_eq!(sign_in(&"a".repeat(254), "https://sync.example.net"), Ok(()));
     }
 
     #[test]
@@ -692,6 +786,9 @@ mod tests {
         assert_eq!(cloud_sign_in_with(false, &sign_in).unwrap_err(), NOT_BUILT);
         assert_eq!(cloud_verify_totp_with(false, "tu@altor.dev", "123456").unwrap_err(), NOT_BUILT);
         assert_eq!(cloud_unlock_with(false, "correct horse", false).unwrap_err(), NOT_BUILT);
+        assert_eq!(account_unlock_with_key_with(false, "correct horse", "", false).unwrap_err(), NOT_BUILT);
+        assert_eq!(adopt_new_password_with(false, "correct horse").unwrap_err(), NOT_BUILT);
+        assert_eq!(finish_account_setup_with(false, "correct horse").unwrap_err(), NOT_BUILT);
         assert_eq!(create_local_over_existing_with(false).unwrap_err(), NOT_BUILT);
         assert_eq!(restore_into_new_vault_with(false, &restore).unwrap_err(), NOT_BUILT);
         assert_eq!(probe_server_with(false, "https://sync.example.net"), Probe::Unreachable(NOT_BUILT.to_owned()));

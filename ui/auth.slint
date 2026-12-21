@@ -6,25 +6,24 @@ import {
     AuthMode, AuthView, ProbeKind, AuthStatus, AuthBridge, AuthLook, AuthFocus, AuthSnap, AuthLink, AuthLabel, AuthField,
     AuthToggle, AuthCallout, AuthError, AuthButton, AuthMeter, AuthLinks, AuthBack, AuthViewBody, AuthIdCard
 } from "auth-parts.slint";
+import { AuthAccountForm, AuthAccountUnlock } from "auth-account.slint";
 
 export { AuthMode, AuthView, ProbeKind, AuthStatus, AuthBridge }
 
 // ---------------------------------------------------------------------------------------------------------------
 // The views.
 
-// Unlock the vault this device holds in `mode`.
+// Unlock the vault this device holds in `mode` with its password alone.
 component AuthUnlockView inherits AuthViewBody {
     in property <AuthMode> mode;
     in property <bool> active;
-    property <bool> cloud: root.mode == AuthMode.cloud;
-    property <bool> busy: root.cloud ? AuthBridge.cloud-unlock-status.busy : VaultUi.busy;
-    in-out property <string> cloud-password;
-    error: root.cloud ? AuthBridge.cloud-unlock-status.error : VaultUi.error;
+    property <bool> busy: VaultUi.busy;
+    error: VaultUi.error;
     property <int> tick: AuthBridge.focus-tick;
     changed tick => { if root.active { pw.focus-input(); } }
     function submit() {
         if !root.busy {
-            AuthBridge.unlock(root.mode, root.cloud ? root.cloud-password : VaultUi.password, VaultUi.remember);
+            AuthBridge.unlock(root.mode, VaultUi.password, VaultUi.remember);
         }
     }
     AuthIdCard { mode: root.mode; }
@@ -34,33 +33,14 @@ component AuthUnlockView inherits AuthViewBody {
         password: true;
         invalid: root.error != "";
         enabled: !root.busy;
-        text: root.cloud ? root.cloud-password : VaultUi.password;
+        text: VaultUi.password;
         edited(t) => {
-            if root.cloud {
-                root.cloud-password = t;
-                AuthBridge.cloud-unlock-status = { busy: false, error: "" };
-            } else {
-                VaultUi.password = t;
-                VaultUi.error = "";
-            }
+            VaultUi.password = t;
+            VaultUi.error = "";
         }
         accepted => { root.submit(); }
     }
-    if root.cloud && AuthBridge.secret-key-found: Rectangle {
-        height: 17.39px - 6px;
-        HorizontalLayout {
-            y: -6px;
-            height: 17.39px;
-            spacing: 6px;
-            alignment: start;
-            VerticalLayout {
-                alignment: center;
-                Icon { source: Icons.key; width: 13px; height: 13px; tint: Theme.ok; }
-            }
-            Text { text: "Secret Key found on this device"; color: Theme.ok; font-size: 12px; vertical-alignment: center; }
-        }
-    }
-    AuthToggle { text: "Remember on this device for 7 days"; enabled: !root.busy; on <=> VaultUi.remember; }
+    AuthToggle { text: "Remember on this device for " + AuthBridge.remember-period; enabled: !root.busy; on <=> VaultUi.remember; }
     if root.error != "": AuthError { text: root.error; }
     VerticalLayout {
         padding-top: 4px;
@@ -73,14 +53,12 @@ component AuthUnlockView inherits AuthViewBody {
     }
     AuthLinks {
         AuthLink {
-            text: (root.mode == AuthMode.local ? "Create a new vault" : root.mode == AuthMode.self-hosted ? "Connect to another server" : "Sign in with another account") + " →";
+            text: (root.mode == AuthMode.local ? "Create a new vault" : "Connect to another server") + " →";
             clicked => {
                 if root.mode == AuthMode.local {
                     AuthBridge.local-view = AuthView.setup;
-                } else if root.mode == AuthMode.self-hosted {
-                    AuthBridge.self-view = AuthView.setup;
                 } else {
-                    AuthBridge.cloud-view = AuthView.setup;
+                    AuthBridge.self-view = AuthView.setup;
                 }
             }
         }
@@ -183,7 +161,7 @@ component AuthLocalSetup inherits AuthViewBody {
     AuthCallout {
         Text { height: 18.75px; text: "Nobody can recover this password, not even us. Write it down somewhere safe."; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; wrap: word-wrap; }
     }
-    AuthToggle { text: "Remember on this device for 7 days"; enabled: !VaultUi.busy; on <=> VaultUi.remember; }
+    AuthToggle { text: "Remember on this device for " + AuthBridge.remember-period; enabled: !VaultUi.busy; on <=> VaultUi.remember; }
     if VaultUi.error != "": AuthError { text: VaultUi.error; }
     VerticalLayout {
         padding-top: 4px;
@@ -305,7 +283,7 @@ component AuthLocalRestore inherits AuthViewBody {
             }
         }
     }
-    AuthToggle { text: "Remember on this device for 7 days"; enabled: !root.busy; on <=> VaultUi.remember; }
+    AuthToggle { text: "Remember on this device for " + AuthBridge.remember-period; enabled: !root.busy; on <=> VaultUi.remember; }
     if root.error != "": AuthError { text: root.error; }
     VerticalLayout {
         padding-top: 4px;
@@ -321,14 +299,16 @@ component AuthLocalRestore inherits AuthViewBody {
     }
 }
 
-// Self-hosted: connect this device to an altor-server with its access token.
+// Self-hosted: connect this device to an altor-server, with its access token or, when it keeps accounts, by signing in
+// to one.
 component AuthSelfSetup inherits AuthViewBody {
     in property <bool> active;
-    error: VaultUi.error;
+    property <bool> accounts: AuthBridge.self-accounts;
+    error: root.accounts ? AuthBridge.cloud-status.error : VaultUi.error;
     property <int> tick: AuthBridge.focus-tick;
     changed tick => { if root.active { url.focus-input(); } }
     function submit() {
-        if !VaultUi.busy { AuthBridge.connect-token(VaultUi.setup-url, VaultUi.setup-token, VaultUi.password, VaultUi.remember); }
+        if !VaultUi.busy && !root.accounts { AuthBridge.connect-token(VaultUi.setup-url, VaultUi.setup-token, VaultUi.password, VaultUi.remember); }
     }
     if AuthBridge.device-has-vault: AuthSetupHead { mode: AuthMode.self-hosted; }
     url := AuthField {
@@ -337,7 +317,7 @@ component AuthSelfSetup inherits AuthViewBody {
         mono: true;
         font-size: 13px;
         lead: Icons.globe;
-        enabled: !VaultUi.busy;
+        enabled: !VaultUi.busy && !(root.accounts && AuthBridge.cloud-status.busy);
         text <=> VaultUi.setup-url;
         edited(t) => {
             VaultUi.error = "";
@@ -367,7 +347,8 @@ component AuthSelfSetup inherits AuthViewBody {
             }
         }
     }
-    AuthField {
+    if root.accounts: AuthAccountForm { mode: AuthMode.self-hosted; active: root.active; }
+    if !root.accounts: AuthField {
         label: "Access token";
         placeholder: "altor_tk_…";
         password: true;
@@ -377,7 +358,7 @@ component AuthSelfSetup inherits AuthViewBody {
         edited => { VaultUi.error = ""; }
         accepted => { root.submit(); }
     }
-    AuthField {
+    if !root.accounts: AuthField {
         label: "Master password";
         note: "of the vault on the server";
         placeholder: "Master password";
@@ -389,9 +370,9 @@ component AuthSelfSetup inherits AuthViewBody {
         accepted => { root.submit(); }
         Text { height: 17.39px; text: "An empty server takes this as the new vault's password."; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
     }
-    AuthToggle { text: "Remember on this device for 7 days"; enabled: !VaultUi.busy; on <=> VaultUi.remember; }
-    if VaultUi.error != "": AuthError { text: VaultUi.error; }
-    VerticalLayout {
+    if !root.accounts: AuthToggle { text: "Remember on this device for " + AuthBridge.remember-period; enabled: !VaultUi.busy; on <=> VaultUi.remember; }
+    if !root.accounts && VaultUi.error != "": AuthError { text: VaultUi.error; }
+    if !root.accounts: VerticalLayout {
         padding-top: 4px;
         AuthButton {
             label: VaultUi.busy ? "Connecting…" : "Connect";
@@ -400,7 +381,7 @@ component AuthSelfSetup inherits AuthViewBody {
             clicked => { root.submit(); }
         }
     }
-    AuthLinks {
+    if !root.accounts: AuthLinks {
         Text { text: "No server yet?"; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
         Rectangle { horizontal-stretch: 1; }
         AuthLink {
@@ -415,128 +396,9 @@ component AuthSelfSetup inherits AuthViewBody {
 // Altor Cloud: sign in to an account (email, master password, Secret Key).
 component AuthCloudSetup inherits AuthViewBody {
     in property <bool> active;
-    in-out property <string> email;
-    in-out property <string> password;
-    in-out property <string> secret-key;
-    property <bool> forgot;
-    property <bool> server-open;
-    property <bool> busy: AuthBridge.cloud-status.busy;
     error: AuthBridge.cloud-status.error;
-    property <int> tick: AuthBridge.focus-tick;
-    changed tick => { if root.active { mail.focus-input(); } }
-    // "Paste add-device link" fills the email and the Secret Key, then the password is what is left to type.
-    property <string> fill-email: AuthBridge.cloud-fill-email;
-    property <string> fill-sk: AuthBridge.cloud-fill-sk;
-    changed fill-email => {
-        root.email = root.fill-email;
-        pw.focus-input();
-    }
-    changed fill-sk => { root.secret-key = root.fill-sk; }
-    function edited() {
-        AuthBridge.cloud-status = { busy: false, error: "" };
-    }
-    function submit() {
-        if !root.busy { AuthBridge.cloud-sign-in(root.email, root.password, root.secret-key, AuthBridge.cloud-server, VaultUi.remember); }
-    }
     if AuthBridge.device-has-vault: AuthSetupHead { mode: AuthMode.cloud; }
-    mail := AuthField {
-        label: "Email";
-        placeholder: "you@company.com";
-        enabled: !root.busy;
-        text <=> root.email;
-        edited => { root.edited(); }
-        accepted => { pw.focus-input(); }
-    }
-    pw := AuthField {
-        label: "Master password";
-        link: "Forgot it?";
-        placeholder: "Master password";
-        password: true;
-        enabled: !root.busy;
-        text <=> root.password;
-        edited => { root.edited(); }
-        accepted => { root.submit(); }
-        link-clicked => { root.forgot = !root.forgot; }
-        Rectangle {
-            height: root.forgot ? forgot-note.preferred-height + 4px : 0px;
-            animate height { duration: Theme.d-collapse; easing: Ease.out; }
-            clip: true;
-            opacity: root.forgot ? 1 : 0;
-            animate opacity { duration: Theme.d-overlay; easing: Ease.css; }
-            forgot-note := AuthCallout {
-                y: 4px;
-                info: true;
-                Text {
-                    text: "We can't reset it: that is what keeps your vault private. If another device is still signed in, change the password there.";
-                    color: Theme.text-secondary;
-                    font-size: 12.5px;
-                    wrap: word-wrap;
-                }
-            }
-        }
-    }
-    AuthField {
-        label: "Secret Key";
-        link: "Paste add-device link";
-        link-icon: Icons.link;
-        placeholder: "A1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX-X";
-        mono: true;
-        font-size: 13px;
-        letter-spacing: 0.39px;
-        enabled: !root.busy;
-        text <=> root.secret-key;
-        hint: "In your Emergency Kit, or in Settings → Account on a signed-in device.";
-        edited(t) => {
-            root.secret-key = AuthBridge.format-secret-key(t);
-            root.edited();
-        }
-        accepted => { root.submit(); }
-        link-clicked => { AuthBridge.paste-add-device-link(); }
-    }
-    AuthToggle { text: "Remember on this device for 7 days"; enabled: !root.busy; on <=> VaultUi.remember; }
-    if root.error != "": AuthError { text: root.error; }
-    VerticalLayout {
-        padding-top: 4px;
-        AuthButton {
-            label: root.busy ? "Signing in…" : "Sign in";
-            fill: AuthLook.c(AuthBridge.mode);
-            busy: root.busy;
-            clicked => { root.submit(); }
-        }
-    }
-    AuthLinks {
-        spacing: 0px;
-        Text { text: "New to Altor Cloud? "; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
-        AuthLink {
-            text: "Create an account";
-            icon: Icons.open;
-            icon-after: true;
-            clicked => { AuthBridge.open-link("sign-up"); }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        AuthLink {
-            text: AuthBridge.cloud-server == "https://api-shell.altor.dev" ? "api-shell.altor.dev" : AuthBridge.cloud-server;
-            ink: Theme.muted;
-            clicked => { root.server-open = !root.server-open; }
-        }
-    }
-    // Folded away it still keeps the view's 15 px gap under the links, as the boards' closed collapse does.
-    Rectangle {
-        height: root.server-open ? server.preferred-height : 0px;
-        animate height { duration: Theme.d-collapse; easing: Ease.out; }
-        clip: true;
-        opacity: root.server-open ? 1 : 0;
-        animate opacity { duration: Theme.d-overlay; easing: Ease.css; }
-        server := AuthField {
-            y: 0px;
-            height: self.preferred-height;
-            label: "Account server";
-            mono: true;
-            font-size: 13px;
-            enabled: !root.busy;
-            text <=> AuthBridge.cloud-server;
-        }
-    }
+    AuthAccountForm { mode: AuthMode.cloud; active: root.active; }
 }
 
 // One box of the two-step code: a single digit, 48 x 56. Filled, it lifts by a pixel and its edge turns accent.
@@ -634,7 +496,7 @@ component AuthOtpBox inherits Rectangle {
     }
 }
 
-// The two-step code asked after an Altor Cloud sign-in.
+// The two-step code asked after an account sign-in.
 component AuthTotp inherits AuthViewBody {
     in property <bool> active;
     // The six digits typed so far.
@@ -741,10 +603,12 @@ component AuthTotp inherits AuthViewBody {
             clicked => { AuthBridge.totp-open = false; }
         }
         Rectangle { horizontal-stretch: 1; }
-        AuthLink {
-            text: "Use a recovery code";
-            clicked => { AuthBridge.use-recovery-code(); }
+        if AuthBridge.mode == AuthMode.cloud: HorizontalLayout {
+            Text { text: "Lost your authenticator? "; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
+            AuthLink { text: "Contact support"; clicked => { AuthBridge.open-link("support"); } }
+            Text { text: "."; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
         }
+        if AuthBridge.mode != AuthMode.cloud: Text { text: "Lost your authenticator? Ask your server's admin."; color: Theme.muted; font-size: 12.5px; vertical-alignment: center; }
     }
 }
 
@@ -790,7 +654,7 @@ component AuthAside inherits Rectangle {
         : root.shown == AuthMode.self-hosted ? ["Run altor-server on a machine you own and", "sync every device through it."]
         : ["Sign in with your Altor account. Your master", "password and Secret Key never reach us."];
     property <[[string]]> items: root.shown == AuthMode.local ? [["Hosts, keys and rules encrypted at rest"], ["Nothing leaves this computer"], ["Turn on sync any time in Settings → Sync"]]
-        : root.shown == AuthMode.self-hosted ? [["End-to-end encrypted: the server only stores", "ciphertext"], ["One access token per server, revoke it any", "time"], ["Server is AGPL-3.0, the app is MIT"]]
+        : root.shown == AuthMode.self-hosted ? [["End-to-end encrypted: the server only stores", "ciphertext"], AuthLook.self-has-accounts() ? ["Two-step sign-in and a list of your devices"] : ["One access token per server, revoke it any", "time"], ["Server is AGPL-3.0, the app is MIT"]]
         : [["Desktop and mobile stay in sync"], ["Two-step sign-in and a list of your devices"], ["Emergency Kit to get back in on a new device"]];
     property <string> foot: root.shown == AuthMode.local ? "Free · open source" : root.shown == AuthMode.self-hosted ? "Free · you run the server" : "Paid plan · billed on altor.dev";
     property <color> c: AuthLook.c(root.shown);
@@ -1024,7 +888,7 @@ component AuthModeRing inherits Rectangle {
 component AuthModes inherits Rectangle {
     property <length> cw: (root.width - 16px) / 3;
     // Dimmed and out of reach while the two-step code is asked.
-    property <bool> waiting: AuthBridge.totp-open && AuthBridge.mode == AuthMode.cloud;
+    property <bool> waiting: AuthLook.asks-code();
     height: 65.86px;
     opacity: root.waiting ? 0.45 : 1;
     animate opacity { duration: Theme.d-drawer; easing: Ease.css; }
@@ -1055,7 +919,7 @@ component AuthModes inherits Rectangle {
 // The panes of the tabs side by side, sliding to the one shown; the frame takes the height of that pane.
 component AuthPaneWrap inherits Rectangle {
     // 0 Local, 1 Self-hosted, 2 Altor Cloud, 3 the two-step code.
-    property <int> index: AuthBridge.totp-open && AuthBridge.mode == AuthMode.cloud ? 3
+    property <int> index: AuthLook.asks-code() ? 3
         : AuthBridge.mode == AuthMode.local ? 0 : AuthBridge.mode == AuthMode.self-hosted ? 1 : 2;
     property <length> pane-h: root.index == 0 ? p0.preferred-height : root.index == 1 ? p1.preferred-height : root.index == 2 ? p2.preferred-height : p3.preferred-height;
     changed index => { root.sliding = true; AuthSnap.loose = true; }
@@ -1106,7 +970,8 @@ component AuthPaneWrap inherits Rectangle {
         opacity: self.pane-opacity;
         padding: 3px;
         alignment: start;
-        if AuthBridge.self-view == AuthView.unlock && AuthLook.holds(AuthMode.self-hosted): AuthUnlockView { mode: AuthMode.self-hosted; active: root.index == 1; }
+        if AuthBridge.self-view == AuthView.unlock && AuthLook.holds(AuthMode.self-hosted) && !AuthBridge.device-account: AuthUnlockView { mode: AuthMode.self-hosted; active: root.index == 1; }
+        if AuthBridge.self-view == AuthView.unlock && AuthLook.holds(AuthMode.self-hosted) && AuthBridge.device-account: AuthAccountUnlock { mode: AuthMode.self-hosted; active: root.index == 1; }
         if AuthBridge.self-view != AuthView.unlock || !AuthLook.holds(AuthMode.self-hosted): AuthSelfSetup { active: root.index == 1; }
     }
     p2 := VerticalLayout {
@@ -1119,7 +984,7 @@ component AuthPaneWrap inherits Rectangle {
         opacity: self.pane-opacity;
         padding: 3px;
         alignment: start;
-        if AuthBridge.cloud-view == AuthView.unlock && AuthLook.holds(AuthMode.cloud): AuthUnlockView { mode: AuthMode.cloud; active: root.index == 2; }
+        if AuthBridge.cloud-view == AuthView.unlock && AuthLook.holds(AuthMode.cloud): AuthAccountUnlock { mode: AuthMode.cloud; active: root.index == 2; }
         if AuthBridge.cloud-view != AuthView.unlock || !AuthLook.holds(AuthMode.cloud): AuthCloudSetup { active: root.index == 2; }
     }
     p3 := VerticalLayout {
@@ -1253,6 +1118,9 @@ export component AuthScreen inherits Rectangle {
         VaultUi.error = "";
         VaultUi.password = "";
         VaultUi.confirm = "";
+        // Altor Cloud and Self-hosted sign in through the same form state: a refusal stays on the tab it was for.
+        AuthBridge.login-refused = false;
+        AuthBridge.cloud-status = { busy: AuthBridge.cloud-status.busy, error: "" };
         if root.armed && AuthBridge.device-has-vault { AuthBridge.slid(); }
     }
     changed local-view => {
