@@ -578,6 +578,7 @@ async fn prepare(
 ///
 /// [`AccountError::InvalidSetupCode`] leaves the setup unfinished as well: repeat it with the right code. A code works
 /// once, so when an earlier request got through after all this is [`AccountError::AttachPending`] instead.
+/// [`AccountError::RateLimited`] for the first request of a Secret Key means that nothing was registered.
 ///
 /// `persist` is described at [the module](self).
 pub async fn register(
@@ -645,7 +646,8 @@ pub async fn register(
     body.auth_key.zeroize();
     body.setup_code.zeroize();
     let resp = Api::send(req).await.map_err(|_| AccountError::AttachPending)?;
-    if resp.status() == StatusCode::BAD_REQUEST {
+    let too_many = resp.status() == StatusCode::TOO_MANY_REQUESTS && sent_before.is_none();
+    if resp.status() == StatusCode::BAD_REQUEST || too_many {
         // The server refuses like this before it looks at the code, so there is nothing to finish, unless an earlier
         // request got through. The key is kept: something in between may have answered in the server's place.
         let error = refusal(resp).await;
@@ -658,7 +660,8 @@ pub async fn register(
         if !matches!(refusal(resp).await, AccountError::InvalidSetupCode) {
             return Err(AccountError::AttachPending);
         }
-        let taken = prelogin(url, &link.login).await.map_or(true, |known| known.names(&sk));
+        // Without an earlier request the refusal just read is all there is to know.
+        let taken = prelogin(url, &link.login).await.map_or(sent_before.is_some(), |known| known.names(&sk));
         return Err(if taken { AccountError::AttachPending } else { AccountError::InvalidSetupCode });
     }
     let session: Session = Api::body(resp).await.map_err(|_| AccountError::AttachPending)?;

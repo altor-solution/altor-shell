@@ -50,7 +50,8 @@
 //!   settings-account-kit (the kit not saved yet), settings-account-unfinished, settings-signed-out,
 //!   settings-signed-out-key;
 //! - setting an account up, first run: auth-setup (the form empty), auth-setup-link, auth-setup-code (a code alone, its
-//!   server and login typed), auth-setup-busy, auth-setup-finishing, auth-setup-offline, auth-setup-invalid, auth-kit
+//!   server and login typed), auth-setup-busy, auth-setup-finishing, auth-setup-offline, auth-setup-invalid,
+//!   auth-setup-kept (refused with an earlier setup's vault in place), auth-kit
 //!   (the Emergency Kit), auth-kit-saved, auth-kit-failed, auth-kit-later (its dialog); over the locked demo vault:
 //!   auth-setup-vault, auth-replace-setup;
 //! - more of the lock screen's motion:
@@ -183,7 +184,7 @@ const EXPORT_SAME_SWITCH: (f32, f32) = (465.0, 464.0);
 const OLD_VAULT_REPLACED_AT: u64 = 1_796_731_200;
 /// Lock-screen pages: they show once the lock screen is up, the vault still locked. The first-run ones run without the
 /// demo vault (`ALTOR_NO_SEED`); the others keep it locked (`LOCKED_VAULT_PAGES`).
-const LOCK_PAGES: [&str; 35] = [
+const LOCK_PAGES: [&str; 36] = [
     "auth-local",
     "auth-local-restore",
     "auth-unlock",
@@ -213,6 +214,7 @@ const LOCK_PAGES: [&str; 35] = [
     "auth-setup-finishing",
     "auth-setup-offline",
     "auth-setup-invalid",
+    "auth-setup-kept",
     "auth-setup-vault",
     "auth-replace-setup",
     "auth-kit",
@@ -662,6 +664,11 @@ fn fill_setup_form(ui: &App, page: &str) {
         "auth-setup-invalid" => {
             b.set_setup_status(refused("This setup code is invalid or already used."));
             b.set_setup_note("Ask for a new setup code. Nothing on this device was changed.".into());
+        }
+        "auth-setup-kept" => {
+            let refused_code = crate::account::SetUpError::Kept { error: altor_shell_core::account::AccountError::InvalidSetupCode, old_vault: true };
+            b.set_setup_status(refused("This setup code is invalid or already used."));
+            b.set_setup_note(crate::account::set_up_note(&refused_code).into());
         }
         "auth-replace-setup" => {
             b.set_replace_action(format!("Setting up {ACCOUNT_EMAIL}").into());

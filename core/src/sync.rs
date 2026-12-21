@@ -1086,10 +1086,13 @@ pub fn swap_back(target: &Path, replaced: bool) -> Result<(), SyncError> {
 }
 
 /// Brings the database back that an interrupted [`swap_in`] or [`swap_back`] left at [`backup_path`], with none at
-/// `target`. Call at launch before [`remove_stale_bootstrap`]: the unfinished database beside `target` is what tells
-/// such an interruption from a device that has only old backups.
+/// `target`. Call at launch before [`remove_stale_bootstrap`]: the complete database beside `target` is what tells
+/// such an interruption from a device that has only old backups. One with a log is not complete: a new vault was still
+/// being written, and nothing had been moved yet.
 pub fn recover_swap(target: &Path) -> Result<(), SyncError> {
-    if !target.try_exists()? && bootstrap_path(target).try_exists()? && backup_path(target).try_exists()? {
+    let temp = bootstrap_path(target);
+    let swapping = temp.try_exists()? && !with_suffix(&temp, "-wal").try_exists()?;
+    if swapping && !target.try_exists()? && backup_path(target).try_exists()? {
         put_back(target)?;
     }
     Ok(())
@@ -1340,6 +1343,17 @@ mod tests {
             remove_stale_bootstrap(&db);
             assert_eq!(files(dir.path()), whole, "{its_log}");
         }
+    }
+
+    /// The app was killed while it wrote the first vault of a device that has only an old backup.
+    #[test]
+    fn an_old_backup_does_not_become_the_vault_when_the_first_one_was_never_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("altor.db");
+        put(dir.path(), &[("altor.db.bak", "an old one"), ("altor.db.bootstrap", "half"), ("altor.db.bootstrap-wal", "the rest")]);
+        recover_swap(&db).unwrap();
+        remove_stale_bootstrap(&db);
+        assert_eq!(files(dir.path()), held(&[("altor.db.bak", "an old one")]));
     }
 
     #[test]
