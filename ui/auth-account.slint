@@ -494,7 +494,7 @@ export component AuthSetupCode inherits AuthViewBody {
     if root.error != "": VerticalLayout {
         spacing: 9px;
         AuthError { text: root.error; }
-        if AuthBridge.setup-note != "": Text { height: 17.39px; text: AuthBridge.setup-note; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+        if AuthBridge.setup-note != "": Text { min-height: 17.39px; text: AuthBridge.setup-note; color: Theme.dim; font-size: 12px; wrap: word-wrap; vertical-alignment: center; }
     }
     VerticalLayout {
         padding-top: 4px;

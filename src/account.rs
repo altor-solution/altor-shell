@@ -223,7 +223,7 @@ pub fn queued_change(store: &Store, vault: &UnlockedVault) -> Option<Queued> {
 // Jobs
 
 /// How this device introduces itself; `id` is the one it used before.
-fn this_device(id: Option<String>) -> DeviceInfo {
+pub(crate) fn this_device(id: Option<String>) -> DeviceInfo {
     let name = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|v| std::env::var(v).ok()).filter(|n| !n.trim().is_empty());
     let name = name.or_else(|| {
         let out = std::process::Command::new("hostname").output().ok()?;
@@ -232,7 +232,7 @@ fn this_device(id: Option<String>) -> DeviceInfo {
     core_account::device_info(id, name.as_deref().unwrap_or("Desktop"), std::env::consts::OS, env!("CARGO_PKG_VERSION"))
 }
 
-/// A sign-in or a setup that did not go through.
+/// A sign-in that did not go through.
 #[derive(Debug)]
 pub enum SignInError {
     Refused(AccountError),
@@ -372,6 +372,27 @@ pub struct NewAccount {
     pub warning: Option<String>,
 }
 
+/// An account setup that did not go through.
+#[derive(Debug)]
+pub enum SetUpError {
+    /// Refused, and the device is as it was.
+    Undone(AccountError),
+    /// Refused, and the vault of the earlier setup it went on with is still the one on this device. `old_vault`: one
+    /// that was replaced before lies beside it.
+    Kept { error: AccountError, old_vault: bool },
+    Failed(String),
+}
+
+impl From<String> for SetUpError {
+    fn from(why: String) -> Self {
+        SetUpError::Failed(why)
+    }
+}
+
+/// Said when the vault here waits for another setup, or for this one under another password. Another vault in its place
+/// would take the only copy of the Secret Key the server may know out of sight.
+const SETUP_IN_THE_WAY: &str = "An account setup on this device isn't finished yet. Use the master password you chose for it, or unlock the vault and finish or cancel that setup first.";
+
 /// Creates a new, empty vault at `db` and registers it as the one of the account in `req`. A vault already there is
 /// refused unless `replacing`; it stays beside the new one. `finishing` is called when the server's answer was lost and
 /// the setup goes on with asking what became of it.
@@ -379,18 +400,19 @@ pub struct NewAccount {
 /// The new vault is in place before the server hears of it: should the app be killed then, the Secret Key the server
 /// was told of is still on this device. A setup the server refuses is undone, so `db` is what it was, or absent; every
 /// other failure leaves `db` untouched. Every handle on `db` must be closed first.
+///
+/// The vault of an earlier setup of the same account is gone on with ([`earlier_setup`]); one that waits for anything
+/// else is never replaced.
 pub async fn set_up(
     db: &Path,
     req: &SetUp,
     replacing: bool,
     secrets: &dyn DeviceSecrets,
     finishing: impl Fn() + Send,
-) -> Result<NewAccount, SignInError> {
+) -> Result<NewAccount, SetUpError> {
     let link = &req.link;
-    if core_account::server_info(&link.server).await? != ServerMode::Accounts {
-        return Err(AccountError::NotAccountsServer.into());
-    }
-    let label = core_account::account_label(&link.server, &link.login)?;
+    expect_accounts(&link.server).await.map_err(SetUpError::Undone)?;
+    let label = core_account::account_label(&link.server, &link.login).map_err(SetUpError::Undone)?;
     let (at, setup) = (db.to_owned(), req.clone());
     let Placed { store, mut vault, replaced } = on_blocking_pool(move || place_new_vault(&at, &setup, replacing)).await?;
 
@@ -413,18 +435,27 @@ pub async fn set_up(
         Err(e) => {
             // Windows moves no open file.
             drop((store, vault));
-            if let Some(replaced) = replaced {
-                let (at, why) = (db.to_owned(), set_up_error(&e, &link.server));
-                on_blocking_pool(move || {
-                    sync::swap_back(&at, replaced).map_err(|e| {
-                        let kept = if replaced { " Your earlier vault is safe beside it, as altor.db.bak." } else { "" };
-                        format!("{why} The new, empty vault could not be taken back: {e}.{kept}")
-                    })
+            let Some(replaced) = replaced else {
+                return Err(SetUpError::Kept { error: e, old_vault: sync::backup_path(db).exists() });
+            };
+            let (at, why) = (db.to_owned(), set_up_error(&e, &link.server));
+            on_blocking_pool(move || {
+                sync::swap_back(&at, replaced).map_err(|e| {
+                    let kept = if replaced { " Your earlier vault is safe beside it, as altor.db.bak." } else { "" };
+                    format!("{why} The new, empty vault could not be taken back: {e}.{kept}")
                 })
-                .await?;
-            }
-            Err(e.into())
+            })
+            .await?;
+            Err(SetUpError::Undone(e))
         }
+    }
+}
+
+/// Whether `server` keeps accounts: a setup on any other goes nowhere.
+pub async fn expect_accounts(server: &str) -> Result<(), AccountError> {
+    match core_account::server_info(server).await? {
+        ServerMode::Accounts => Ok(()),
+        ServerMode::Token => Err(AccountError::NotAccountsServer),
     }
 }
 
@@ -440,7 +471,7 @@ fn place_new_vault(db: &Path, req: &SetUp, replacing: bool) -> Result<Placed, St
     let replaced = db.exists();
     if replaced
         && let Ok(store) = Store::open(db)
-        && let Some(vault) = setup_to_go_on_with(&store, &req.link, &req.password)
+        && let Some(vault) = earlier_setup(&store, &req.link, &req.password)?
     {
         return Ok(Placed { store, vault, replaced: None });
     }
@@ -455,6 +486,11 @@ fn place_new_vault(db: &Path, req: &SetUp, replacing: bool) -> Result<Placed, St
         Ok(vault.export_key())
     });
     let key = created.and_then(|key| sync::swap_in(&temp, db).map(|()| key).map_err(|e| e.to_string()));
+    if replaced && !db.exists() {
+        // The earlier vault could not be moved back. The file of the new one is what has the next launch do it.
+        let why = key.err().unwrap_or_default();
+        return Err(format!("Could not create the vault: {why}. Your earlier vault is safe as altor.db.bak and is put back when Altor Shell starts again."));
+    }
     sync::remove_stale_bootstrap(db);
     let key = key.map_err(unchanged)?;
     let opened = Store::open(db).map_err(|e| e.to_string()).and_then(|store| {
@@ -467,16 +503,23 @@ fn place_new_vault(db: &Path, req: &SetUp, replacing: bool) -> Result<Placed, St
     })
 }
 
-/// The vault in `store`, when an earlier setup of the very account in `link` left it unfinished and `password` opens
-/// it. Going on with it keeps the Secret Key the server may know already. Runs Argon2.
-pub fn setup_to_go_on_with(store: &Store, link: &SetupLink, password: &str) -> Option<UnlockedVault> {
-    if kdf_version(store)? != KDF_PASSWORD_ONLY {
-        return None;
+/// The vault in `store`, open, when an earlier setup of the very account in `link` left its Secret Key in it, unfinished
+/// or given up since: the server may know that key already, and a new one could never sign in. `None` when nothing is
+/// waiting there; an error when an unfinished setup does that this one does not go on with. Runs Argon2.
+pub fn earlier_setup(store: &Store, link: &SetupLink, password: &str) -> Result<Option<UnlockedVault>, String> {
+    if kdf_version(store) != Some(KDF_PASSWORD_ONLY) {
+        return Ok(None);
     }
-    let vault = Vault::unlock(store.clone(), password).ok()?;
-    let setup = vault.pending_account().ok()??;
-    let same = account_label(&setup.login, &setup.server_url)? == account_label(&link.login, &link.server)?;
-    same.then_some(vault)
+    // What cannot be read counts as waiting.
+    let waiting = !matches!(store.pending_account(), Ok(None));
+    let account = account_label(&link.login, &link.server);
+    let same = |sent: AccountSecret| account_label(&sent.login, &sent.server_url) == account;
+    let found = Vault::unlock(store.clone(), password).ok().filter(|vault| match vault.pending_account() {
+        Ok(Some(setup)) => same(setup),
+        Ok(None) => vault.accounts_sent().is_ok_and(|sent| sent.into_iter().any(same)),
+        Err(_) => false,
+    });
+    if found.is_none() && waiting { Err(SETUP_IN_THE_WAY.to_owned()) } else { Ok(found) }
 }
 
 /// What a setup that did not go through says; `server` is where it went.
@@ -484,8 +527,24 @@ pub fn set_up_error(e: &AccountError, server: &str) -> String {
     match e {
         AccountError::InvalidSetupCode => "This setup code is invalid or already used.".to_owned(),
         AccountError::NotAccountsServer => "This server uses an access token, so a setup code does not apply. Use the Self-hosted tab.".to_owned(),
-        AccountError::Sync(SyncError::InvalidUrl(_)) | AccountError::Offline | AccountError::KdfTooWeak => sign_in_error(e, server),
+        AccountError::Sync(SyncError::InvalidUrl(_)) | AccountError::Offline | AccountError::KdfTooWeak | AccountError::RateLimited { .. } => {
+            sign_in_error(e, server)
+        }
         other => format!("The setup failed: {other}."),
+    }
+}
+
+/// What to do about a refused setup code, and what is on the device now ("" = nothing to add).
+pub fn set_up_note(e: &SetUpError) -> &'static str {
+    match e {
+        SetUpError::Undone(AccountError::InvalidSetupCode) => "Ask for a new setup code. Nothing on this device was changed.",
+        SetUpError::Kept { error: AccountError::InvalidSetupCode, old_vault: true } => {
+            "Ask for a new setup code. The vault of the unfinished setup stays on this device; your earlier vault is kept as altor.db.bak, under Settings → Backup."
+        }
+        SetUpError::Kept { error: AccountError::InvalidSetupCode, old_vault: false } => {
+            "Ask for a new setup code. The vault of the unfinished setup stays on this device."
+        }
+        _ => "",
     }
 }
 
@@ -1174,7 +1233,7 @@ pub(crate) mod tests {
         // A new device still has no vault, and is not asked to replace one next time.
         let dir = TempDir::new();
         for refused in [&mistyped, &no_accounts] {
-            assert!(matches!(set_up(&dir.db(), refused, false, &secrets, || {}).await, Err(SignInError::Refused(_))));
+            assert!(matches!(set_up(&dir.db(), refused, false, &secrets, || {}).await, Err(SetUpError::Undone(_))));
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
 
@@ -1191,7 +1250,7 @@ pub(crate) mod tests {
         make(&db, "old");
         assert!(set_up(&db, &mistyped, false, &secrets, || {}).await.is_err(), "never over a vault without asking");
         for refused in [&mistyped, &no_accounts] {
-            assert!(matches!(set_up(&db, refused, true, &secrets, || {}).await, Err(SignInError::Refused(_))));
+            assert!(matches!(set_up(&db, refused, true, &secrets, || {}).await, Err(SetUpError::Undone(_))));
             assert_eq!(opens(&db), ["offline edit", "old"]);
         }
         let numbered = dir.path().join("altor.db.bak.1");
@@ -1200,6 +1259,124 @@ pub(crate) mod tests {
         let done = set_up(&db, &setup_of(&link), true, &secrets, || {}).await.unwrap();
         assert!(done.session.is_ok());
         assert_eq!(opens(&sync::backup_path(&db)), ["offline edit", "old"]);
+    }
+
+    /// A setup of `req` at `db` whose answer is lost on the way; the id of the Secret Key it sent.
+    async fn cut_off_setup(network: &LossyLink, db: &Path, req: &SetUp, secrets: &dyn DeviceSecrets) -> String {
+        network.lose_registration(true);
+        let cut_off = set_up(db, req, true, secrets, || {}).await.unwrap();
+        assert!(cut_off.session.is_err(), "nothing confirmed it");
+        network.restore();
+        cut_off.vault.pending_account().unwrap().unwrap().sk_id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_setup_the_server_took_is_finished_by_setting_it_up_again() {
+        for changed_password in [false, true] {
+            let server = Server::start(true).await;
+            let network = LossyLink::to(&server).await;
+            let req = setup_of(&SetupLink { server: network.url.clone(), ..server.invite("alice") });
+            let label = account_label("alice", &network.url).unwrap();
+            let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+            let db = dir.db();
+            let sent = cut_off_setup(&network, &db, &req, &secrets).await;
+            let cancel = |password: &str| {
+                let store = Store::open(&db).unwrap();
+                let vault = Vault::unlock(store.clone(), password).unwrap();
+                core_account::cancel_register(&store, &vault).unwrap();
+                vault
+            };
+            let mut vault = cancel(PW);
+            if changed_password {
+                // The server has the first password: the user is told to change back to it and set up once more.
+                vault.change_password(PW, NEW_PW).unwrap();
+                drop(vault);
+                let other = SetUp { password: Zeroizing::new(NEW_PW.into()), ..req.clone() };
+                let refused = set_up(&db, &other, false, &secrets, || {}).await.unwrap();
+                let e = refused.session.as_ref().unwrap_err();
+                assert!(finish_failure(e, &network.url).way_out, "{e}");
+                drop(refused);
+                vault = cancel(NEW_PW);
+                vault.change_password(NEW_PW, PW).unwrap();
+            }
+            drop(vault);
+
+            let done = set_up(&db, &req, false, &secrets, || {}).await.unwrap();
+            assert!(done.session.is_ok(), "password changed: {changed_password}");
+            assert_eq!(kept(&secrets, &label), [sent], "the key the server was told of is the one in use");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn too_many_mistyped_setup_codes_are_told_to_wait_and_leave_the_device_as_it_was() {
+        // The server may refuse the setup itself, or the question that follows a mistyped code.
+        for asked_before in [0, 1] {
+            let server = Server::start(true).await;
+            let link = server.invite("alice");
+            let mistyped = setup_of(&SetupLink { code: Zeroizing::new("not-the-code".into()), ..link.clone() });
+            let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+            let db = dir.db();
+            Vault::create(Store::open(&db).unwrap(), "the old password", cheap()).unwrap().put(host("old")).unwrap();
+            for _ in 0..asked_before {
+                core_account::prelogin(&server.url, "alice").await.unwrap();
+            }
+            let mut told_to_wait = false;
+            for _ in 0..20 {
+                let refused = set_up(&db, &mistyped, true, &secrets, || {}).await;
+                assert_eq!(hosts(&Vault::unlock(Store::open(&db).unwrap(), "the old password").unwrap()), ["old"]);
+                match refused {
+                    Err(SetUpError::Undone(AccountError::InvalidSetupCode)) => {}
+                    Err(SetUpError::Undone(e @ AccountError::RateLimited { .. })) => {
+                        assert!(set_up_error(&e, &server.url).contains("Try again in"));
+                        told_to_wait = true;
+                        break;
+                    }
+                    Err(e) => panic!("{e:?}"),
+                    Ok(_) => panic!("a refused setup is taken for one the server may have"),
+                }
+            }
+            assert!(told_to_wait, "the server never refused");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unfinished_setup_is_never_replaced_by_another_one() {
+        let server = Server::start(true).await;
+        let network = LossyLink::to(&server).await;
+        let invited = |login: &str| setup_of(&SetupLink { server: network.url.clone(), ..server.invite(login) });
+        let (alice, bob) = (invited("alice"), invited("bob"));
+        let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+        let db = dir.db();
+        let sent = cut_off_setup(&network, &db, &alice, &secrets).await;
+
+        let other_password = SetUp { password: Zeroizing::new(NEW_PW.into()), ..alice.clone() };
+        for other in [&other_password, &bob] {
+            assert!(matches!(set_up(&db, other, true, &secrets, || {}).await, Err(SetUpError::Failed(_))));
+            assert!(!sync::backup_path(&db).exists(), "the vault with the Secret Key is where it was");
+        }
+        assert!(set_up(&db, &alice, false, &secrets, || {}).await.unwrap().session.is_ok());
+        assert_eq!(kept(&secrets, &account_label("alice", &network.url).unwrap()), [sent]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_code_refused_for_an_unfinished_setup_does_not_claim_that_the_replaced_vault_is_back() {
+        let server = Server::start(true).await;
+        let network = LossyLink::to(&server).await;
+        let right = setup_of(&SetupLink { server: network.url.clone(), ..server.invite("alice") });
+        let mistyped = SetUp { link: SetupLink { code: Zeroizing::new("not-the-code".into()), ..right.link.clone() }, ..right.clone() };
+        let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+        let db = dir.db();
+        Vault::create(Store::open(&db).unwrap(), "the old password", cheap()).unwrap().put(host("old")).unwrap();
+        let sent = cut_off_setup(&network, &db, &mistyped, &secrets).await;
+
+        let refused = set_up(&db, &mistyped, false, &secrets, || {}).await.err().unwrap();
+        assert!(matches!(refused, SetUpError::Kept { error: AccountError::InvalidSetupCode, old_vault: true }), "{refused:?}");
+        let note = set_up_note(&refused);
+        assert!(note.contains("altor.db.bak") && !note.contains("Nothing"), "{note}");
+        assert_eq!(hosts(&Vault::unlock(Store::open(&sync::backup_path(&db)).unwrap(), "the old password").unwrap()), ["old"]);
+
+        assert!(set_up(&db, &right, false, &secrets, || {}).await.unwrap().session.is_ok(), "the right code finishes it");
+        assert_eq!(kept(&secrets, &account_label("alice", &network.url).unwrap()), [sent]);
     }
 
     /// The way out the prompt describes when the server took the setup under a password that was changed since.

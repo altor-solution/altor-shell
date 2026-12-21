@@ -492,8 +492,9 @@ impl UnlockedVault {
         Ok(self.store.park_pending_account(&self.seal_local(&parked, PARKED_ACCOUNTS_AAD)?)?)
     }
 
-    /// Every account whose Secret Key this device sent without learning what became of it.
-    fn accounts_sent(&self) -> Result<Vec<AccountSecret>, VaultError> {
+    /// Every account whose Secret Key this device sent without learning what became of it: the one still waited for and
+    /// those given up. Setting one of them up again has to start from this vault, which holds the key.
+    pub fn accounts_sent(&self) -> Result<Vec<AccountSecret>, VaultError> {
         Ok(self.pending_account()?.into_iter().chain(self.parked_accounts()?).collect())
     }
 
