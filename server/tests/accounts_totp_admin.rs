@@ -766,6 +766,34 @@ async fn turning_totp_off_needs_the_auth_key_and_a_valid_code() {
 }
 
 #[tokio::test]
+async fn the_device_list_tells_the_device_that_asks_whether_a_sign_in_needs_a_code() {
+    let (clock, now) = test_clock!();
+    let srv = server(now);
+    let alice = registered(&srv, "alice", 1).await;
+    let bob = registered(&srv, "bob", 2).await;
+    second_device(&srv, &alice).await;
+    let told = async |account: &Account| {
+        let resp = req(Method::GET, "/v1/devices").bearer(&account.token).send(&srv.app).await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+        let devices = resp.json();
+        for other in devices.as_array().unwrap().iter().filter(|d| d["current"] == json!(false)) {
+            assert!(other.get("two_step").is_none(), "{other}");
+        }
+        devices.as_array().unwrap().iter().find(|d| d["current"] == json!(true)).unwrap()["two_step"].clone()
+    };
+
+    assert_eq!(told(&alice).await, json!(false));
+    totp_enroll(&srv.app, &alice.token, &alice.key).await;
+    assert_eq!(told(&alice).await, json!(false), "an unconfirmed enrolment asks for nothing yet");
+    let totp = enable_totp(&srv, clock, &alice).await;
+    assert_eq!(told(&alice).await, json!(true));
+    assert_eq!(told(&bob).await, json!(false), "another account's second factor");
+    let off = totp_disable(&srv.app, &alice.token, &alice.key, &totp.now(clock)).await;
+    assert_eq!(off.status, StatusCode::NO_CONTENT, "{}", off.text());
+    assert_eq!(told(&alice).await, json!(false));
+}
+
+#[tokio::test]
 async fn the_control_database_never_holds_a_totp_seed_in_readable_form() {
     let (clock, now) = test_clock!();
     let srv = server(now);

@@ -12,7 +12,7 @@ import { SshUi, AuthField, QuickConnectDialog, AuthPromptDialog, HostKeyDialog }
 import { VaultUi, ChangePasswordDialog } from "vault-unlock.slint";
 import { AuthBridge, AuthScreen, AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, SetupText } from "auth.slint";
 import { AuthReplaceDialog, AuthNewPasswordDialog, AuthFinishDialog, AuthKitLaterDialog } from "auth-account.slint";
-import { AccountUi, AccountDevice, DevicesState, AccountReveal, AccountRevealDialog, AccountSecretKeyDialog, AccountAddDeviceDialog } from "account-settings.slint";
+import { AccountUi, AccountDevice, DevicesState, AccountReveal, TwoStep, AccountRevealDialog, AccountSecretKeyDialog, AccountAddDeviceDialog, AccountChangePasswordDialog, AccountChangeKeyDialog, AccountTwoStepOnDialog, AccountTwoStepOffDialog } from "account-settings.slint";
 import { BackupBridge, BackupExportDialog, BackupRestoreDialog, BackupIncludes, BackupCounts, BackupKindRow, OldVault, BackupFile, RestoreMode, BackupStatus } from "backup.slint";
 import { Nav, Page, VaultArea } from "vault.slint";
 import { HostsBridge, HostsDialogs } from "hosts.slint";
@@ -25,7 +25,7 @@ import { CalibrationSheet } from "calibrate.slint";
 export { Theme, Icons, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
 export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge, Terms, TermRow, FilesBridge, FileRow }
 export { AuthBridge, AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, SetupText }
-export { AccountUi, AccountDevice, DevicesState, AccountReveal }
+export { AccountUi, AccountDevice, DevicesState, AccountReveal, TwoStep }
 export { BackupBridge, BackupIncludes, BackupCounts, BackupKindRow, OldVault, BackupFile, RestoreMode, BackupStatus }
 
 // Invisible strip along a window edge that starts a system resize.
@@ -420,6 +420,10 @@ export component App inherits Window {
         if modal.shown == "account-reveal": AccountRevealDialog { }
         if modal.shown == "account-secret-key": AccountSecretKeyDialog { }
         if modal.shown == "account-add-device": AccountAddDeviceDialog { }
+        if modal.shown == "account-change-password": AccountChangePasswordDialog { offline: Prefs.sync-label == "Offline"; }
+        if modal.shown == "account-change-key": AccountChangeKeyDialog { }
+        if modal.shown == "account-two-step-on": AccountTwoStepOnDialog { }
+        if modal.shown == "account-two-step-off": AccountTwoStepOffDialog { }
     }
     PopHost { width: parent.width; height: parent.height; }
     SelectHost {

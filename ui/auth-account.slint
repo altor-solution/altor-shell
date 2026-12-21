@@ -212,7 +212,7 @@ export component AuthAccountUnlock inherits AuthViewBody {
         AuthNote { text: "The Secret Key saved on this device doesn't match this vault. Enter the one from your Emergency Kit; it may be an older or newer key than the one saved here."; }
     }
     if AuthBridge.unlock-key-changed: AuthCallout {
-        AuthNote { text: "Your Secret Key was changed on another device, and maybe your master password too. Enter the new ones. Your earlier password still opens this vault if you leave the Secret Key empty."; }
+        AuthNote { text: "Your Secret Key was changed, and maybe your master password too. Enter the new ones. Your earlier password still opens this vault if you leave the Secret Key empty."; }
     }
     pw := AuthField {
         label: "Master password";
@@ -707,15 +707,18 @@ export component AuthKitLaterDialog inherits AuthPrompt {
     init => { later.grab-focus(); }
 }
 
-// The master password was changed on another device: the new one is needed to go on syncing.
+// The master password or the Secret Key was changed, on another device or here without finishing: the vault here takes the
+// change over with the password, to go on syncing.
 export component AuthNewPasswordDialog inherits AuthPrompt {
     property <string> error: AuthBridge.new-password-status.error;
     function submit() {
-        if !self.busy { AuthBridge.submit-new-password(field.text); }
+        if !self.busy { AuthBridge.submit-new-password(field.text, root.typed-key); }
     }
     property <bool> key: AuthBridge.new-password-key-changed;
-    title: root.key ? "Your Secret Key was changed on another device" : "Your master password was changed on another device";
-    text: root.key ? "Enter your master password to keep syncing. If it was changed too, enter the new one. Your offline changes are kept."
+    property <string> typed-key;
+    title: AuthBridge.new-password-changed-here ? "Finish changing your Secret Key" : root.key ? "Your Secret Key was changed on another device" : "Your master password was changed on another device";
+    text: AuthBridge.new-password-changed-here ? "Your server has the new Secret Key you made on this device. Enter your master password to finish the change here and keep syncing."
+        : root.key ? "Enter your master password to keep syncing. If it was changed too, enter the new one. Your offline changes are kept."
         : "Enter the new master password to keep syncing. Your offline changes are kept.";
     busy: AuthBridge.new-password-status.busy;
     AuthPromptBody {
@@ -731,6 +734,18 @@ export component AuthNewPasswordDialog inherits AuthPrompt {
                 init => { self.focus-input(); }
             }
             if !root.key: Text { height: 17px; text: "Use the new password, not the old one."; color: Theme.dim; font-size: 12px; vertical-alignment: center; }
+        }
+        if AuthBridge.new-password-needs-key: AuthField {
+            label: "New Secret Key";
+            placeholder: "A1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX-X";
+            mono: true;
+            font-size: 13px;
+            letter-spacing: 0.39px;
+            enabled: !root.busy;
+            text <=> root.typed-key;
+            hint: "In your new Emergency Kit, or in Settings → Account → View Secret Key.";
+            edited => { AuthBridge.new-password-status = { busy: false, error: "" }; }
+            accepted => { root.submit(); }
         }
         if root.error != "": AuthError { text: root.error; }
     }

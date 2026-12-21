@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use altor_shell_core::account::{self as core_account, AccountError, AccountSession, DeviceInfo, META_ACCOUNT, META_DEVICE_ID, ServerMode, SetupLink};
+use altor_shell_core::account::{self as core_account, AccountError, AccountSession, DeviceInfo, META_ACCOUNT, META_DEVICE_ID, ServerMode, SetupLink, TotpEnrolment};
 use altor_shell_core::secret_key::SecretKey;
 use altor_shell_core::store::{Store, StoreError, VaultRow};
 use altor_shell_core::sync::{self, SyncClient, SyncError};
@@ -325,8 +325,7 @@ pub fn unlock(store: &Store, password: &str, typed: Option<&SecretKey>, secrets:
     let mut vault = Vault::unlock_with_secret_key(store.clone(), password, &key)?;
     let mut warning = None;
     if typed.is_some() {
-        // Typed in, so the user has it written down.
-        let _ = vault.set_kit_saved(true);
+        has_written_down(&vault, &key);
     }
     let kept = secrets.secret_keys(&label).is_ok_and(|keys| keys.iter().any(|k| k.id() == key.id()));
     if !kept && secrets.add_secret_key(&label, &key).is_err() {
@@ -340,6 +339,14 @@ pub fn unlock(store: &Store, password: &str, typed: Option<&SecretKey>, secrets:
     };
     Ok(Opened { vault, warning: warning.or(late) })
 }
+
+/// The user typed `key`, so has it written down. That does not count for a later one that takes its place.
+fn has_written_down(vault: &UnlockedVault, key: &SecretKey) {
+    if vault.kit_key_id().is_ok_and(|id| id.as_deref() == Some(key.id())) {
+        let _ = vault.set_kit_saved(true);
+    }
+}
+
 /// Opens the vault in `store` to read it, whichever kind it is; an account's with a Secret Key kept on this device.
 pub fn open_to_read(store: Store, password: &str, secrets: &dyn DeviceSecrets) -> Result<UnlockedVault, VaultError> {
     if vault_account(&store).is_none() {
@@ -350,7 +357,7 @@ pub fn open_to_read(store: Store, password: &str, secrets: &dyn DeviceSecrets) -
 }
 
 fn new_key_not_kept(why: &str) -> String {
-    format!("The Secret Key was changed on another device, but the new one couldn't be saved to the keychain ({why}). This device keeps the old one for now.")
+    format!("Your new Secret Key couldn't be saved to the keychain ({why}). This device keeps the old one for now.")
 }
 
 /// [`UnlockedVault::adopt_pending`]: a new Secret Key is in the keychain, next to the old one, before the vault needs
@@ -360,17 +367,57 @@ fn adopt(store: &Store, vault: &mut UnlockedVault, password: &str, secrets: &dyn
     vault.adopt_pending(password, |key| secrets.add_secret_key(&label, key))
 }
 
-/// Takes over a change of the credentials made elsewhere, on a handle of its own of the open vault.
-pub fn adopt_change(store: Store, key: &[u8; KEY_LEN], password: &str, secrets: &dyn DeviceSecrets) -> Result<(), String> {
-    let failed = |e: VaultError| format!("Could not take over the change: {e}");
+/// The change of the credentials that waits for the open vault was sent from this device, whose server's answer or
+/// keychain failed: nobody else made it.
+pub fn changed_here(store: &Store, vault: &UnlockedVault) -> bool {
+    sent_key(store, vault).is_some()
+}
+
+/// A Secret Key sent from this device that the server has by now, while the vault here still opens with the earlier one.
+fn sent_key(store: &Store, vault: &UnlockedVault) -> Option<AccountSecret> {
+    let id = sk_id_of(store.pending_vault().ok().flatten())?;
+    vault.accounts_sent().ok()?.into_iter().find(|sent| sent.sk_id == id)
+}
+
+/// Why a change of the credentials was not taken over.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdoptError {
+    /// The keychain does not take the new Secret Key: only a user who can type it gets on.
+    TypeKey(String),
+    Failed(String),
+}
+
+pub(crate) fn type_new_key(why: &str) -> String {
+    format!("The keychain doesn't take your new Secret Key ({why}). Enter it to go on; this device then asks for it at every unlock.")
+}
+
+/// Takes over a change of the credentials, made elsewhere or cut off here, on a handle of its own of the open vault.
+/// With the new Secret Key `typed`, also when the keychain does not take it: the user can then enter it at each unlock.
+pub fn adopt_change(store: Store, key: &[u8; KEY_LEN], password: &str, typed: Option<&SecretKey>, secrets: &dyn DeviceSecrets) -> Result<(), AdoptError> {
+    let failed = |e: VaultError| AdoptError::Failed(format!("Could not take over the change: {e}"));
+    let wrong_password = || AdoptError::Failed("That isn't the new master password.".to_owned());
+    if let Some(typed) = typed {
+        if sk_id_of(store.pending_vault().ok().flatten()).as_deref() != Some(typed.id()) {
+            return Err(AdoptError::Failed("That isn't the new Secret Key.".to_owned()));
+        }
+        let vault = Vault::unlock_with_secret_key(store.clone(), password, typed).map_err(|e| match e {
+            VaultError::WrongPassword => wrong_password(),
+            e => failed(e),
+        })?;
+        has_written_down(&vault, typed);
+        if let Some(account) = vault_account(&store) {
+            let _ = secrets.add_secret_key(&account.label, typed);
+        }
+        return Ok(());
+    }
     let mut vault = Vault::unlock_with_key(store.clone(), key).map_err(failed)?;
     match adopt(&store, &mut vault, password, secrets).map_err(failed)? {
         AdoptOutcome::Adopted { .. } => Ok(()),
-        AdoptOutcome::NeedsNewPassword => Err("That isn't the new master password.".to_owned()),
-        AdoptOutcome::KeyNotSaved(why) => Err(new_key_not_kept(&why)),
+        AdoptOutcome::NeedsNewPassword => Err(wrong_password()),
+        AdoptOutcome::KeyNotSaved(why) => Err(AdoptError::TypeKey(type_new_key(&why))),
         // Taken over by an unlock in the meantime, or its key is still on the way.
         AdoptOutcome::NothingPending if store.pending_vault().ok().flatten().is_none() => Ok(()),
-        AdoptOutcome::NothingPending => Err("The change hasn't fully arrived yet. Sync, then try again.".to_owned()),
+        AdoptOutcome::NothingPending => Err(AdoptError::Failed("The change hasn't fully arrived yet. Sync, then try again.".to_owned())),
     }
 }
 
@@ -628,10 +675,19 @@ pub fn kit_of(store: &Store, vault: &UnlockedVault, secrets: &dyn DeviceSecrets)
     Some((server_url(vault, &account), account.login, key))
 }
 
-/// What [`kit_of`] tells, once `password` has opened the vault in `store` again, whose key is `key`. A Secret Key
-/// changed on another device that this one has not taken over yet is the one a new device needs, so it goes before the
-/// one that still opens the vault here. An error never holds a key. Runs Argon2, sends nothing.
-pub fn reveal_secret_key(store: &Store, key: &[u8; KEY_LEN], password: &str, secrets: &dyn DeviceSecrets) -> Result<(String, String, SecretKey), String> {
+/// What the master password shows of an account.
+pub struct Revealed {
+    pub server: String,
+    pub login: String,
+    pub key: SecretKey,
+    /// Another key was sent from here and nothing tells whether the server took it: `key` may no longer sign in.
+    pub unsure: bool,
+}
+
+/// What [`kit_of`] tells, once `password` has opened the vault in `store` again, whose key is `key`. A Secret Key that
+/// was changed but not taken over by this device yet is the one a new device needs, so it goes before the one that still
+/// opens the vault here. An error never holds a key. Runs Argon2, sends nothing.
+pub fn reveal_secret_key(store: &Store, key: &[u8; KEY_LEN], password: &str, secrets: &dyn DeviceSecrets) -> Result<Revealed, String> {
     let failed = |e: VaultError| format!("Could not check the password: {e}");
     let vault = Vault::unlock_with_key(store.clone(), key).map_err(failed)?;
     let row = store.vault_row().map_err(|e| failed(e.into()))?.ok_or_else(|| failed(VaultError::NoVault))?;
@@ -642,9 +698,11 @@ pub fn reveal_secret_key(store: &Store, key: &[u8; KEY_LEN], password: &str, sec
         Err(VaultError::WrongPassword) => return Err(WRONG_PASSWORD.to_owned()),
         Err(e) => return Err(failed(e)),
     }
-    let later = account_item(&vault).filter(|item| item.vault_updated_at > row.updated_at);
+    let later = sent_key(store, &vault).or_else(|| account_item(&vault).filter(|item| item.vault_updated_at > row.updated_at));
     let later = later.and_then(|item| SecretKey::parse(&item.secret_key).ok());
-    Ok((server, login, later.unwrap_or(in_force)))
+    // One that cannot be read counts as sent.
+    let unsure = later.is_none() && !matches!(vault.pending_account(), Ok(None));
+    Ok(Revealed { server, login, key: later.unwrap_or(in_force), unsure })
 }
 
 /// Finishes the account setup of the open vault, on a handle of its own. With a `code`, the setup is sent again under
@@ -700,16 +758,27 @@ pub async fn sign_in_again(
     let account = vault_account(&store).ok_or(VaultError::NoVault)?;
     let vault = Vault::unlock_with_key(store.clone(), &key)?;
     let was_typed = typed.is_some();
-    let secret_key = typed.or_else(|| stored_key(&store, secrets).key).ok_or(VaultError::SecretKeyRequired)?;
+    let mut secret_key = typed.or_else(|| stored_key(&store, secrets).key).ok_or(VaultError::SecretKeyRequired)?;
     let device = this_device(store.meta(META_DEVICE_ID).ok().flatten());
-    let session = core_account::login(&server_url(&vault, &account), &account.login, password, &secret_key, totp, &device, &vault).await?;
+    let server = server_url(&vault, &account);
+    let mut signed_in = core_account::login(&server, &account.login, password, &secret_key, totp, &device, &vault).await;
+    if !was_typed {
+        // The server may have a key this device sent, although it could not take it over itself.
+        for sent in vault.accounts_sent().unwrap_or_default() {
+            if !matches!(signed_in, Err(AccountError::WrongSecretKey)) {
+                break;
+            }
+            let Ok(key) = SecretKey::parse(&sent.secret_key) else { continue };
+            secret_key = key;
+            signed_in = core_account::login(&server, &account.login, password, &secret_key, totp, &device, &vault).await;
+        }
+    }
+    let session = signed_in?;
     let mut warning = None;
     if was_typed {
         // Next to the ones kept: a key changed elsewhere is not the one the vault here needs yet.
         warning = secrets.add_secret_key(&account.label, &secret_key).is_err().then(|| KEY_NOT_KEPT.to_owned());
-        if sk_id_of(store.vault_row().ok().flatten()).as_deref() == Some(secret_key.id()) {
-            let _ = vault.set_kit_saved(true);
-        }
+        has_written_down(&vault, &secret_key);
     }
     Ok((account.label.clone(), session.clone(), warning.or(keep_session(&account.label, &session, secrets))))
 }
@@ -776,6 +845,229 @@ pub fn finish_failure(e: &AccountError, server: &str) -> FinishFailure {
         other => shown.error = sign_in_error(other, server),
     }
     shown
+}
+
+// ---------------------------------------------------------------------------------------------
+// Changing how to sign in
+
+/// A new master password or a new Secret Key, as the user asked for it.
+pub struct Change {
+    /// The master password now.
+    pub password: Zeroizing<String>,
+    /// The new one; `None` changes the Secret Key instead.
+    pub new_password: Option<Zeroizing<String>>,
+    pub sign_out_others: bool,
+}
+
+/// The session of an account on this device, by its label.
+pub type HeldSession = Option<(String, Zeroizing<String>)>;
+
+/// The open vault on a handle of its own, its session, and the server, login and Secret Key in force.
+struct AccountHandle {
+    vault: UnlockedVault,
+    session: AccountSession,
+    server: String,
+    login: String,
+    secret_key: SecretKey,
+}
+
+fn account_handle(store: &Store, key: &[u8; KEY_LEN], held: &HeldSession, secrets: &dyn DeviceSecrets) -> Result<AccountHandle, AccountError> {
+    let vault = Vault::unlock_with_key(store.clone(), key)?;
+    let session = session_of(store, &vault, secrets, held.as_ref()).ok_or(SyncError::Unauthorized)?;
+    let (server, login, secret_key) = kit_of(store, &vault, secrets).ok_or(VaultError::SecretKeyRequired)?;
+    Ok(AccountHandle { vault, session, server, login, secret_key })
+}
+
+/// The Emergency Kit of a Secret Key the server just took.
+#[derive(Clone)]
+pub struct NewKit {
+    pub server: String,
+    pub login: String,
+    pub key: SecretKey,
+    /// Why this device could not keep the key: it stays with the earlier one until that works, or until the user types it.
+    pub not_kept: Option<String>,
+}
+
+/// Changes the credentials of the open vault on its server and here, on a handle of its own: the change is stored also
+/// when the vault is locked meanwhile. Returns the kit of the new Secret Key when that changed.
+/// [`AccountError::KeyNotSaved`]: the keychain takes nothing, so nothing was sent.
+pub async fn change_credentials(
+    store: Store,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    held: HeldSession,
+    change: Change,
+    secrets: &dyn DeviceSecrets,
+) -> Result<Option<NewKit>, AccountError> {
+    let label = vault_account(&store).ok_or(AccountError::AttachPending)?.label;
+    let mut open = account_handle(&store, &key, &held, secrets)?;
+    let new_key = if change.new_password.is_none() {
+        // Tried before the server is asked: with a key that cannot be kept, this device would stay behind the others.
+        secrets.add_secret_key(&label, &open.secret_key).map_err(AccountError::KeyNotSaved)?;
+        Some(SecretKey::generate()?)
+    } else {
+        None
+    };
+    let new_password = change.new_password.as_ref().unwrap_or(&change.password);
+    // The earlier keys stay: a copy of the vault from before the change opens with nothing else.
+    let mut taken = None;
+    let keep = |key: &SecretKey| {
+        taken = Some(key.clone());
+        secrets.add_secret_key(&label, key)
+    };
+    let changed = core_account::change_credentials(
+        &open.session,
+        &store,
+        &mut open.vault,
+        &change.password,
+        &open.secret_key,
+        new_password,
+        new_key,
+        change.sign_out_others,
+        keep,
+    )
+    .await;
+    let (key, not_kept) = match changed {
+        Ok(key) => (key, None),
+        // The server has it, so the user has to get it.
+        Err(AccountError::KeyNotSaved(why)) => (taken, Some(why)),
+        Err(e) => return Err(e),
+    };
+    Ok(key.map(|key| NewKit { server: open.server, login: open.login, key, not_kept }))
+}
+
+/// Why a change of the credentials did not go through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeFailure {
+    pub text: String,
+    /// `text` as short as a toast has to be, for when the dialog is gone.
+    pub brief: String,
+    /// The server may have taken it, or did: nothing may offer to send it again, and no Secret Key is shown for it.
+    pub unsure: bool,
+}
+
+/// What a change that did not go through says; `new_key`: of the Secret Key.
+pub fn change_failure(e: &SignInError, new_key: bool) -> ChangeFailure {
+    let sure = |text: String| ChangeFailure { brief: text.clone(), text, unsure: false };
+    let unconfirmed = || {
+        let (rest, keep) = if new_key {
+            ("your new Secret Key is kept in your vault until then.", "your old Emergency Kit")
+        } else {
+            ("keep both passwords until then.", "both passwords")
+        };
+        ChangeFailure {
+            text: format!("Couldn't confirm the change with your server. If it went through, Altor Shell finishes it the next time you unlock this device — {rest}"),
+            brief: format!("Change not confirmed. Keep {keep} until you unlock again."),
+            unsure: true,
+        }
+    };
+    match e {
+        // The work stopped, perhaps after the request had left.
+        SignInError::Failed(_) | SignInError::Refused(AccountError::Unconfirmed) => unconfirmed(),
+        SignInError::Refused(e) => match e {
+            AccountError::KeyNotSaved(why) => sure(format!("This device's keychain can't save a new Secret Key ({why}). Nothing was changed.")),
+            AccountError::Vault(VaultError::EmptyPassword) => sure("The new password can't be only spaces.".to_owned()),
+            AccountError::VaultMismatch => sure("Your server holds a different vault for this account. Nothing was changed.".to_owned()),
+            AccountError::AttachPending => sure("This vault isn't connected to its account yet. Finish connecting first.".to_owned()),
+            AccountError::Vault(VaultError::SecretKeyRequired | VaultError::WrongPassword) | AccountError::InvalidCredentials | AccountError::Stale
+            | AccountError::ChangePending | AccountError::RateLimited { .. } | AccountError::Offline | AccountError::Sync(SyncError::Unauthorized) => {
+                sure(account_error(e))
+            }
+            other => sure(format!("Couldn't change it: {other}.")),
+        },
+    }
+}
+
+/// What the dialogs of a signed-in account say about `e`.
+fn account_error(e: &AccountError) -> String {
+    match e {
+        AccountError::Vault(VaultError::WrongPassword) => "That password doesn't open this account.".to_owned(),
+        AccountError::Vault(VaultError::SecretKeyRequired) => "Could not read the Secret Key of this account.".to_owned(),
+        // The password opened the vault here, so what the server wants is newer.
+        AccountError::InvalidCredentials | AccountError::Stale => "Changed on another device — unlock again and retry.".to_owned(),
+        AccountError::ChangePending => "An earlier change is still being confirmed. Lock and unlock this device while online, then try again.".to_owned(),
+        AccountError::RateLimited { retry_after } => format!("Too many tries — wait {}.", wait_text(*retry_after)),
+        AccountError::Offline => "Needs a connection to your server. Nothing was changed.".to_owned(),
+        AccountError::Sync(SyncError::Unauthorized) => "This device is signed out. Sign in again in Settings → Account, then retry.".to_owned(),
+        other => format!("Your server refused: {other}."),
+    }
+}
+
+/// "40 s", or whole minutes, rounded up, from one minute on.
+fn wait_text(wait: Duration) -> String {
+    match wait.as_secs() {
+        secs @ 0..60 => format!("{} s", secs.max(1)),
+        secs => format!("{} min", secs.div_ceil(60)),
+    }
+}
+
+/// What two-step verification is being asked to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwoStepWork {
+    Enroll,
+    Confirm,
+    Disable,
+}
+
+/// Starts setting up two-step verification for the account of the open vault.
+pub async fn enroll_two_step(
+    store: Store,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    held: HeldSession,
+    password: Zeroizing<String>,
+    secrets: &dyn DeviceSecrets,
+) -> Result<TotpEnrolment, AccountError> {
+    let open = account_handle(&store, &key, &held, secrets)?;
+    let proof = core_account::auth_key_for(&store, &password, &open.secret_key).await?;
+    core_account::totp_enroll(&open.session, &proof).await
+}
+
+/// Turns two-step verification on with a code of the authenticator just set up.
+pub async fn confirm_two_step(
+    store: Store,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    held: HeldSession,
+    code: Zeroizing<String>,
+    secrets: &dyn DeviceSecrets,
+) -> Result<(), AccountError> {
+    let open = account_handle(&store, &key, &held, secrets)?;
+    core_account::totp_confirm(&open.session, &code).await
+}
+
+pub async fn disable_two_step(
+    store: Store,
+    key: Zeroizing<[u8; KEY_LEN]>,
+    held: HeldSession,
+    password: Zeroizing<String>,
+    code: Zeroizing<String>,
+    secrets: &dyn DeviceSecrets,
+) -> Result<(), AccountError> {
+    let open = account_handle(&store, &key, &held, secrets)?;
+    let proof = core_account::auth_key_for(&store, &password, &open.secret_key).await?;
+    core_account::totp_disable(&open.session, &proof, &code).await
+}
+
+pub fn two_step_error(e: &SignInError, work: TwoStepWork) -> String {
+    let unsure = || match work {
+        TwoStepWork::Enroll => "Your server didn't answer. Try again.",
+        TwoStepWork::Confirm => "Your server didn't answer, so two-step verification may be on already. Keep the key in your app until Settings → Account shows whether it is on.",
+        TwoStepWork::Disable => "Your server didn't answer, so two-step verification may be off already. Try again with the next code to make sure.",
+    };
+    match e {
+        SignInError::Failed(_) | SignInError::Refused(AccountError::Unconfirmed) => unsure().to_owned(),
+        SignInError::Refused(AccountError::InvalidTotp) => "That code didn't match. Try the next one.".to_owned(),
+        SignInError::Refused(AccountError::TotpEnabled) if work == TwoStepWork::Confirm => {
+            "Two-step verification is on already. If you turned it on from another device, the key shown here isn't in use.".to_owned()
+        }
+        SignInError::Refused(AccountError::TotpEnabled) => "Turn off two-step verification first.".to_owned(),
+        SignInError::Refused(e) => account_error(e),
+    }
+}
+
+/// The six digits of an authenticator's code, however the user spaced them.
+pub fn two_step_code(text: &str) -> Option<Zeroizing<String>> {
+    let mut code = Zeroizing::new(String::with_capacity(text.len()));
+    code.extend(text.chars().filter(|c| !c.is_whitespace()));
+    (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
 }
 
 #[cfg(test)]
@@ -1018,9 +1310,9 @@ pub(crate) mod tests {
         drop(vault2);
         let mut vault2 = unlock(&store2, PW, None, &secrets2).unwrap().vault;
         assert!(queued_change(&store2, &vault2).is_some_and(|q| !q.new_key));
-        assert!(adopt_change(store2.clone(), &vault_key, PW, &secrets2).is_err(), "the old password is not the new one");
+        assert!(adopt_change(store2.clone(), &vault_key, PW, None, &secrets2).is_err(), "the old password is not the new one");
         assert!(queued_change(&store2, &vault2).is_some());
-        adopt_change(store2.clone(), &vault_key, NEW_PW, &secrets2).unwrap();
+        adopt_change(store2.clone(), &vault_key, NEW_PW, None, &secrets2).unwrap();
         assert_eq!(queued_change(&store2, &vault2), None);
         assert!(matches!(unlock(&store2, PW, None, &secrets2), Err(VaultError::WrongPassword)));
 
@@ -1045,6 +1337,74 @@ pub(crate) mod tests {
         assert_eq!(hosts(&unlock(&store2, NEW_PW, None, &secrets2).unwrap().vault), ["web"]);
     }
 
+    fn change(password: &str, new_password: Option<&str>, sign_out_others: bool) -> Change {
+        let secret = |text: &str| Zeroizing::new(text.to_owned());
+        Change { password: secret(password), new_password: new_password.map(secret), sign_out_others }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_secret_key_shown_after_a_change_opens_a_new_device_and_this_one_stays_signed_in() {
+        let server = Server::start(true).await;
+        let label = account_label("alice", &server.url).unwrap();
+        let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+        let (store, mut vault, _, old) = first_device(&dir, &server.invite("alice"), &secrets).await;
+        vault.set_kit_saved(true).unwrap();
+
+        let wrong = change_credentials(store.clone(), vault.export_key(), None, change("wrong password", None, true), &secrets).await;
+        assert!(matches!(wrong, Err(AccountError::Vault(VaultError::WrongPassword))));
+        assert_eq!(kept(&secrets, &label), [old.id()]);
+
+        let changed = change_credentials(store.clone(), vault.export_key(), None, change(PW, None, true), &secrets).await.unwrap();
+        let new = changed.unwrap().key;
+        assert_ne!(new.id(), old.id());
+        assert_eq!(kept(&secrets, &label), [new.id(), old.id()]);
+        sync(&store, &mut vault, &secrets).await.expect("this device's session goes on");
+        assert!(!vault.kit_saved().unwrap(), "the kit saved before holds the old key");
+        unlock(&store, PW, None, &secrets).unwrap();
+
+        let (dir2, secrets2) = (TempDir::new(), MemDeviceSecrets::default());
+        second_device(&dir2, &server, "alice", &new, &secrets2).await;
+        assert_eq!(hosts(&unlock(&Store::open(&dir2.db()).unwrap(), PW, None, &secrets2).unwrap().vault), ["web"]);
+        let req = SignIn { login: "alice".into(), password: Zeroizing::new(PW.into()), secret_key: old, server: server.url.clone(), remember: false };
+        assert!(sign_in(&TempDir::new().db(), &req, None, false, &MemDeviceSecrets::default()).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_whose_answer_was_lost_is_not_reported_as_failed_and_finishes_at_the_next_unlock() {
+        let server = Server::start(true).await;
+        let network = LossyLink::to(&server).await;
+        for (login, new_password) in [("alice", None), ("bob", Some(NEW_PW))] {
+            let label = account_label(login, &network.url).unwrap();
+            let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+            let link = SetupLink { server: network.url.clone(), ..server.invite(login) };
+            let (store, mut vault, _, old) = first_device(&dir, &link, &secrets).await;
+            vault.set_kit_saved(true).unwrap();
+
+            network.lose_registration(false);
+            let lost = change_credentials(store.clone(), vault.export_key(), None, change(PW, new_password, false), &secrets).await;
+            network.restore();
+            let failure = change_failure(&lost.err().unwrap().into(), new_password.is_none());
+            assert!(failure.unsure, "{failure:?}");
+            assert_eq!(kept(&secrets, &label), [old.id()], "a key nothing confirmed is not kept as this vault's");
+
+            let before = reveal_secret_key(&store, &vault.export_key(), PW, &secrets).unwrap();
+            assert_eq!((before.key.id(), before.unsure), (old.id(), new_password.is_none()), "the old key is not told as final");
+            sync(&store, &mut vault, &secrets).await.unwrap();
+            let Revealed { key: shown, unsure, .. } = reveal_secret_key(&store, &vault.export_key(), PW, &secrets).unwrap();
+            assert!(!unsure);
+            assert_eq!(shown.id() == old.id(), new_password.is_some(), "the key the server has by now");
+            assert_eq!(vault.kit_saved().unwrap(), new_password.is_some(), "the kit saved before holds the old key");
+            drop(vault);
+            let password = new_password.unwrap_or(PW);
+            let vault = unlock(&store, password, None, &secrets).unwrap().vault;
+            let (_, _, in_force) = kit_of(&store, &vault, &secrets).unwrap();
+            assert_eq!(in_force.id() == old.id(), new_password.is_some());
+            assert_eq!(vault.kit_saved().unwrap(), new_password.is_some(), "a new key needs a new kit");
+            let req = SignIn { login: login.into(), password: Zeroizing::new(password.into()), secret_key: in_force, server: server.url.clone(), remember: false };
+            sign_in(&TempDir::new().db(), &req, None, false, &MemDeviceSecrets::default()).await.unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_secret_key_is_shown_for_the_password_of_the_vault_only() {
         let server = Server::start(true).await;
@@ -1052,7 +1412,7 @@ pub(crate) mod tests {
         let (store, vault, _, key) = first_device(&dir, &server.invite("alice"), &secrets).await;
 
         // The vault holds its key itself, so a keychain that lost it does not matter.
-        let (url, login, shown) = reveal_secret_key(&store, &vault.export_key(), PW, &Broken).unwrap();
+        let Revealed { server: url, login, key: shown, .. } = reveal_secret_key(&store, &vault.export_key(), PW, &Broken).unwrap();
         assert_eq!((url.as_str(), login.as_str(), shown.display()), (server.url.as_str(), "alice", key.display()));
         for wrong in [NEW_PW, ""] {
             let why = reveal_secret_key(&store, &vault.export_key(), wrong, &secrets).err().unwrap();
@@ -1076,7 +1436,7 @@ pub(crate) mod tests {
         sync(&store2, &mut vault2, &secrets2).await.unwrap();
 
         assert_eq!(sk_id_of(store2.vault_row().unwrap()).as_deref(), Some(old.id()));
-        let (_, _, shown) = reveal_secret_key(&store2, &vault2.export_key(), PW, &secrets2).unwrap();
+        let shown = reveal_secret_key(&store2, &vault2.export_key(), PW, &secrets2).unwrap().key;
         assert_eq!(shown.display(), new.display());
     }
 
@@ -1166,7 +1526,7 @@ pub(crate) mod tests {
     /// Stands between the app and a server, and can lose what the server answers.
     struct LossyLink {
         url: String,
-        /// The answer to a registration does not arrive.
+        /// The answer to a registration or a change of the credentials does not arrive.
         lose_registration: Arc<AtomicBool>,
         /// Nothing gets through; losing a registration's answer can cause it.
         down: Arc<AtomicBool>,
@@ -1213,7 +1573,8 @@ pub(crate) mod tests {
                     if head == 0 {
                         continue;
                     }
-                    let registers = String::from_utf8_lossy(&request[..head]).contains("/auth/register");
+                    let head_text = String::from_utf8_lossy(&request[..head]);
+                    let registers = ["/auth/register", "/auth/change-credentials"].iter().any(|path| head_text.contains(path));
                     request.splice(head..head, *b"\r\nconnection: close");
                     let mut to_server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
                     to_server.write_all(&request).await.unwrap();

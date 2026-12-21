@@ -793,10 +793,10 @@ fn check_queued(gate: &Gate) {
 
 /// Shows the prompt that waits, unless the vault is locked or another dialog is open; then it goes on waiting.
 fn show_prompt(ui: &App, gate: &Gate) {
-    if ui.get_locked() || gate.vault.try_borrow().is_ok_and(|v| v.is_none()) || !ui.global::<Ov>().get_modal().is_empty() {
+    if ui.get_locked() || gate.vault.try_borrow().map_or(true, |v| v.is_none()) || !ui.global::<Ov>().get_modal().is_empty() {
         return;
     }
-    if let Some(prompt) = gate.prompt.take() {
+    if let Some(prompt) = gate.prompt.take().filter(|p| *p == Prompt::FinishSetup || change_queued(gate)) { // a change made here may be stored by now
         auth_ui::show_prompt(ui, prompt);
     }
 }
@@ -824,10 +824,9 @@ pub(crate) fn session_started(ui: &App, label: String, token: Zeroizing<String>)
 
 /// The open vault took over a change of its credentials through another handle.
 pub(crate) fn credentials_taken_over(ui: &App) {
-    if gate().is_some_and(|g| g.vault.borrow().is_some())
-        && let Err(e) = reload_items(ui, &[ACCOUNT_SECRET_ID.to_owned()])
-    {
-        overlay::toast_error(&format!("Could not read the account again: {e}"));
+    if gate().is_some_and(|g| g.vault.borrow().is_some()) {
+        let _ = reload_items(ui, &[ACCOUNT_SECRET_ID.to_owned()]).inspect_err(|e| overlay::toast_error(&format!("Could not read the account again: {e}")));
+        auth_ui::show_kit_reminder(ui);
     }
     sync_now();
     if let Some(gate) = gate() {
@@ -1302,6 +1301,7 @@ pub(crate) fn account_session() -> Option<AccountSession> {
     let (store, vault, session) = (gate.store.borrow(), gate.vault.try_borrow().ok()?, gate.session.borrow());
     account::session_of(store.as_ref()?, vault.as_ref()?, gate.secrets.as_ref(), session.as_ref())
 }
+pub(crate) fn held_session() -> account::HeldSession { gate().and_then(|g| g.session.borrow().clone()) } // Without asking the keychain.
 
 /// Signs this device out, while the vault and its Secret Keys stay. Edits wait for the next sign-in. `false` when the
 /// user was told of a session the keychain kept.

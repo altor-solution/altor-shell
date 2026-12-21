@@ -8,7 +8,7 @@ import { Nav } from "vault.slint";
 import { BackupBridge, BackupSection } from "backup.slint";
 import { AccountState, AuthBridge, AuthCallout, AuthError } from "auth-parts.slint";
 import { AuthNote } from "auth-account.slint";
-import { AccountUi, AccountReveal, DevicesState } from "account-settings.slint";
+import { AccountUi, AccountReveal, DevicesState, TwoStep } from "account-settings.slint";
 
 // A terminal theme the settings page offers: its name, its background (the swatch) and text colour, and the colours
 // its sample draws a prompt, a path, a script and a comment in.
@@ -584,11 +584,14 @@ component AccountDevices inherits SetSection {
     in property <bool> offline;
     // Not the end of `offline`: that comes with every new try, before the server has answered.
     property <bool> synced: Prefs.sync-label == "Synced";
+    // Sync gave up, so it never gets to synced: a list never asked for is asked for now, and says so when that fails too.
+    property <bool> sync-failed: Prefs.sync-label == "Error";
     step: 2;
     title: "Devices";
     hint: "Revoking signs a device out at once. It can't wipe data already on that device; if it's lost, also change your master password and Secret Key.";
     init => { if !root.offline { AccountUi.load-devices(); } }
     changed synced => { if root.synced && AccountUi.devices-state != DevicesState.shown { AccountUi.load-devices(); } }
+    changed sync-failed => { if root.sync-failed && AccountUi.devices-state == DevicesState.loading { AccountUi.load-devices(); } }
     if root.offline: SetRow {
         label: "Devices need a connection";
         tip: "Reconnect to see your devices and revoke one.";
@@ -676,7 +679,7 @@ component AccountPage inherits VerticalLayout {
         }
         if root.state == AccountState.new-password: SetRow {
             rule: true;
-            label: "Your credentials were changed on another device";
+            label: AuthBridge.new-password-changed-here ? "Your new Secret Key isn't in use on this device yet" : "Your credentials were changed on another device";
             tip: "This device needs the master password to keep syncing";
             Btn { label: "Enter password…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
         }
@@ -706,6 +709,36 @@ component AccountPage inherits VerticalLayout {
     }
     if root.connected: SetSection {
         step: 4;
+        title: "Sign-in";
+        SetRow {
+            label: "Change master password";
+            tip: "Needs a connection";
+            Btn { label: "Change…"; enabled: !root.offline; clicked => { AccountUi.change-password(); } }
+        }
+        SetRow {
+            rule: true;
+            label: "Change Secret Key";
+            tip: "A new key for future sign-ins";
+            Btn { label: "Change…"; enabled: !root.offline; clicked => { AccountUi.change-secret-key(); } }
+        }
+        SetRow {
+            property <TwoStep> state: AccountUi.two-step;
+            rule: true;
+            label: "Two-step verification";
+            tip: root.offline ? "Needs a connection" : self.state == TwoStep.on ? "Authenticator app · on"
+                : self.state == TwoStep.off ? "Off. Turn it on to also need a code from an authenticator app at sign-in."
+                : self.state == TwoStep.checking ? "Checking…" : "Couldn't check whether it's on";
+            Btn {
+                label: AccountUi.two-step == TwoStep.on ? "Turn off…" : "Set up…";
+                enabled: !root.offline && AccountUi.two-step != TwoStep.checking;
+                clicked => {
+                    if AccountUi.two-step == TwoStep.on { AccountUi.turn-off-two-step(); } else { AccountUi.set-up-two-step(); }
+                }
+            }
+        }
+    }
+    if root.connected: SetSection {
+        step: 5;
         title: "Session";
         SetRow {
             label: "Sign out";

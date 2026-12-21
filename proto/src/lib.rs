@@ -162,6 +162,10 @@ pub struct DeviceRecord {
     pub last_ip: Option<String>,
     /// The device making this request.
     pub current: bool,
+    /// Whether signing in to the account needs a two-step code. Only on the record of the device making the request;
+    /// a server that does not tell leaves it out there too, which says nothing either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_step: Option<bool>,
 }
 
 /// `POST /v1/auth/totp/enroll`: starts (or restarts) TOTP enrolment; nothing is enforced yet.

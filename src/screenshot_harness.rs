@@ -44,14 +44,18 @@
 //!   the locked demo vault, drawn as an account's: auth-unlock-account, auth-unlock-self (on a server of one's own),
 //!   auth-unlock-key (its Secret Key asked for), auth-unlock-key-wrong, auth-unlock-key-changed (changed on another
 //!   device); auth-replace (the question before an account
-//!   replaces the demo vault); once open: account-new-password, account-new-key, account-finish, account-finish-code,
+//!   replaces the demo vault); once open: account-new-password, account-new-key (-here: made on this device; -typed: its
+//!   key asked for as well), account-finish, account-finish-code,
 //!   account-finish-out; settings-sync-account (Settings → Sync of an account's vault); Settings → Account:
 //!   settings-account, settings-account-none (the demo vault, which has none), settings-account-offline,
 //!   settings-account-kit (the kit not saved yet), settings-account-unfinished, settings-signed-out,
 //!   settings-signed-out-key, settings-account-loading and settings-account-failed (its devices on their way, or not
 //!   to be had), settings-account-revoke (the question first), settings-account-revoking; over it, the master password
 //!   asked for: account-reveal, account-reveal-wrong, account-reveal-kit, account-reveal-device; and then account-key,
-//!   account-add-device; account-sign-out;
+//!   account-add-device (each also -unsure: a newer key is not confirmed); account-sign-out; settings-account-two-step (two-step verification off); changing how to sign
+//!   in: change-password-account, -wrong, -mismatch, -busy, -offline and -unsure (the answer was lost); change-key,
+//!   -busy, -done (the new key), -not-kept (the keychain refused it) and -unsure; two-step-on, two-step-scan, two-step-scan-wrong, two-step-off and
+//!   two-step-off-wrong;
 //! - setting an account up, first run: auth-setup (the form empty), auth-setup-link, auth-setup-code (a code alone, its
 //!   server and login typed), auth-setup-busy, auth-setup-finishing, auth-setup-offline, auth-setup-invalid,
 //!   auth-setup-kept (refused with an earlier setup's vault in place), auth-kit
@@ -105,7 +109,7 @@ use crate::device_secrets::DeviceSecrets;
 use crate::tabs::{Active, GroupId, ROW_DROP, ROW_TERM, Signin, Status, TabId, TabView};
 use crate::vault_ui::KeyStore;
 use crate::{
-    AccountDevice, AccountReveal, AccountState, AccountUi, App, AuthBridge, DevicesState, AuthMode, AuthStatus, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge, HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay, ssh_session, BackupStatus, RestoreMode,
+    AccountDevice, AccountReveal, AccountState, AccountUi, App, AuthBridge, DevicesState, AuthMode, AuthStatus, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge, HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay, ssh_session, BackupStatus, RestoreMode, TwoStep,
 };
 
 /// Master password of the demo vault.
@@ -735,11 +739,51 @@ fn account_settings(ui: &App, state: AccountState) {
         device("3", "iPhone", "iOS · last seen 9 days ago · 192.0.2.58"),
     ])));
     a.set_devices_state(DevicesState::Shown);
+    a.set_two_step(if page() == "settings-account-two-step" || page().starts_with("two-step-on") { TwoStep::Off } else { TwoStep::On });
     if state == AccountState::SignedOut {
         p.set_sync_on(false);
         p.set_sync_label("Signed out".into());
         p.set_sync_status("Signed out · your changes sync after you sign in again".into());
         p.set_sync_tone(crate::Tone::Warn);
+    }
+}
+
+/// A dialog of Settings → Account → Sign-in, opened as the page opens it and put in the state `page` names.
+fn sign_in_dialog(ui: &App, page: &str) {
+    use crate::account::{SignInError, TwoStepWork, change_failure, two_step_error};
+    use altor_shell_core::account::AccountError;
+    let a = ui.global::<AccountUi>();
+    match page {
+        p if p.starts_with("change-password") => a.invoke_change_password(),
+        p if p.starts_with("change-key") => a.invoke_change_secret_key(),
+        p if p.starts_with("two-step-off") => a.invoke_turn_off_two_step(),
+        _ => a.invoke_set_up_two_step(),
+    }
+    if page.starts_with("two-step-scan") {
+        const KEY: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        let uri = format!("otpauth://totp/Altor%20Shell:alex?secret={KEY}&issuer=Altor%20Shell&algorithm=SHA1&digits=6&period=30");
+        a.set_qr(slint::Image::from_rgb8(crate::account_kit::qr_image(&uri)));
+        a.set_two_step_key(crate::account_settings::in_fours(KEY).as_str().into());
+    }
+    let lost = || SignInError::Refused(AccountError::Unconfirmed);
+    if page.ends_with("-busy") {
+        a.set_change_status(AuthStatus { busy: true, error: "".into() });
+    } else if page.ends_with("-unsure") {
+        a.set_change_status(refused(&change_failure(&lost(), page.starts_with("change-key")).text));
+        a.set_change_unsure(true);
+    } else if page.ends_with("-mismatch") {
+        a.set_change_status(refused("The two passwords don't match."));
+    } else if page.ends_with("-offline") {
+        ui.global::<Prefs>().set_sync_label("Offline".into());
+    } else if page == "change-key-done" || page == "change-key-not-kept" {
+        a.set_secret_key(ACCOUNT_KEY.into());
+        if page == "change-key-not-kept" {
+            a.set_key_note(crate::account_settings::key_not_kept("the keyring is locked").into());
+        }
+    } else if page == "change-password-account-wrong" {
+        a.set_change_status(refused("That password doesn't open this account."));
+    } else if page.ends_with("-wrong") {
+        a.set_change_status(refused(&two_step_error(&SignInError::Refused(AccountError::InvalidTotp), TwoStepWork::Confirm)));
     }
 }
 
@@ -1565,12 +1609,15 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
                 }
             });
         }
-        "account-key" | "account-add-device" => {
+        "account-key" | "account-key-unsure" | "account-add-device" | "account-add-device-unsure" => {
             account_settings(ui, AccountState::SignedIn);
             later(ui, DIALOG_AFTER, |ui| {
                 let a = ui.global::<AccountUi>();
                 a.set_secret_key(ACCOUNT_KEY.into());
-                if page() == "account-key" {
+                if page().ends_with("-unsure") {
+                    a.set_key_note(crate::account_settings::KEY_UNSURE.into());
+                }
+                if page().starts_with("account-key") {
                     return overlay::show_modal(ui, crate::account_settings::KEY_MODAL);
                 }
                 a.set_server(SYNC_URL.into());
@@ -1580,6 +1627,13 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
                 overlay::show_modal(ui, crate::account_settings::ADD_DEVICE_MODAL);
             });
         }
+        "settings-account-two-step" => account_settings(ui, AccountState::SignedIn),
+        "change-password-account" | "change-password-account-wrong" | "change-password-account-mismatch" | "change-password-account-busy"
+        | "change-password-account-offline" | "change-password-account-unsure" | "change-key" | "change-key-busy" | "change-key-done"
+        | "change-key-not-kept" | "change-key-unsure" | "two-step-on" | "two-step-scan" | "two-step-scan-wrong" | "two-step-off" | "two-step-off-wrong" => {
+            account_settings(ui, AccountState::SignedIn);
+            later(ui, DIALOG_AFTER, |ui| sign_in_dialog(ui, &page()));
+        }
         "settings-signed-out-key" => {
             account_settings(ui, AccountState::SignedOut);
             let b = ui.global::<AuthBridge>();
@@ -1587,9 +1641,15 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
             b.set_again_needs_code(true);
             b.set_again_status(refused("No Secret Key on this device fits. Enter the one from your Emergency Kit."));
         }
-        "account-new-password" | "account-new-key" => {
+        "account-new-password" | "account-new-key" | "account-new-key-here" | "account-new-key-typed" => {
             vault_page(ui, Page::Hosts);
-            ui.global::<AuthBridge>().set_new_password_key_changed(page() == "account-new-key");
+            let b = ui.global::<AuthBridge>();
+            b.set_new_password_key_changed(page() != "account-new-password");
+            b.set_new_password_changed_here(page().starts_with("account-new-key-"));
+            if page() == "account-new-key-typed" {
+                b.set_new_password_needs_key(true);
+                b.set_new_password_status(refused(&crate::account::type_new_key("the keyring is locked")));
+            }
             later(ui, DIALOG_AFTER, |ui| overlay::show_modal(ui, "account-new-password"));
         }
         "account-finish" | "account-finish-code" | "account-finish-out" => {

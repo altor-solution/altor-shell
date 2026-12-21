@@ -86,6 +86,10 @@ export global AuthBridge {
     in-out property <AuthStatus> new-password-status;
     // It was the Secret Key that changed, perhaps the password with it.
     in property <bool> new-password-key-changed;
+    // The change was sent from this device, which could not finish it then.
+    in property <bool> new-password-changed-here;
+    // The keychain does not take the new Secret Key, so the user has to type it.
+    in property <bool> new-password-needs-key;
     // The prompt that finishes an account setup: the server's host, and whether it could not be reached just now.
     in property <string> finish-server;
     in-out property <AuthStatus> finish-status;
@@ -158,7 +162,7 @@ export global AuthBridge {
     // Settings → Account: locks the vault and opens the sign-in of an account.
     callback go-to-sign-in();
     callback replace-confirmed();
-    callback submit-new-password(string);
+    callback submit-new-password(string, string);
     // master password.
     callback finish-connecting(string);
     // master password, setup code or setup link.
