@@ -200,6 +200,12 @@ fn connect(ui: &App, store: &Store, url: &str, token: &str) {
         let Some(ui) = weak.upgrade() else { return };
         let p = ui.global::<Prefs>();
         p.set_sync_busy(false);
+        // Locked meanwhile, or another vault is open: the answer is about neither, and saving the server there would hand
+        // that vault to it.
+        if vault_ui::vault_id().as_ref() != Some(&local) {
+            sync_note(&ui, "", Tone::Neutral);
+            return;
+        }
         match held {
             Ok(held) if held.as_deref().is_none_or(|id| id == local) => {
                 let empty = held.is_none();
@@ -593,7 +599,7 @@ mod tests {
 
     use super::*;
     use crate::account::tests::{PW, cheap};
-    use crate::auth_ui::tests::{on_ui_thread, shared};
+    use crate::auth_ui::tests::{Launched, on_ui_thread, shared};
     use crate::vault_ui::tests::{TempDir, test_app};
 
     #[test]
@@ -648,6 +654,50 @@ mod tests {
             assert!(!replace_is_asked());
             assert!(!p.get_sync_mismatch());
             open.borrow_mut().take();
+        });
+    }
+
+    /// A server that takes one request and answers it only once told to, with this status line and body.
+    fn slow_server() -> (String, std::sync::mpsc::Sender<(&'static str, String)>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (answer, told) = std::sync::mpsc::channel::<(&str, String)>();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0u8; 4096]);
+            let Ok((status, body)) = told.recv() else { return };
+            let _ = write!(conn, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        });
+        (url, answer)
+    }
+
+    #[test]
+    fn a_server_checked_for_one_vault_is_not_saved_in_the_vault_opened_meanwhile() {
+        on_ui_thread(|| {
+            let doc = r#"{"version":1,"vault_id":"another","salt":"","kdf_params":{},"wrapped_key":"","key_check":"","updated_at":1,"mac":""}"#;
+            for (status, body) in [("404 Not Found", ""), ("200 OK", doc)] {
+                let (first, second) = (TempDir::new(), TempDir::new());
+                let vault = |dir: &TempDir| Vault::create(altor_shell_core::store::Store::open(&dir.db()).unwrap(), PW, cheap()).unwrap();
+                let app = Launched::over(&first, Default::default());
+                let (shared, store) = (shared(&app.vault), Store::new(Settings::default(), None, app.vault.clone()));
+                let _follow_os = install(&app.ui, &shared, store.clone());
+                *app.vault.borrow_mut() = Some(vault(&first));
+                unlocked(&app.ui, &shared, &store);
+                let p = app.ui.global::<Prefs>();
+
+                let (url, answer) = slow_server();
+                p.invoke_sync_save(url.as_str().into(), "token".into());
+                assert!(p.get_sync_busy());
+                *app.vault.borrow_mut() = Some(vault(&second));
+                unlocked(&app.ui, &shared, &store);
+                answer.send((status, body.to_owned())).unwrap();
+                app.wait(|ui| !ui.global::<Prefs>().get_sync_busy());
+
+                let saved = settings::load_from_vault(app.vault.borrow().as_ref().unwrap());
+                assert!(saved.is_none_or(|s| s.sync.is_none()), "the vault would be uploaded to the other vault's server");
+                assert!(!p.get_sync_mismatch() && store.other_vault.borrow().is_none(), "nor is it offered to be replaced");
+            }
         });
     }
 }

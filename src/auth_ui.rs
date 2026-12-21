@@ -1624,16 +1624,16 @@ pub(crate) mod tests {
 
     /// The app started over the vault in `dir`.
     #[cfg(windows)]
-    struct Launched {
-        ui: App,
-        vault: vault_ui::VaultCell,
+    pub(crate) struct Launched {
+        pub(crate) ui: App,
+        pub(crate) vault: vault_ui::VaultCell,
         _ctx: Rc<AppCtx>,
         _runtime: tokio::runtime::Runtime,
     }
 
     #[cfg(windows)]
     impl Launched {
-        fn over(dir: &TempDir, secrets: MemDeviceSecrets) -> Launched {
+        pub(crate) fn over(dir: &TempDir, secrets: MemDeviceSecrets) -> Launched {
             ON_THIS_THREAD.set(Some(std::sync::Arc::new(secrets)));
             let (ui, vault) = (vault_ui::tests::test_app(), vault_ui::VaultCell::default());
             overlay::install(&ui);
@@ -1651,7 +1651,7 @@ pub(crate) mod tests {
         }
 
         /// Runs the event loop until `idle` says that the work started is over.
-        fn wait(&self, idle: impl Fn(&App) -> bool + 'static) {
+        pub(crate) fn wait(&self, idle: impl Fn(&App) -> bool + 'static) {
             let (weak, deadline) = (self.ui.as_weak(), Instant::now() + Duration::from_secs(60));
             let poll = Timer::default();
             poll.start(TimerMode::Repeated, Duration::from_millis(10), move || {
