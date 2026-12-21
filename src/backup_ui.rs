@@ -1,15 +1,20 @@
 //! Backup (`BackupBridge`): the Export and Restore dialogs and the list of old vault files kept on this device.
 //!
-//! Writing and reading `.altorbackup` files are seams whose bodies are not built yet: debug builds simulate them
-//! (`PREVIEW`), release builds answer that they are not available, so no build ever reports a backup that was not
-//! written. Seams report back through `done` on the event loop.
+//! Exports write an encrypted `.altorbackup` file into Downloads; restores read one (or an old vault file) and add
+//! its items to the open vault, or replace the vault with them. The vault lives on the UI thread, so everything that
+//! reads files or runs Argon2 works on a handle of its own on a worker thread and reports back through `done` on the
+//! event loop. `PREVIEW`, `not_built` and `finish` stay for the lock screen's seams that are not built yet.
 
 use std::cell::RefCell;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use altor_shell_core::vault::{KIND_FORWARD, KIND_GROUP, KIND_HOST, KIND_KEY, KIND_KNOWN_HOST};
+use altor_shell_core::backup::{self, BackupError, Mode, Payload, Rows};
+use altor_shell_core::store::Store;
+use altor_shell_core::vault::{ChangeListener, KEY_LEN, KIND_FORWARD, KIND_GROUP, KIND_HOST, KIND_KEY, KIND_KNOWN_HOST, KdfParams, Vault, VaultError};
 use altor_shell_core::{settings, store, sync};
 use slint::{ComponentHandle, ModelRc, Timer, VecModel};
 use zeroize::Zeroizing;
@@ -87,12 +92,12 @@ pub(crate) struct LastExport {
     pub at: SystemTime,
 }
 
-#[allow(dead_code, reason = "read once exporting is built")]
 pub(crate) struct ExportRequest {
     pub include: Includes,
     /// `None`: the backup is encrypted with the vault's master password.
     pub password: Option<Zeroizing<String>>,
-    /// Master password of the vault, asked when the export starts from the lock screen.
+    /// Master password of the vault: asked from the lock screen, and when the backup is encrypted with it. It is
+    /// checked against the vault before anything is written.
     pub locked_master: Option<Zeroizing<String>>,
 }
 
@@ -100,6 +105,8 @@ pub(crate) struct ExportRequest {
 pub(crate) struct ExportDone {
     pub file: PathBuf,
     pub items: usize,
+    /// Items of the vault this version cannot read, so they are not in the file.
+    pub skipped: usize,
 }
 
 /// A backup file opened with its password, ready to restore.
@@ -124,7 +131,16 @@ struct State {
     file: Option<BackupFileInfo>,
     /// The opened backup the Review step shows.
     preview_id: Option<u64>,
-    last_export: Option<LastExport>,
+    /// The opened backup's items: held from the password step until the dialog closes, the vault locks or the
+    /// restore is applied.
+    held: Option<Held>,
+    /// Number of the backup opened last.
+    last_id: u64,
+}
+
+struct Held {
+    id: u64,
+    payload: Payload,
 }
 
 thread_local! {
@@ -141,11 +157,6 @@ fn status_of<T>(result: &Result<T, String>) -> BackupStatus {
 
 fn count(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
-}
-
-/// The preview suffix of a toast reporting a simulated success.
-fn preview_suffix() -> &'static str {
-    if PREVIEW { " (preview, nothing changed)" } else { "" }
 }
 
 pub(crate) fn install(ctx: &Rc<AppCtx>) {
@@ -208,6 +219,7 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
             submit_apply(&ui, mode);
         }
     });
+    b.on_restore_closed(drop_held);
     b.on_refresh_old_vaults({
         let ctx = ctx.clone();
         move || {
@@ -257,12 +269,10 @@ pub(crate) fn open_export(ctx: &Rc<AppCtx>, locked: bool) {
 /// Shows the Restore dialog at its first step, with no file picked.
 pub(crate) fn open_restore(ctx: &Rc<AppCtx>) {
     let Some(ui) = ctx.app.upgrade() else { return };
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.file = None;
-        s.preview_id = None;
-    });
+    drop_held();
+    STATE.with(|s| s.borrow_mut().file = None);
     let b = ui.global::<BackupBridge>();
+    b.set_restore_synced(is_synced_vault());
     b.set_restore_step(0);
     b.set_restore_status(status(false, ""));
     b.set_restore_file(BackupFile::default());
@@ -355,17 +365,29 @@ fn choose_file(ui: &App, path: &Path) {
     b.set_restore_file(BackupFile { name: info.name.as_str().into(), meta: info.meta.as_str().into(), is_vault: info.is_vault });
     b.set_restore_status(status(false, ""));
     b.set_restore_step(1);
+    drop_held();
+    STATE.with(|s| s.borrow_mut().file = Some(info));
+}
+
+/// Forgets the opened backup's items: the dialog closed, the vault locked, or the restore was applied.
+pub(crate) fn drop_held() {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
-        s.file = Some(info);
+        s.held = None;
         s.preview_id = None;
     });
 }
 
+/// Whether the open vault names a sync server: a replace then reaches the other devices too.
+fn is_synced_vault() -> bool {
+    vault_ui::with_open_vault(|v| settings::load_from_vault(v).is_some_and(|s| s.sync.is_some())).unwrap_or(false)
+}
+
 fn submit_export(ui: &App, include: &BackupIncludes, password: &str, confirm: &str, use_master: bool, locked_master: &str) {
     let b = ui.global::<BackupBridge>();
-    let locked = b.get_export_locked();
-    if locked && locked_master.is_empty() {
+    // The vault's master password is asked from the lock screen, and when the backup is encrypted with it.
+    let needs_master = b.get_export_locked() || use_master;
+    if needs_master && locked_master.is_empty() {
         b.set_export_status(status(false, "Enter the master password of the current vault."));
         return;
     }
@@ -384,19 +406,21 @@ fn submit_export(ui: &App, include: &BackupIncludes, password: &str, confirm: &s
             appearance: include.appearance,
         },
         password: (!use_master).then(|| Zeroizing::new(password.to_owned())),
-        locked_master: locked.then(|| Zeroizing::new(locked_master.to_owned())),
+        locked_master: needs_master.then(|| Zeroizing::new(locked_master.to_owned())),
     };
     export_backup(ui, req, |ui, result| {
         let b = ui.global::<BackupBridge>();
         b.set_export_status(status_of(&result));
         let Ok(done) = result else { return };
-        let name = file_name_of(&done.file);
-        STATE.with(|s| {
-            s.borrow_mut().last_export = Some(LastExport { file: done.file, items: done.items, at: SystemTime::now() })
-        });
+        let toast = export_toast(&done);
+        let last = LastExport { file: done.file, items: done.items, at: SystemTime::now() };
+        let noted = vault_ui::store().ok_or_else(|| "the vault database is not available".to_owned()).and_then(|s| save_last_export(&s, &last));
+        if let Err(e) = noted {
+            overlay::toast_error(&format!("The backup was saved, but the Backup page could not note it: {e}"));
+        }
         b.set_last_export(last_export_text().into());
         overlay::close_modal(ui);
-        overlay::toast(&format!("Saved {name} to Downloads{}", preview_suffix()), None);
+        overlay::toast(&toast, None);
     });
 }
 
@@ -454,7 +478,7 @@ fn submit_apply(ui: &App, mode: RestoreMode) {
             let copies = if done.copies == 1 { "1 copy".to_owned() } else { format!("{} copies", done.copies) };
             format!("Added {} new items and {copies} · {} were already here", done.added, done.already)
         };
-        overlay::toast(&format!("{text}{}", preview_suffix()), None);
+        overlay::toast(&text, None);
     });
 }
 
@@ -505,55 +529,463 @@ pub(crate) fn finish<R: 'static>(ui: &App, preview: bool, delay: Duration, resul
 // ---------------------------------------------------------------------------------------------
 // Seams
 
-/// Writes an encrypted backup of the vault.
-pub(crate) fn export_backup(ui: &App, req: ExportRequest, done: impl FnOnce(&App, Result<ExportDone, String>) + 'static) {
-    finish(ui, PREVIEW, Duration::from_millis(900), export_backup_with(PREVIEW, &req), done);
+/// Runs `job` on a worker thread and `done` with its result on the event loop. A job that could not even start
+/// (no runtime, the vault gone) reaches `done` as an error too, so a dialog never stays busy.
+pub(crate) fn run_off_loop<R: Send + 'static>(
+    ui: &App,
+    job: impl FnOnce() -> Result<R, String> + Send + 'static,
+    done: impl FnOnce(&App, Result<R, String>) + 'static,
+) {
+    let done = Rc::new(RefCell::new(Some(done)));
+    let weak = ui.as_weak();
+    let report = move |result: Result<R, String>| {
+        let Some(done) = done.borrow_mut().take() else { return };
+        if let Some(ui) = weak.upgrade() {
+            done(&ui, result);
+        }
+    };
+    let work = async move { tokio::task::spawn_blocking(job).await.unwrap_or_else(|e| Err(format!("The work stopped unexpectedly: {e}"))) };
+    // The runtime takes its copy whether or not it starts the job; the other one reports a failure to start.
+    let on_done = report.clone();
+    if let Err(e) = vault_ui::run_async(work, on_done) {
+        report(Err(e));
+    }
 }
 
-fn export_backup_with(preview: bool, _req: &ExportRequest) -> Result<ExportDone, String> {
-    if !preview {
-        return not_built();
+// ---------------------------------------------------------------------------------------------
+// Export
+
+/// Where an export reads the vault from.
+pub(crate) enum ExportSource {
+    /// The open vault: read through a handle of its own, so the UI thread's stays free.
+    Open { store: Store, key: Zeroizing<[u8; KEY_LEN]> },
+    /// A locked vault's database file: read from a private copy, so the vault stays locked and untouched.
+    File(PathBuf),
+}
+
+fn core_includes(i: Includes) -> backup::Includes {
+    backup::Includes { groups: i.groups, hosts: i.hosts, keys: i.keys, known_hosts: i.known_hosts, forwards: i.forwards, appearance: i.appearance }
+}
+
+/// `payload` without the kinds `i` leaves out.
+fn restrict(mut payload: Payload, i: Includes) -> Payload {
+    if !i.groups {
+        payload.groups.clear();
     }
-    Ok(ExportDone { file: PathBuf::from("altor-backup-2026-12-10.altorbackup"), items: 21 })
+    if !i.hosts {
+        payload.hosts.clear();
+    }
+    if !i.keys {
+        payload.keys.clear();
+    }
+    if !i.known_hosts {
+        payload.known_hosts.clear();
+    }
+    if !i.forwards {
+        payload.forwards.clear();
+    }
+    if !i.appearance {
+        payload.appearance = None;
+    }
+    payload
+}
+
+/// Reads the vault, encrypts the chosen kinds of items and saves them as a new file in `dir`. With a `master`
+/// password the vault is opened with it first, so a wrong one stops the export before any file exists; it is also
+/// the backup password when none is given. Runs Argon2: call off the UI thread.
+fn export_to(dir: &Path, source: ExportSource, include: Includes, password: Option<&str>, master: Option<&str>, now_ms: i64) -> Result<ExportDone, String> {
+    let (payload, skipped) = match source {
+        ExportSource::Open { store, key } => {
+            let vault = match master {
+                Some(master) => Vault::unlock(store, master).map_err(|e| match e {
+                    VaultError::WrongPassword => "Wrong master password.".to_owned(),
+                    other => backup_error_text(&BackupError::Vault(other), false),
+                })?,
+                None => Vault::unlock_with_key(store, &key).map_err(|e| backup_error_text(&BackupError::Vault(e), false))?,
+            };
+            backup::collect(&vault, core_includes(include))
+        }
+        ExportSource::File(path) => {
+            let master = master.ok_or("Enter the master password of the current vault.")?;
+            let (all, skipped) = backup::open_vault_file(&path, master).map_err(|e| match e {
+                BackupError::WrongPassword => "Wrong master password.".to_owned(),
+                other => backup_error_text(&other, true),
+            })?;
+            (restrict(all, include), skipped)
+        }
+    };
+    let password = password.or(master).ok_or("Choose a backup password.")?;
+    let bytes = backup::write(&payload, password, now_ms).map_err(|e| backup_error_text(&e, false))?;
+    let items = payload.len();
+    drop(payload);
+    let file = save_unique(dir, &export_stem(now_ms), |f| f.write_all(&bytes)).map_err(|e| io_error_text(&e, "save the backup"))?;
+    Ok(ExportDone { file, items, skipped })
+}
+
+/// Writes an encrypted backup of the vault into Downloads.
+pub(crate) fn export_backup(ui: &App, req: ExportRequest, done: impl FnOnce(&App, Result<ExportDone, String>) + 'static) {
+    let source = match vault_ui::open_handle() {
+        Some((store, key)) => ExportSource::Open { store, key },
+        None => match data_dir() {
+            Some(dir) => ExportSource::File(store::db_path(&dir)),
+            None => return done(ui, Err("No home directory: the vault cannot be found.".to_owned())),
+        },
+    };
+    // The native dialog runs its own loop: nothing is borrowed while it is open.
+    let Some(dir) = downloads_dir().or_else(choose_folder) else {
+        return done(ui, Err("No folder to save into. Choose one to export the backup.".to_owned()));
+    };
+    let ExportRequest { include, password, locked_master } = req;
+    let job = move || {
+        export_to(&dir, source, include, password.as_ref().map(|p| p.as_str()), locked_master.as_ref().map(|m| m.as_str()), now_ms())
+    };
+    run_off_loop(ui, job, done);
+}
+
+/// The toast after an export: where it went, and how many items this version could not put in the file.
+fn export_toast(done: &ExportDone) -> String {
+    let name = file_name_of(&done.file);
+    let folder = done.file.parent().and_then(Path::file_name).map_or_else(|| "your computer".to_owned(), |f| f.to_string_lossy().into_owned());
+    let skipped = match done.skipped {
+        0 => String::new(),
+        1 => " · 1 item could not be exported: it needs a newer version".to_owned(),
+        n => format!(" · {n} items could not be exported: they need a newer version"),
+    };
+    format!("Saved {name} to {folder}{skipped}")
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The user's Downloads folder, `None` when this system has none.
+fn downloads_dir() -> Option<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+    Some(PathBuf::from(home).join("Downloads")).filter(|p| p.is_dir())
+}
+
+/// Asks where to save the backup when there is no Downloads folder.
+fn choose_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Choose where to save the backup").pick_folder()
+}
+
+/// `altor-backup-2026-12-10`: the name of a backup made at `now_ms`, without extension.
+fn export_stem(now_ms: i64) -> String {
+    // A proleptic Gregorian date from days since 1970-01-01.
+    let z = now_ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("altor-backup-{year:04}-{month:02}-{day:02}")
+}
+
+/// Most files with the same date a folder holds before the next export is refused.
+const MAX_SAME_DAY: u32 = 1000;
+
+/// Saves a new file `<stem>.altorbackup` in `dir`, or `<stem> (2).altorbackup` and on while the name is taken: a file
+/// that is already there is never replaced. `write` fills a temporary file, which is synced and only then given its
+/// final name, so the final name never holds half a backup; a failure leaves nothing behind.
+fn save_unique(dir: &Path, stem: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PathBuf> {
+    let temp = dir.join(format!("{stem}.{}.part", std::process::id()));
+    let written = OpenOptions::new().write(true).create(true).truncate(true).open(&temp).and_then(|mut f| {
+        write(&mut f)?;
+        f.sync_all()
+    });
+    let placed = written.and_then(|()| place_unique(dir, stem, &temp));
+    if placed.is_err() {
+        // Best effort: the error being returned is the one that matters.
+        let _ = fs::remove_file(&temp);
+    }
+    placed
+}
+
+fn place_unique(dir: &Path, stem: &str, temp: &Path) -> io::Result<PathBuf> {
+    for n in 1..=MAX_SAME_DAY {
+        let target = if n == 1 { dir.join(format!("{stem}.altorbackup")) } else { dir.join(format!("{stem} ({n}).altorbackup")) };
+        // Creating the name claims it: two exports at once cannot both get it.
+        match OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(claimed) => {
+                drop(claimed);
+                return fs::rename(temp, &target).map(|()| target.clone()).inspect_err(|_| {
+                    let _ = fs::remove_file(&target);
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "there are too many backups from today in this folder"))
+}
+
+/// What a failed read or write says, in plain words.
+fn io_error_text(e: &io::Error, what: &str) -> String {
+    match e.kind() {
+        io::ErrorKind::StorageFull => "There is not enough free space on the disk.".to_owned(),
+        io::ErrorKind::PermissionDenied => format!("Altor Shell is not allowed to {what} there."),
+        io::ErrorKind::NotFound => format!("Could not {what}: the file or folder is gone."),
+        _ => format!("Could not {what}: {e}"),
+    }
+}
+
+/// What a backup error says to the user; `vault_file`: the file read was a vault, not an `.altorbackup`.
+fn backup_error_text(e: &BackupError, vault_file: bool) -> String {
+    match e {
+        BackupError::WrongPassword if vault_file => "That password doesn't open this vault file.".to_owned(),
+        BackupError::Io(e) => io_error_text(e, "read the file"),
+        BackupError::Vault(VaultError::SecretKeyRequired) => {
+            "This vault belongs to an account and needs its Secret Key, which cannot be entered here yet.".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Last export, kept on this device only (the vault's local `meta`, which sync never carries)
+
+const META_LAST_EXPORT: &str = "last_export";
+
+fn save_last_export(store: &Store, last: &LastExport) -> Result<(), String> {
+    let value = format!("{}\n{}\n{}", secs_of(last.at), last.items, last.file.display());
+    store.set_meta(META_LAST_EXPORT, &value).map_err(|e| e.to_string())
+}
+
+fn load_last_export(store: &Store) -> Option<LastExport> {
+    let value = store.meta(META_LAST_EXPORT).ok().flatten()?;
+    let mut parts = value.splitn(3, '\n');
+    let at = parts.next()?.parse::<u64>().ok()?;
+    let items = parts.next()?.parse().ok()?;
+    let file = PathBuf::from(parts.next()?);
+    Some(LastExport { file, items, at: UNIX_EPOCH + Duration::from_secs(at) })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Restore
+
+/// A backup file read and decrypted.
+struct Opened {
+    payload: Payload,
+    /// Items of an old vault file this version cannot read, so they are not in `payload`.
+    skipped: usize,
+    /// When it was exported (Unix milliseconds), its item count and size; `None` for a vault file.
+    exported: Option<(i64, usize, u64)>,
+}
+
+/// Reads a backup file, or an old vault file with its master password. Runs Argon2: call off the UI thread.
+fn read_backup(path: &Path, is_vault: bool, password: &str) -> Result<Opened, BackupError> {
+    if is_vault {
+        let (payload, skipped) = backup::open_vault_file(path, password)?;
+        return Ok(Opened { payload, skipped, exported: None });
+    }
+    // Refused before it is read into memory.
+    let size = fs::metadata(path)?.len();
+    if size > backup::MAX_FILE_BYTES as u64 {
+        return Err(BackupError::TooLarge);
+    }
+    let bytes = fs::read(path)?;
+    let header = backup::read_header(&bytes)?;
+    let payload = backup::open(&bytes, password)?;
+    Ok(Opened { payload, skipped: 0, exported: Some((header.created_at, header.items, size)) })
+}
+
+/// What Review shows: one row per kind, in the order the dialog expects.
+fn kind_rows(rows: &Rows) -> Vec<KindRow> {
+    let row = |kind: &str, c: backup::Counts| KindRow { kind: kind.to_owned(), in_file: c.in_file, new: c.new, already: c.already, copies: c.copies };
+    vec![
+        row("Hosts", rows.hosts),
+        row("SSH keys", rows.keys),
+        row("Known hosts", rows.known_hosts),
+        row("Port forwards", rows.forwards),
+        row("Groups", rows.groups),
+    ]
+}
+
+/// The Review rows of `payload` merged into `vault`, as it is now.
+fn review_rows(vault: &altor_shell_core::vault::UnlockedVault, payload: &Payload) -> Vec<KindRow> {
+    kind_rows(&backup::plan(vault, payload, Mode::Merge).rows)
+}
+
+/// Plans a merge against the vault as it is now and carries it out. One place for the plan-then-apply step, so a
+/// failure that asks for a fresh plan is handled here.
+fn merge_into(vault: &mut altor_shell_core::vault::UnlockedVault, payload: &Payload) -> Result<backup::Done, BackupError> {
+    let plan = backup::plan(vault, payload, Mode::Merge);
+    backup::apply(vault, plan)
+}
+
+/// "Exported Dec 9 · 21 items · 14.2 KB", plus what this version could not read of an old vault.
+fn backup_meta(opened: &Opened, kept: &str) -> String {
+    let mut meta = match opened.exported {
+        Some((at_ms, items, size)) => {
+            let at = u64::try_from(at_ms / 1000).unwrap_or(0);
+            format!("Exported {} · {items} items · {}", files::format_modified(at, now_secs(), 0), files::format_size(size))
+        }
+        None => kept.to_owned(),
+    };
+    if opened.skipped > 0 {
+        let skipped = format!("{} items need a newer version and are left out", opened.skipped);
+        meta = if meta.is_empty() { skipped } else { format!("{meta} · {skipped}") };
+    }
+    meta
 }
 
 /// Opens a backup (or an old vault file) with its password and compares it with the open vault.
 pub(crate) fn open_backup(ui: &App, file: PathBuf, password: Zeroizing<String>, done: impl FnOnce(&App, Result<BackupPreview, String>) + 'static) {
-    finish(ui, PREVIEW, Duration::from_millis(800), open_backup_with(PREVIEW, &file, &password), done);
+    let mut info = STATE.with(|s| s.borrow().file.clone()).filter(|f| f.path == file).unwrap_or_else(|| file_info(&file));
+    let is_vault = info.is_vault;
+    let handle = vault_ui::open_handle();
+    let job = move || {
+        let opened = read_backup(&file, is_vault, &password).map_err(|e| backup_error_text(&e, is_vault))?;
+        // Compared on a handle of the vault's own: the plan can take long with many known hosts.
+        let (store, key) = handle.ok_or("The vault is locked.")?;
+        let vault = Vault::unlock_with_key(store, &key).map_err(|e| backup_error_text(&BackupError::Vault(e), false))?;
+        let rows = review_rows(&vault, &opened.payload);
+        Ok((opened, rows))
+    };
+    run_off_loop(ui, job, move |ui, result| {
+        done(ui, result.map(|(opened, rows)| {
+            info.meta = backup_meta(&opened, &info.meta);
+            let id = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.last_id += 1;
+                s.held = Some(Held { id: s.last_id, payload: opened.payload });
+                s.last_id
+            });
+            BackupPreview { id, file: info, rows }
+        }))
+    });
 }
 
-fn open_backup_with(preview: bool, file: &Path, password: &str) -> Result<BackupPreview, String> {
-    if !preview {
-        return not_built();
+/// Works on a handle of its own: the plan is made now, against the vault as it is, then carried out. Returns what
+/// was done and the ids of the items that were written, for the open vault to re-read.
+fn restore_into(
+    store: Store,
+    key: &[u8; KEY_LEN],
+    payload: Payload,
+    mode: RestoreMode,
+    previous: &Path,
+    listener: Option<ChangeListener>,
+) -> Result<(RestoreDone, Vec<String>), String> {
+    let mut vault = Vault::unlock_with_key(store.clone(), key).map_err(|e| backup_error_text(&BackupError::Vault(e), false))?;
+    // The sync engine hears of the change as of any other edit.
+    vault.set_change_listener(listener);
+    let done = match mode {
+        RestoreMode::Merge => merge_into(&mut vault, &payload),
+        RestoreMode::Replace => backup::replace_all(&mut vault, payload, previous),
     }
-    let mut info = file_info(file);
-    if password == "wrong" {
-        return Err(if info.is_vault { "That password doesn't open this vault file." } else { "Wrong backup password." }.to_owned());
-    }
-    if !info.is_vault {
-        info.meta = "Exported Dec 9, 2026 · 21 items · 14.2 KB".to_owned();
-    }
-    let row = |kind: &str, in_file, new, already, copies| KindRow { kind: kind.to_owned(), in_file, new, already, copies };
-    let rows = vec![
-        row("Hosts", 8, 3, 4, 1),
-        row("SSH keys", 3, 1, 2, 0),
-        row("Known hosts", 6, 4, 2, 0),
-        row("Port forwards", 2, 1, 1, 0),
-        row("Groups", 2, 0, 2, 0),
-    ];
-    Ok(BackupPreview { id: 1, file: info, rows })
+    .map_err(|e| backup_error_text(&e, false))?;
+    let written = store.dirty_rows().map_err(|e| e.to_string())?.into_iter().map(|r| r.id).collect();
+    Ok((RestoreDone { added: done.added, copies: done.copies, already: done.already, replaced: mode == RestoreMode::Replace }, written))
 }
 
 /// Restores the opened backup `preview_id` into the vault: adds what is missing, or replaces the whole vault.
 pub(crate) fn apply_restore(ui: &App, preview_id: u64, mode: RestoreMode, done: impl FnOnce(&App, Result<RestoreDone, String>) + 'static) {
-    finish(ui, PREVIEW, Duration::from_millis(1000), apply_restore_with(PREVIEW, preview_id, mode), done);
+    let Some((store, key)) = vault_ui::open_handle() else { return done(ui, Err("The vault is locked.".to_owned())) };
+    // The items leave the held slot here: they are gone once applied, and also when the attempt fails.
+    let payload = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.preview_id = None;
+        s.held.take_if(|h| h.id == preview_id).map(|h| h.payload)
+    });
+    let Some(payload) = payload else {
+        return done(ui, Err("This backup is no longer open. Go back and enter its password again.".to_owned()));
+    };
+    let Some(db) = data_dir().map(|dir| store::db_path(&dir)) else {
+        return done(ui, Err("No home directory: the vault cannot be found.".to_owned()));
+    };
+    let previous = sync::backup_path(&db);
+    let listener = vault_ui::change_notifier();
+    let job = move || restore_into(store, &key, payload, mode, &previous, listener);
+    run_off_loop(ui, job, move |ui, result| {
+        done(ui, result.map(|(restored, written)| {
+            if let Err(e) = vault_ui::reload_items(ui, &written) {
+                overlay::toast_error(&format!("The restore is done, but the lists could not be refreshed: {e}"));
+            }
+            restored
+        }))
+    });
 }
 
-fn apply_restore_with(preview: bool, _preview_id: u64, mode: RestoreMode) -> Result<RestoreDone, String> {
-    if !preview {
-        return not_built();
+// ---------------------------------------------------------------------------------------------
+// Restore into a new vault (the lock screen)
+
+/// Renames a closed database, with the write-ahead log it left, to `to`. All of it moves or none of it does.
+fn move_database(from: &Path, to: &Path) -> io::Result<()> {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let (mut src, mut dst) = (from.as_os_str().to_owned(), to.as_os_str().to_owned());
+        src.push(suffix);
+        dst.push(suffix);
+        let (src, dst) = (PathBuf::from(src), PathBuf::from(dst));
+        if !suffix.is_empty() && !src.exists() {
+            continue;
+        }
+        if let Err(e) = fs::rename(&src, &dst) {
+            for (s, d) in moved.iter().rev() {
+                let _ = fs::rename(d, s);
+            }
+            return Err(e);
+        }
+        moved.push((src, dst));
     }
-    Ok(RestoreDone { added: 9, copies: 1, already: 11, replaced: mode == RestoreMode::Replace })
+    Ok(())
+}
+
+/// Puts the finished database `temp` at `target`; one already there is kept as `altor.db.bak` (replacing an older
+/// one) and comes back when the new one cannot be put in place.
+fn install_database(temp: &Path, target: &Path) -> io::Result<()> {
+    if !target.exists() {
+        return fs::rename(temp, target);
+    }
+    let kept = sync::backup_path(target);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = kept.as_os_str().to_owned();
+        name.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(name));
+    }
+    move_database(target, &kept)?;
+    if let Err(e) = fs::rename(temp, target) {
+        let _ = move_database(&kept, target);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Builds a new vault with `password` next to `db`, fills it with `payload` and returns how many items it holds.
+fn build_restored(temp: &Path, payload: &Payload, password: &str) -> Result<usize, String> {
+    let store = Store::open(temp).map_err(|e| format!("Could not create the new vault: {e}"))?;
+    let mut vault = Vault::create(store, password, KdfParams::default()).map_err(|e| format!("Could not create the new vault: {e}"))?;
+    let plan = backup::plan(&vault, payload, Mode::Merge);
+    let done = backup::apply(&mut vault, plan).map_err(|e| backup_error_text(&e, false))?;
+    Ok(done.added + done.copies)
+}
+
+/// Restores `file` into a new vault at `db`: its password is checked first, the vault is built beside `db` and only
+/// a complete one replaces it. The vault that was at `db` is kept as `altor.db.bak`. Any failure leaves `db` as it
+/// was. The new vault's password is `master`, or the backup password when there is none. Every handle on `db` must be
+/// closed. Returns the number of items restored. Runs Argon2: call off the UI thread.
+pub(crate) fn restore_into_db(db: &Path, file: &Path, backup_password: &str, master: Option<&str>) -> Result<usize, String> {
+    let is_vault = file_info(file).is_vault;
+    let opened = read_backup(file, is_vault, backup_password).map_err(|e| backup_error_text(&e, is_vault))?;
+    let temp = sync::bootstrap_path(db);
+    sync::remove_stale_bootstrap(db);
+    let built = build_restored(&temp, &opened.payload, master.unwrap_or(backup_password));
+    drop(opened);
+    let items = match built {
+        Ok(items) => items,
+        Err(e) => {
+            sync::remove_stale_bootstrap(db);
+            return Err(e);
+        }
+    };
+    if let Err(e) = install_database(&temp, db) {
+        sync::remove_stale_bootstrap(db);
+        return Err(format!("Could not replace the vault file: {e}. This device's vault is unchanged."));
+    }
+    Ok(items)
 }
 
 /// The directory the vault database lives in: beside the settings file.
@@ -603,9 +1035,9 @@ fn delete_old_vault_in(dir: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The last export made from this device while the app runs.
+/// The last export made from this device; it survives a restart.
 pub(crate) fn last_export() -> Option<LastExport> {
-    STATE.with(|s| s.borrow().last_export.clone())
+    vault_ui::store().and_then(|store| load_last_export(&store))
 }
 
 #[cfg(test)]
@@ -699,11 +1131,258 @@ mod tests {
         assert!(vault.exists() && bak.exists() && other.exists(), "nothing was deleted");
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Vaults on disk
+
+    use altor_shell_core::vault::{AuthMethod, Host, Item, ItemData};
+
+    const MASTER: &str = "old master password";
+    const FILE_PW: &str = "backup password 1";
+    const NOW: i64 = 1_797_000_000_000;
+
+    impl TempDir {
+        /// File names in the directory, sorted.
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    fn all() -> Includes {
+        Includes { hosts: true, keys: true, known_hosts: true, forwards: true, groups: true, appearance: true }
+    }
+
+    fn host(id: &str, label: &str) -> Item {
+        let data = Host {
+            label: label.into(),
+            address: format!("{id}.example.com"),
+            port: 22,
+            user: "deploy".into(),
+            group_id: None,
+            auth: AuthMethod::Password,
+            key_id: None,
+            password: Zeroizing::new("saved password".into()),
+            icon: "server".into(),
+            os: String::new(),
+        };
+        Item { id: id.into(), data: ItemData::Host(data) }
+    }
+
+    fn host_labels(vault: &altor_shell_core::vault::UnlockedVault) -> Vec<String> {
+        let mut labels: Vec<String> = vault.items().filter_map(|i| if let ItemData::Host(h) = &i.data { Some(h.label.clone()) } else { None }).collect();
+        labels.sort();
+        labels
+    }
+
+    /// A vault database in `dir` holding hosts `(id, label)`; every handle on it is closed on return.
+    fn make_vault(dir: &TempDir, password: &str, hosts: &[(&str, &str)]) -> PathBuf {
+        let db = store::db_path(&dir.0);
+        let params = KdfParams { m: 64, t: 1, p: 1, ..KdfParams::default() };
+        let mut vault = Vault::create(Store::open(&db).unwrap(), password, params).unwrap();
+        for (id, label) in hosts {
+            vault.put(host(id, label)).unwrap();
+        }
+        db
+    }
+
+    fn open_vault(db: &Path, password: &str) -> altor_shell_core::vault::UnlockedVault {
+        Vault::unlock(Store::open(db).unwrap(), password).unwrap()
+    }
+
+    /// A backup file of a vault holding `hosts`, encrypted with `FILE_PW`.
+    fn backup_file(dir: &TempDir, hosts: &[(&str, &str)]) -> PathBuf {
+        let source = TempDir::new("source");
+        let db = make_vault(&source, "unrelated password", hosts);
+        let (payload, _) = backup::collect(&open_vault(&db, "unrelated password"), core_includes(all()));
+        let path = dir.0.join("restore-me.altorbackup");
+        fs::write(&path, backup::write(&payload, FILE_PW, NOW).unwrap()).unwrap();
+        path
+    }
+
+    fn open_export(path: &Path, password: &str) -> Payload {
+        backup::open(&fs::read(path).unwrap(), password).unwrap()
+    }
+
     #[test]
-    fn release_builds_never_report_a_backup_or_restore_that_did_not_happen() {
-        let req = ExportRequest { include: Includes { hosts: true, ..Includes::default() }, password: None, locked_master: None };
-        assert_eq!(export_backup_with(false, &req), Err(NOT_BUILT.to_owned()));
-        assert_eq!(open_backup_with(false, Path::new("altor-backup.altorbackup"), "correct horse"), Err(NOT_BUILT.to_owned()));
-        assert_eq!(apply_restore_with(false, 1, RestoreMode::Merge), Err(NOT_BUILT.to_owned()));
+    fn exporting_with_the_master_password_refuses_a_wrong_one_and_otherwise_encrypts_with_the_real_one() {
+        let vault_dir = TempDir::new("master");
+        let out = TempDir::new("master-out");
+        let db = make_vault(&vault_dir, MASTER, &[("a", "web")]);
+        let store = Store::open(&db).unwrap();
+        let key = Vault::unlock(store.clone(), MASTER).unwrap().export_key();
+        let source = || ExportSource::Open { store: store.clone(), key: key.clone() };
+
+        assert!(export_to(&out.0, source(), all(), None, Some("not the master password"), NOW).is_err());
+        assert!(out.names().is_empty(), "a refused export writes no file");
+
+        let done = export_to(&out.0, source(), all(), None, Some(MASTER), NOW).unwrap();
+        assert_eq!(done.items, 1);
+        assert_eq!(open_export(&done.file, MASTER).hosts.len(), 1, "the file opens with the master password");
+    }
+
+    #[test]
+    fn exporting_with_a_backup_password_does_not_need_the_master_password() {
+        let vault_dir = TempDir::new("own-password");
+        let out = TempDir::new("own-password-out");
+        let db = make_vault(&vault_dir, MASTER, &[("a", "web")]);
+        let store = Store::open(&db).unwrap();
+        let key = Vault::unlock(store.clone(), MASTER).unwrap().export_key();
+
+        let done = export_to(&out.0, ExportSource::Open { store, key }, all(), Some(FILE_PW), None, NOW).unwrap();
+        assert_eq!(open_export(&done.file, FILE_PW).hosts.len(), 1);
+        assert!(backup::open(&fs::read(&done.file).unwrap(), MASTER).is_err(), "the master password does not open it");
+    }
+
+    #[test]
+    fn an_export_never_overwrites_an_earlier_one_made_the_same_day() {
+        let vault_dir = TempDir::new("same-day");
+        let out = TempDir::new("same-day-out");
+        let db = make_vault(&vault_dir, MASTER, &[("a", "web")]);
+        let export = || export_to(&out.0, ExportSource::File(db.clone()), all(), Some(FILE_PW), Some(MASTER), NOW).unwrap();
+
+        let first = export();
+        let first_bytes = fs::read(&first.file).unwrap();
+        let second = export();
+
+        assert_ne!(first.file, second.file);
+        assert_eq!(fs::read(&first.file).unwrap(), first_bytes, "the earlier file is untouched");
+        assert!(file_name_of(&second.file).contains("(2)"));
+        assert_eq!(out.names().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_export_leaves_no_file_with_the_final_name() {
+        let out = TempDir::new("failed");
+        let stem = export_stem(NOW);
+        let result = save_unique(&out.0, &stem, |f| {
+            f.write_all(b"half of a backup")?;
+            Err(io::Error::other("the disk went away"))
+        });
+        assert!(result.is_err());
+        assert!(out.names().is_empty(), "no final file and no leftover: {:?}", out.names());
+
+        // An earlier export of the day survives a later failure.
+        let earlier = out.0.join(format!("{stem}.altorbackup"));
+        fs::write(&earlier, b"earlier backup").unwrap();
+        assert!(save_unique(&out.0, &stem, |_| Err(io::Error::other("no space"))).is_err());
+        assert_eq!(fs::read(&earlier).unwrap(), b"earlier backup");
+        assert_eq!(out.names().len(), 1);
+    }
+
+    #[test]
+    fn exporting_from_the_lock_screen_leaves_the_vault_locked_and_untouched() {
+        let vault_dir = TempDir::new("locked");
+        let out = TempDir::new("locked-out");
+        let db = make_vault(&vault_dir, MASTER, &[("a", "web"), ("b", "db")]);
+        let (bytes_before, names_before) = (fs::read(&db).unwrap(), vault_dir.names());
+
+        assert!(export_to(&out.0, ExportSource::File(db.clone()), all(), Some(FILE_PW), Some("wrong master"), NOW).is_err());
+        assert!(out.names().is_empty());
+        let only_hosts = Includes { hosts: true, ..Includes::default() };
+        let done = export_to(&out.0, ExportSource::File(db.clone()), only_hosts, Some(FILE_PW), Some(MASTER), NOW).unwrap();
+
+        assert_eq!(done.items, 2);
+        let payload = open_export(&done.file, FILE_PW);
+        assert_eq!((payload.hosts.len(), payload.keys.len(), payload.appearance.is_none()), (2, 0, true), "only what was ticked");
+        assert_eq!(fs::read(&db).unwrap(), bytes_before, "the vault file is not written to");
+        assert_eq!(vault_dir.names(), names_before, "nothing is left beside it");
+    }
+
+    #[test]
+    fn restoring_into_a_new_vault_with_a_wrong_password_leaves_this_device_vault_untouched() {
+        let device = TempDir::new("device-wrong");
+        let db = make_vault(&device, MASTER, &[("old", "old-host")]);
+        let file = backup_file(&device, &[("a", "web")]);
+
+        let err = restore_into_db(&db, &file, "not the backup password", Some("new master password")).unwrap_err();
+        assert!(!err.is_empty());
+
+        assert_eq!(host_labels(&open_vault(&db, MASTER)), ["old-host"]);
+        assert!(!sync::backup_path(&db).exists(), "nothing was set aside");
+        assert!(!sync::bootstrap_path(&db).exists(), "no half-built vault is left");
+    }
+
+    #[test]
+    fn restoring_into_a_new_vault_opens_with_the_chosen_password_and_keeps_the_previous_vault() {
+        let device = TempDir::new("device-ok");
+        let db = make_vault(&device, MASTER, &[("old", "old-host")]);
+        let file = backup_file(&device, &[("a", "web"), ("b", "db")]);
+
+        assert_eq!(restore_into_db(&db, &file, FILE_PW, Some("new master password")).unwrap(), 2);
+
+        assert_eq!(host_labels(&open_vault(&db, "new master password")), ["db", "web"]);
+        assert!(Vault::unlock(Store::open(&db).unwrap(), MASTER).is_err(), "the old password no longer opens it");
+        assert_eq!(host_labels(&open_vault(&sync::backup_path(&db), MASTER)), ["old-host"], "the previous vault is at altor.db.bak");
+    }
+
+    #[test]
+    fn restoring_on_a_device_without_a_vault_can_use_the_backup_password_as_the_master_password() {
+        let device = TempDir::new("device-first-run");
+        let file = backup_file(&device, &[("a", "web")]);
+        let db = store::db_path(&device.0);
+
+        assert_eq!(restore_into_db(&db, &file, FILE_PW, None).unwrap(), 1);
+
+        assert_eq!(host_labels(&open_vault(&db, FILE_PW)), ["web"]);
+        assert!(!sync::backup_path(&db).exists(), "there was nothing to keep");
+    }
+
+    #[test]
+    fn a_merge_made_through_another_handle_shows_in_the_open_vault_once_it_re_reads() {
+        let device = TempDir::new("merge");
+        let db = make_vault(&device, MASTER, &[("a", "web")]);
+        let file = backup_file(&device, &[("b", "db")]);
+        let payload = open_export(&file, FILE_PW);
+
+        let store = Store::open(&db).unwrap();
+        let mut open = Vault::unlock(store.clone(), MASTER).unwrap();
+        let key = open.export_key();
+        let (done, written) = restore_into(store, &key, payload, RestoreMode::Merge, &sync::backup_path(&db), None).unwrap();
+
+        assert_eq!((done.added, done.replaced), (1, false));
+        assert_eq!(host_labels(&open), ["web"], "the open vault has not re-read yet");
+        open.reload(&written).unwrap();
+        assert_eq!(host_labels(&open), ["db", "web"], "nothing it had is lost");
+    }
+
+    #[test]
+    fn a_replace_keeps_the_previous_content_as_the_old_vault_file() {
+        let device = TempDir::new("replace");
+        let db = make_vault(&device, MASTER, &[("a", "web"), ("c", "cache")]);
+        let file = backup_file(&device, &[("b", "db")]);
+        let payload = open_export(&file, FILE_PW);
+
+        let store = Store::open(&db).unwrap();
+        let mut open = Vault::unlock(store.clone(), MASTER).unwrap();
+        let key = open.export_key();
+        let bak = sync::backup_path(&db);
+        let (done, written) = restore_into(store, &key, payload, RestoreMode::Replace, &bak, None).unwrap();
+
+        assert!(done.replaced);
+        open.reload(&written).unwrap();
+        assert_eq!(host_labels(&open), ["db"], "the vault is exactly the backup");
+        assert_eq!(host_labels(&open_vault(&bak, MASTER)), ["cache", "web"], "what it held is kept");
+    }
+
+    #[test]
+    fn the_last_export_is_still_known_after_a_restart() {
+        let device = TempDir::new("last-export");
+        let db = store::db_path(&device.0);
+        let last = LastExport {
+            file: PathBuf::from("Downloads").join("altor-backup-2026-12-10.altorbackup"),
+            items: 21,
+            at: UNIX_EPOCH + Duration::from_secs(1_797_000_000),
+        };
+        save_last_export(&Store::open(&db).unwrap(), &last).unwrap();
+        assert_eq!(load_last_export(&Store::open(&db).unwrap()), Some(last));
+        assert_eq!(load_last_export(&Store::open(&store::db_path(&TempDir::new("never").0)).unwrap()), None);
+    }
+
+    #[test]
+    fn the_export_toast_counts_the_items_this_version_could_not_export() {
+        let done = |skipped| ExportDone { file: PathBuf::from("Downloads").join("altor-backup-2026-12-10.altorbackup"), items: 5, skipped };
+        assert!(!export_toast(&done(0)).contains("could not"));
+        assert!(export_toast(&done(3)).contains("3 items could not be exported"));
     }
 }

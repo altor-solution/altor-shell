@@ -6,10 +6,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 /// File name of the local database inside the app data directory.
@@ -17,6 +18,14 @@ pub const DB_FILE_NAME: &str = "altor.db";
 
 const META_LAST_PULLED_REV: &str = "last_pulled_rev";
 const META_PENDING_VAULT: &str = "pending_vault";
+const META_PENDING_ACCOUNT: &str = "pending_account";
+const META_PARKED_ACCOUNTS: &str = "parked_accounts";
+/// `meta` key: id of the Secret Key whose Emergency Kit this device takes to be saved.
+pub(crate) const META_KIT_SAVED: &str = "kit_saved";
+/// `meta` key: this installation's id on the account server.
+pub const META_DEVICE_ID: &str = "device_id";
+/// `meta` key: the account this vault belongs to, readable while the vault is locked.
+pub const META_ACCOUNT: &str = "account";
 
 /// Schema version written to `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 2;
@@ -133,7 +142,12 @@ pub enum ApplyOutcome {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Raised by every row [`Store::apply_remote`] applies.
+    remote_changes: Arc<AtomicU64>,
 }
+
+/// The databases this process has open, by their resolved path.
+static OPEN: Mutex<Vec<(PathBuf, Weak<Mutex<Connection>>)>> = Mutex::new(Vec::new());
 
 impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,6 +174,53 @@ fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
     })
 }
 
+fn all_items(conn: &Connection) -> StoreResult<Vec<RawRow>> {
+    let mut stmt = conn.prepare(&format!("SELECT {ITEM_COLUMNS} FROM items ORDER BY id"))?;
+    let rows = stmt
+        .query_map([], read_item)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn upsert_item(conn: &Connection, r: &RawRow) -> StoreResult<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO items ({ITEM_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, rev = excluded.rev, \
+             ciphertext = excluded.ciphertext, deleted = excluded.deleted, \
+             updated_at = excluded.updated_at, dirty = excluded.dirty"
+        ),
+        params![
+            r.id,
+            r.kind,
+            r.rev,
+            r.ciphertext,
+            r.deleted as i64,
+            r.updated_at,
+            r.dirty as i64
+        ],
+    )?;
+    Ok(())
+}
+
+fn read_meta(conn: &Connection, key: &str) -> StoreResult<Option<String>> {
+    let v = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(v)
+}
+
+fn upsert_meta(conn: &Connection, key: &str, value: &str) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Opens (creating if needed) the database at `path`, applies pragmas and the schema.
     pub fn open(path: &Path) -> StoreResult<Store> {
@@ -184,8 +245,15 @@ impl Store {
                 "BEGIN; {SCHEMA} {upgrade} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
         }
+        let conn = Arc::new(Mutex::new(conn));
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|(_, conn)| conn.strong_count() > 0);
+        if let Ok(path) = path.canonicalize() {
+            open.push((path, Arc::downgrade(&conn)));
+        }
         Ok(Store {
-            conn: Arc::new(Mutex::new(conn)),
+            conn,
+            remote_changes: Arc::default(),
         })
     }
 
@@ -195,6 +263,18 @@ impl Store {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs `f` with commits that are on disk when they return. Otherwise they reach it with a later checkpoint, and a
+    /// power failure could bring back a vault row whose Secret Key the app has already dropped.
+    fn durably<T, E: From<StoreError>>(&self, f: impl FnOnce(&mut Connection) -> Result<T, E>) -> Result<T, E> {
+        let mut conn = self.conn();
+        // macOS leaves flushed data in the drive's own cache unless asked for more; elsewhere `fullfsync` does nothing.
+        conn.execute_batch("PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;").map_err(StoreError::from)?;
+        let done = f(&mut conn);
+        // What was committed stays so whatever becomes of this; later commits would only be slower.
+        let _ = conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA fullfsync=OFF;");
+        done
     }
 
     /// The vault row, if a vault has been created.
@@ -246,24 +326,70 @@ impl Store {
     }
 
     /// Replaces the vault row, but only while it is still the one stamped `expected_updated_at`. Returns whether it was
-    /// replaced.
+    /// replaced. A queued row no newer than `v` goes with it: it can never be adopted any more, and it still wraps the
+    /// vault key with credentials that were just retired. On disk when this returns.
     pub fn replace_vault_row_if(&self, expected_updated_at: i64, v: &VaultRow) -> StoreResult<bool> {
-        let n = self.conn().execute(
-            "UPDATE vault SET vault_id = ?2, salt = ?3, kdf_params = ?4, wrapped_key = ?5, key_check = ?6, \
-             updated_at = ?7, dirty = ?8, mac = ?9 WHERE updated_at = ?1",
-            params![
-                expected_updated_at,
-                v.vault_id,
-                v.salt,
-                v.kdf_params,
-                v.wrapped_key,
-                v.key_check,
-                v.updated_at,
-                v.dirty as i64,
-                v.mac
-            ],
-        )?;
-        Ok(n > 0)
+        self.replace_vault_row(expected_updated_at, v, |_| Ok(()))
+    }
+
+    /// [`Store::replace_vault_row_if`] that in the same transaction ends [`Store::pending_account`] if that is still
+    /// `settled`, and stores the account item `account` makes of the one held right then (`None` keeps that one): sync
+    /// may have brought it a moment ago. `account` must not use this store.
+    pub fn replace_vault_row_and_account<E: From<StoreError>>(
+        &self,
+        expected_updated_at: i64,
+        v: &VaultRow,
+        settled: Option<&str>,
+        account_id: &str,
+        account: impl FnOnce(Option<RawRow>) -> Result<Option<RawRow>, E>,
+    ) -> Result<bool, E> {
+        self.replace_vault_row(expected_updated_at, v, |tx| {
+            let held = tx
+                .query_row(&format!("SELECT {ITEM_COLUMNS} FROM items WHERE id = ?1"), params![account_id], read_item)
+                .optional()
+                .map_err(StoreError::from)?;
+            if let Some(row) = account(held)? {
+                upsert_item(tx, &row)?;
+            }
+            tx.execute("DELETE FROM meta WHERE key = ?1 AND value = ?2", params![META_PENDING_ACCOUNT, settled])
+                .map_err(StoreError::from)?;
+            Ok(())
+        })
+    }
+
+    fn replace_vault_row<E: From<StoreError>>(
+        &self,
+        expected_updated_at: i64,
+        v: &VaultRow,
+        with_it: impl FnOnce(&Connection) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.durably(|conn| {
+            let tx = conn.transaction().map_err(StoreError::from)?;
+            let n = tx
+                .execute(
+                    "UPDATE vault SET vault_id = ?2, salt = ?3, kdf_params = ?4, wrapped_key = ?5, key_check = ?6, \
+                     updated_at = ?7, dirty = ?8, mac = ?9 WHERE updated_at = ?1",
+                    params![
+                        expected_updated_at,
+                        v.vault_id,
+                        v.salt,
+                        v.kdf_params,
+                        v.wrapped_key,
+                        v.key_check,
+                        v.updated_at,
+                        v.dirty as i64,
+                        v.mac
+                    ],
+                )
+                .map_err(StoreError::from)?;
+            if n == 0 {
+                return Ok(false);
+            }
+            drop_retired_pending(&tx, v.updated_at).map_err(StoreError::from)?;
+            with_it(&tx)?;
+            tx.commit().map_err(StoreError::from)?;
+            Ok(true)
+        })
     }
 
     /// Clears the vault row's dirty flag, but only if it was not rewritten since `updated_at`.
@@ -277,12 +403,7 @@ impl Store {
 
     /// Every item row, tombstones and unknown kinds included, ordered by id.
     pub fn rows(&self) -> StoreResult<Vec<RawRow>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!("SELECT {ITEM_COLUMNS} FROM items ORDER BY id"))?;
-        let rows = stmt
-            .query_map([], read_item)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        all_items(&self.conn())
     }
 
     /// One item row by id.
@@ -300,24 +421,85 @@ impl Store {
 
     /// Inserts or replaces one item row.
     pub fn put_row(&self, r: &RawRow) -> StoreResult<()> {
-        self.conn().execute(
-            &format!(
-                "INSERT INTO items ({ITEM_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                 ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, rev = excluded.rev, \
-                 ciphertext = excluded.ciphertext, deleted = excluded.deleted, \
-                 updated_at = excluded.updated_at, dirty = excluded.dirty"
-            ),
-            params![
-                r.id,
-                r.kind,
-                r.rev,
-                r.ciphertext,
-                r.deleted as i64,
-                r.updated_at,
-                r.dirty as i64
-            ],
-        )?;
+        upsert_item(&self.conn(), r)
+    }
+
+    /// Inserts or replaces every row in one transaction: a failure on any of them leaves the database as it was.
+    pub fn put_rows(&self, rows: &[RawRow]) -> StoreResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for r in rows {
+            upsert_item(&tx, r)?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// [`Store::put_rows`], and `meta` in the same transaction, if `check` accepts what the database holds: every item
+    /// row, and the present value of that `meta` key. Nothing, not even another program, writes between the check and
+    /// the commit. Returns whether it was written. With `meta`, it is on disk then: see [`Store::set_meta_flushed`].
+    pub(crate) fn put_rows_if(
+        &self,
+        rows: &[RawRow],
+        meta: Option<(&str, &str)>,
+        check: impl FnOnce(&[RawRow], Option<&str>) -> bool,
+    ) -> StoreResult<bool> {
+        let write = |conn: &mut Connection| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let held = match meta {
+                Some((key, _)) => read_meta(&tx, key)?,
+                None => None,
+            };
+            if !check(&all_items(&tx)?, held.as_deref()) {
+                return Ok(false);
+            }
+            for r in rows {
+                upsert_item(&tx, r)?;
+            }
+            if let Some((key, value)) = meta {
+                upsert_meta(&tx, key, value)?;
+            }
+            tx.commit()?;
+            Ok(true)
+        };
+        if meta.is_some() { self.durably(write) } else { write(&mut self.conn()) }
+    }
+
+    /// Writes a `meta` value, on disk when this returns: a power loss can undo neither it nor anything committed before
+    /// it. Other writes only reach that point with a later checkpoint. `value` must differ from the stored one: SQLite
+    /// skips a write that changes nothing, and the flush with it.
+    pub(crate) fn set_meta_flushed(&self, key: &str, value: &str) -> StoreResult<()> {
+        self.durably(|conn| upsert_meta(conn, key, value))
+    }
+
+    /// Equal numbers: no clone of this handle applied a row from the sync server in between.
+    pub(crate) fn remote_changes(&self) -> u64 {
+        self.remote_changes.load(Ordering::SeqCst)
+    }
+
+    /// The database file, as SQLite resolved it.
+    pub(crate) fn path(&self) -> StoreResult<PathBuf> {
+        let conn = self.conn();
+        let path = conn.path().filter(|p| !p.is_empty());
+        Ok(path.map(PathBuf::from).ok_or_else(|| rusqlite::Error::InvalidPath(PathBuf::new()))?)
+    }
+
+    /// Writes a complete copy of the database, as it is now, to `path`, which must not exist yet. Works while the
+    /// database is in use. SQLite does not flush the copy to disk: the caller does.
+    pub fn snapshot_to(&self, path: &Path) -> StoreResult<()> {
+        snapshot(&self.conn(), path)
+    }
+
+    /// [`Store::snapshot_to`] of the database at `path` if this process has it open. Returns whether it has.
+    pub(crate) fn snapshot_if_open(path: &Path, to: &Path) -> StoreResult<bool> {
+        let Ok(path) = path.canonicalize() else { return Ok(false) };
+        let conn = {
+            let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+            open.iter().filter(|(at, _)| *at == path).find_map(|(_, conn)| conn.upgrade())
+        };
+        let Some(conn) = conn else { return Ok(false) };
+        snapshot(&conn.lock().unwrap_or_else(PoisonError::into_inner), to)?;
+        Ok(true)
     }
 
     /// Item rows with local changes not yet pushed.
@@ -356,23 +538,12 @@ impl Store {
 
     /// Reads a `meta` value (e.g. `last_pulled_rev`).
     pub fn meta(&self, key: &str) -> StoreResult<Option<String>> {
-        let conn = self.conn();
-        let v = conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        Ok(v)
+        read_meta(&self.conn(), key)
     }
 
     /// Writes a `meta` value.
     pub fn set_meta(&self, key: &str, value: &str) -> StoreResult<()> {
-        self.conn().execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
-        Ok(())
+        upsert_meta(&self.conn(), key, value)
     }
 
     /// Applies a verified row from the sync server, last-write-wins by `updated_at`, in one
@@ -381,6 +552,17 @@ impl Store {
     /// sent an old version, which is refused. An unpushed local edit survives only when strictly
     /// newer; on a tie the server's version wins.
     pub fn apply_remote(&self, r: &RawRow) -> StoreResult<ApplyOutcome> {
+        self.apply_remote_unless(r, |_| None)
+    }
+
+    /// [`Store::apply_remote`] for a row whose content may say more than its date: `remote_wins`, given the local row,
+    /// decides unless it returns `None`. A local row that wins although it is not the later one is pushed again. The
+    /// closure must not use this store.
+    pub fn apply_remote_unless(
+        &self,
+        r: &RawRow,
+        remote_wins: impl FnOnce(&RawRow) -> Option<bool>,
+    ) -> StoreResult<ApplyOutcome> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let local = tx
@@ -390,12 +572,19 @@ impl Store {
                 read_item,
             )
             .optional()?;
+        let decided = local.as_ref().and_then(remote_wins);
+        let by_date = decided.is_none();
         let outcome = match &local {
-            Some(l) if l.updated_at > r.updated_at && l.dirty => {
+            Some(l) if decided == Some(false) && (l.dirty || l.updated_at <= r.updated_at) => {
+                tx.execute("UPDATE items SET rev = ?2, dirty = 1 WHERE id = ?1", params![r.id, r.rev])?;
+                ApplyOutcome::KeptLocal
+            }
+            Some(_) if decided == Some(false) => ApplyOutcome::Replay,
+            Some(l) if by_date && l.updated_at > r.updated_at && l.dirty => {
                 tx.execute("UPDATE items SET rev = ?2 WHERE id = ?1", params![r.id, r.rev])?;
                 ApplyOutcome::KeptLocal
             }
-            Some(l) if l.updated_at > r.updated_at => ApplyOutcome::Replay,
+            Some(l) if by_date && l.updated_at > r.updated_at => ApplyOutcome::Replay,
             Some(l)
                 if !l.dirty
                     && l.updated_at == r.updated_at
@@ -423,6 +612,8 @@ impl Store {
                         r.updated_at
                     ],
                 )?;
+                // Before the commit: one that reports an error may still have happened.
+                self.remote_changes.fetch_add(1, Ordering::SeqCst);
                 ApplyOutcome::Applied
             }
         };
@@ -453,6 +644,33 @@ impl Store {
         Ok(())
     }
 
+    /// Turns a local vault into an account vault in one transaction: its new vault row, the account item, the end of
+    /// [`Store::pending_account`], this device's id, the account it belongs to, and every item marked for upload
+    /// ([`Store::mark_all_for_upload`]), so a crash can never leave an account vault whose items do not go up. A queued
+    /// row is dropped with the old one, whatever its date: it was made before the account and would keep out every later
+    /// row of it. Applies only while the vault row is still the one stamped
+    /// `expected_updated_at`; returns whether it was applied. On disk when this returns.
+    pub fn complete_account_setup(
+        &self,
+        expected_updated_at: i64,
+        v: &VaultRow,
+        account_item: &RawRow,
+        device_id: &str,
+        account: &str,
+    ) -> StoreResult<bool> {
+        self.replace_vault_row(expected_updated_at, v, |tx| {
+            upsert_item(tx, account_item)?;
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_ACCOUNT])?;
+            for (key, value) in [(META_DEVICE_ID, device_id), (META_ACCOUNT, account)] {
+                upsert_meta(tx, key, value)?;
+            }
+            tx.execute("UPDATE items SET dirty = 1, rev = 0", [])?;
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![META_LAST_PULLED_REV])?;
+            Ok(())
+        })
+    }
+
     /// Points a row at the server revision its next push must replace.
     pub fn set_base_rev(&self, id: &str, rev: i64) -> StoreResult<()> {
         self.conn().execute(
@@ -472,6 +690,31 @@ impl Store {
 
     pub fn set_last_pulled_rev(&self, rev: i64) -> StoreResult<()> {
         self.set_meta(META_LAST_PULLED_REV, &rev.to_string())
+    }
+
+    /// Account details sent to the server and not confirmed yet, as sealed by the vault. Never synced.
+    pub fn pending_account(&self) -> StoreResult<Option<String>> {
+        self.meta(META_PENDING_ACCOUNT)
+    }
+
+    /// On disk when this returns.
+    pub fn set_pending_account(&self, sealed: &str) -> StoreResult<()> {
+        self.durably(|conn| upsert_meta(conn, META_PENDING_ACCOUNT, sealed))
+    }
+
+    /// Account details no longer waited for, as sealed by the vault: the server may hold them after all. Never synced.
+    pub fn parked_accounts(&self) -> StoreResult<Option<String>> {
+        self.meta(META_PARKED_ACCOUNTS)
+    }
+
+    /// Replaces [`Store::parked_accounts`], which now holds what [`Store::pending_account`] did, and ends that one.
+    pub fn park_pending_account(&self, sealed: &str) -> StoreResult<()> {
+        self.durably(|conn| {
+            let tx = conn.transaction()?;
+            upsert_meta(&tx, META_PARKED_ACCOUNTS, sealed)?;
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_ACCOUNT])?;
+            Ok(tx.commit()?)
+        })
     }
 
     /// A newer vault row received from the server and not yet adopted.
@@ -517,38 +760,39 @@ impl Store {
 
     /// Replaces the vault row with the queued `pending` row (stored clean), under the same
     /// condition as [`Store::set_pending_vault`] and only if `pending` is still what is queued.
-    /// Returns whether it was promoted.
+    /// Returns whether it was promoted; then it is on disk.
     pub fn promote_pending_vault(&self, pending: &VaultRow, snapshot_updated_at: i64) -> StoreResult<bool> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let queued: Option<VaultRow> = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![META_PENDING_VAULT],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|json| serde_json::from_str(&json).ok());
-        if queued.as_ref() != Some(pending) || !vault_superseded(&tx, snapshot_updated_at, pending.updated_at)? {
-            return Ok(false);
-        }
-        tx.execute("DELETE FROM vault", [])?;
-        tx.execute(
-            "INSERT INTO vault (vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty, mac) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
-            params![
-                pending.vault_id,
-                pending.salt,
-                pending.kdf_params,
-                pending.wrapped_key,
-                pending.key_check,
-                pending.updated_at,
-                pending.mac
-            ],
-        )?;
-        tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
-        tx.commit()?;
-        Ok(true)
+        self.durably(|conn| {
+            let tx = conn.transaction()?;
+            let queued: Option<VaultRow> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![META_PENDING_VAULT],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|json| serde_json::from_str(&json).ok());
+            if queued.as_ref() != Some(pending) || !vault_superseded(&tx, snapshot_updated_at, pending.updated_at)? {
+                return Ok(false);
+            }
+            tx.execute("DELETE FROM vault", [])?;
+            tx.execute(
+                "INSERT INTO vault (vault_id, salt, kdf_params, wrapped_key, key_check, updated_at, dirty, mac) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                params![
+                    pending.vault_id,
+                    pending.salt,
+                    pending.kdf_params,
+                    pending.wrapped_key,
+                    pending.key_check,
+                    pending.updated_at,
+                    pending.mac
+                ],
+            )?;
+            tx.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
+            tx.commit()?;
+            Ok(true)
+        })
     }
 
     pub fn discard_pending_vault(&self) -> StoreResult<()> {
@@ -556,6 +800,25 @@ impl Store {
             .execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
         Ok(())
     }
+}
+
+fn snapshot(conn: &Connection, path: &Path) -> StoreResult<()> {
+    let name = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
+    conn.execute("VACUUM INTO ?1", params![name])?;
+    Ok(())
+}
+
+/// Deletes the queued vault row unless it is newer than the vault row just stored, stamped `updated_at`: it can never be
+/// adopted any more, and it still wraps the vault key with credentials that were just retired.
+fn drop_retired_pending(conn: &Connection, updated_at: i64) -> rusqlite::Result<()> {
+    let queued: Option<VaultRow> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![META_PENDING_VAULT], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|json| serde_json::from_str(&json).ok());
+    if queued.is_some_and(|queued| queued.updated_at <= updated_at) {
+        conn.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
+    }
+    Ok(())
 }
 
 /// Whether the vault row is still the one stamped `updated_at` (pushed or not) and older than a row
@@ -603,6 +866,41 @@ mod tests {
         assert_eq!(counts.get("host"), Some(&2));
         assert_eq!(counts.get("key"), Some(&1));
         assert_eq!(counts.get("forward"), None);
+    }
+
+    /// A power failure cannot be staged here. What decides whether a commit survives one is the setting in force while it
+    /// runs, so the transactions themselves record it.
+    #[test]
+    fn a_change_of_what_opens_the_vault_is_flushed_to_disk_before_it_returns() {
+        const FULL: i64 = 2;
+        const NORMAL: i64 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&db_path(dir.path())).unwrap();
+        store.put_vault_row(&vault_row(10)).unwrap();
+        for event in ["INSERT", "UPDATE"] {
+            let sql = format!(
+                "CREATE TEMP TRIGGER on_{event} AFTER {event} ON main.vault BEGIN \
+                 INSERT INTO seen SELECT synchronous FROM pragma_synchronous; END"
+            );
+            store.conn().execute_batch(&format!("CREATE TEMP TABLE IF NOT EXISTS seen (level INTEGER); {sql}")).unwrap();
+        }
+        let levels = || -> (Vec<i64>, i64) {
+            let conn = store.conn();
+            let mut stmt = conn.prepare("DELETE FROM seen RETURNING level").unwrap();
+            let seen = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            (seen, conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap())
+        };
+
+        assert!(store.replace_vault_row_if(10, &vault_row(20)).unwrap());
+        assert_eq!(levels(), (vec![FULL], NORMAL), "changing the credentials here");
+        assert!(store.set_pending_vault(&vault_row(30), 20).unwrap());
+        assert!(store.promote_pending_vault(&vault_row(30), 20).unwrap());
+        assert_eq!(levels(), (vec![FULL], NORMAL), "taking over a change made elsewhere");
+        assert!(store.complete_account_setup(30, &vault_row(40), &row("a", "account_secret", false), "d", "l").unwrap());
+        assert_eq!(levels(), (vec![FULL], NORMAL), "setting up an account");
+        // Refused changes do not leave the slower setting behind.
+        assert!(!store.replace_vault_row_if(10, &vault_row(50)).unwrap());
+        assert_eq!(levels(), (vec![], NORMAL));
     }
 
     fn vault_row(updated_at: i64) -> VaultRow {

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Version};
@@ -24,9 +25,9 @@ pub use credentials::*;
 
 /// Length of the vault key and the KEK.
 pub const KEY_LEN: usize = 32;
-const NONCE_LEN: usize = 24;
-const TAG_LEN: usize = 16;
-const SALT_LEN: usize = 16;
+pub(crate) const NONCE_LEN: usize = 24;
+pub(crate) const TAG_LEN: usize = 16;
+pub(crate) const SALT_LEN: usize = 16;
 
 /// Only accepted KDF algorithm name.
 pub const KDF_ALG: &str = "argon2id";
@@ -87,6 +88,10 @@ pub enum VaultError {
     WrongSecretKey,
     /// Not possible on an account vault, whose credentials change together with the server's.
     AccountVault,
+    /// The account item changes only together with the account, never by an edit.
+    AccountItem,
+    /// A new password with nothing in it but spaces.
+    EmptyPassword,
     /// The vault row was replaced after the change was prepared; nothing was written.
     Stale,
     /// A remembered key that does not belong to this vault.
@@ -117,7 +122,9 @@ impl fmt::Display for VaultError {
             VaultError::WrongPassword => f.write_str("wrong master password"),
             VaultError::SecretKeyRequired => f.write_str("this vault needs the Secret Key of its account"),
             VaultError::WrongSecretKey => f.write_str("this Secret Key does not belong to this vault"),
-            VaultError::AccountVault => f.write_str("the password of an account vault is changed through its account"),
+            VaultError::AccountVault => f.write_str("the password of a vault with an account, or with an unfinished account setup, cannot be changed here"),
+            VaultError::AccountItem => f.write_str("the account item of a vault cannot be edited"),
+            VaultError::EmptyPassword => f.write_str("the new password is empty"),
             VaultError::Stale => f.write_str("the vault changed in the meantime"),
             VaultError::WrongKey => f.write_str("the remembered key does not unlock this vault"),
             VaultError::BadKdfParams => f.write_str("vault key derivation parameters are invalid"),
@@ -241,7 +248,7 @@ impl KdfParams {
     }
 }
 
-fn derive_kek(
+pub(crate) fn derive_kek(
     password: &str,
     salt: &[u8],
     params: &KdfParams,
@@ -271,7 +278,7 @@ fn argon2id(
 // ---------------------------------------------------------------------------------------------
 // AEAD
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
     let mut buf = [0u8; N];
     getrandom::fill(&mut buf).map_err(VaultError::Random)?;
     Ok(buf)
@@ -583,6 +590,7 @@ impl Item {
 // ---------------------------------------------------------------------------------------------
 // Vault
 
+#[derive(PartialEq)]
 enum SlotState {
     Live(Item),
     Tombstone,
@@ -592,7 +600,7 @@ enum SlotState {
     Corrupt,
 }
 
-struct Slot {
+pub(crate) struct Slot {
     rev: i64,
     updated_at: i64,
     state: SlotState,
@@ -728,6 +736,10 @@ fn unlock_pending(
         store.discard_pending_vault()?;
         return Err(VaultError::WrongPassword);
     }
+    // An unfinished account setup is completed with the password the server was given, so this row has to stay.
+    if local.kdf_version == KDF_PASSWORD_ONLY && store.pending_account()?.is_some() {
+        return Err(VaultError::WrongPassword);
+    }
     let opened = match sk {
         Some(sk) => open_vault_row_v2(&pending, password, sk),
         None => open_vault_row(&pending, password),
@@ -763,12 +775,19 @@ pub struct DeleteGroupOutcome {
 /// An open vault: the vault key plus every item decrypted in memory. Dropping it zeroizes the
 /// key and secret fields.
 pub struct UnlockedVault {
-    store: Store,
+    pub(crate) store: Store,
     vault_id: String,
     key: Zeroizing<[u8; KEY_LEN]>,
-    slots: BTreeMap<String, Slot>,
+    pub(crate) slots: BTreeMap<String, Slot>,
     now_ms: fn() -> i64,
     on_change: Option<ChangeListener>,
+    /// Another number after every change, never used twice in this process, by any vault: equal means nothing changed.
+    pub(crate) version: u64,
+}
+
+fn next_version() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// Called after every local write, e.g. to wake the sync engine.
@@ -820,6 +839,7 @@ impl UnlockedVault {
             slots,
             now_ms: now_unix_ms,
             on_change: None,
+            version: next_version(),
         })
     }
 
@@ -827,6 +847,7 @@ impl UnlockedVault {
     /// decrypted again.
     pub fn reload(&mut self, ids: &[String]) -> Result<(), VaultError> {
         for id in ids {
+            self.version = next_version();
             match self.store.row(id)? {
                 Some(row) => {
                     let slot = slot_from_row(&self.key, &row);
@@ -838,6 +859,16 @@ impl UnlockedVault {
             }
         }
         Ok(())
+    }
+
+    /// The items whose stored row, of all `rows`, is not the one this vault holds: sync and other programs write to the
+    /// database without telling it. A push alone makes no difference.
+    pub(crate) fn outdated(&self, rows: &[RawRow]) -> Vec<String> {
+        let held = |row: &RawRow| {
+            let slot = self.slots.get(&row.id).filter(|slot| slot.updated_at == row.updated_at);
+            slot.is_some_and(|slot| slot.state == slot_from_row(&self.key, row).state)
+        };
+        rows.iter().filter(|row| !held(row)).map(|row| row.id.clone()).collect()
     }
 
     /// Registers the callback run after every local write (`None` removes it).
@@ -890,6 +921,9 @@ impl UnlockedVault {
 
     /// Rows this build cannot interpret or trust are never overwritten.
     fn writable_previous(&self, id: &str) -> Result<Option<(i64, i64)>, VaultError> {
+        if id == ACCOUNT_SECRET_ID {
+            return Err(VaultError::AccountItem);
+        }
         match self.slots.get(id) {
             None => Ok(None),
             Some(slot) => match slot.state {
@@ -928,6 +962,7 @@ impl UnlockedVault {
             dirty: true,
         };
         self.store.put_row(&row)?;
+        self.version = next_version();
         self.changed();
         Ok((rev, updated_at))
     }
@@ -970,6 +1005,55 @@ impl UnlockedVault {
             },
         );
         Ok(())
+    }
+
+    /// Deletes `deletes` and writes `puts` as one change: all of it is stored, or nothing is. The change listener runs
+    /// once, after the commit. Refused as a whole when one of the rows is unreadable, or a deleted item is not live.
+    pub fn apply_batch(&mut self, deletes: &[String], puts: Vec<Item>) -> Result<(), VaultError> {
+        self.write_batch(deletes, puts, |vault, rows| Ok(vault.store.put_rows(rows)?))
+    }
+
+    /// [`UnlockedVault::apply_batch`] with `store` writing the rows.
+    pub(crate) fn write_batch<E: From<VaultError>>(
+        &mut self,
+        deletes: &[String],
+        puts: Vec<Item>,
+        store: impl FnOnce(&UnlockedVault, &[RawRow]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut rows = Vec::with_capacity(deletes.len() + puts.len());
+        for id in deletes {
+            let kind = self.get(id)?.ok_or_else(|| VaultError::NotFound(id.clone()))?.data.kind();
+            rows.push(self.batch_row(id, kind, &[], true)?);
+        }
+        for item in &puts {
+            if !valid_label(&item.id) {
+                return Err(VaultError::InvalidId.into());
+            }
+            rows.push(self.batch_row(&item.id, item.data.kind(), &item.data.encode()?, false)?);
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        store(self, &rows)?;
+        self.version = next_version();
+        let states = deletes.iter().map(|_| SlotState::Tombstone).chain(puts.into_iter().map(SlotState::Live));
+        for (row, state) in rows.into_iter().zip(states) {
+            self.slots.insert(row.id, Slot { rev: row.rev, updated_at: row.updated_at, state });
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// The row `write_row` would store, sealed but not written.
+    fn batch_row(&self, id: &str, kind: &str, plaintext: &[u8], deleted: bool) -> Result<RawRow, VaultError> {
+        let previous = self.writable_previous(id)?;
+        let updated_at = next_updated_at((self.now_ms)(), previous.map(|(_, at)| at));
+        let rev = match self.store.row(id)? {
+            Some(stored) => stored.rev,
+            None => previous.map_or(0, |(rev, _)| rev),
+        };
+        let ciphertext = seal(&self.key, plaintext, &item_aad(id, kind, deleted, updated_at))?;
+        Ok(RawRow { id: id.to_owned(), kind: kind.to_owned(), rev, ciphertext, deleted, updated_at, dirty: true })
     }
 
     fn group_data(&self, id: &str) -> Result<&Group, VaultError> {
@@ -1090,11 +1174,15 @@ impl UnlockedVault {
     }
 
     /// Re-wraps the vault key under a new password (new salt, same KDF params). Item rows are
-    /// untouched; only the vault row changes and is marked dirty.
+    /// untouched; only the vault row changes and is marked dirty. Refused while an account setup is unfinished: the
+    /// server may already hold the vault under the old password, and finishing the setup needs that one.
     pub fn change_password(&mut self, old: &str, new: &str) -> Result<(), VaultError> {
         let row = self.store.vault_row()?.ok_or(VaultError::NoVault)?;
         let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
         if params.kdf_version != KDF_PASSWORD_ONLY {
+            return Err(VaultError::AccountVault);
+        }
+        if !matches!(self.pending_account(), Ok(None)) {
             return Err(VaultError::AccountVault);
         }
         let old_kek = derive_kek(old, &row.salt, &params)?;

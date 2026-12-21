@@ -108,6 +108,8 @@ uuid = { version = "1", features = ["v4"] }
 hmac = "0.13"
 sha1 = "0.11"
 sha2 = "0.11"
+# Compression of backup files.
+flate2 = "1"
 hkdf = "0.13"
 unicode-normalization = "0.1"
 # Accounts mode: bounded cache of open tenant databases.
