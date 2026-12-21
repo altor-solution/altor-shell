@@ -1105,6 +1105,9 @@ fn run_setup(ui: &App, cfg: SyncConfig, password: Zeroizing<String>, remember: b
     let saved = cfg.clone();
     let weak = ui.as_weak();
     let job = async move {
+        // The folder exists and an unfinished replace is settled before the database is swapped out.
+        let prepared = db.clone();
+        tokio::task::spawn_blocking(move || backup_ui::prepare_vault_swap(&prepared)).await.map_err(|e| e.to_string())??;
         sync::bootstrap_replacing(&cfg, &password, &db).await.map_err(|e| setup_error(&e))?;
         // Key derivation is slow: kept off the runtime's workers, which also carry the SSH connections.
         tokio::task::spawn_blocking(move || {
@@ -1177,9 +1180,15 @@ pub(crate) fn open_restored(
 ) {
     let Some(gate) = gate() else { return done(ui, Err("The vault is not ready.".to_owned())) };
     let Some(db) = gate.db.clone() else { return done(ui, Err("No home directory: the vault cannot be stored.".to_owned())) };
+    let v = ui.global::<VaultUi>();
+    if v.get_busy() {
+        return done(ui, Err("Another step is still running. Wait for it to finish, then try again.".to_owned()));
+    }
+    v.set_busy(true);
     // The file is renamed: every handle on it is closed first (Windows refuses otherwise), the engine's included.
     stop_engine(&gate, true);
-    wait_stopped(&gate);
+    // The engine lets go of its handle within its final push; the worker waits for that, not the window.
+    let stopping = gate.sync.borrow_mut().stopping.take();
     drop(gate.vault.borrow_mut().take());
     drop(gate.store.borrow_mut().take());
 
@@ -1187,6 +1196,9 @@ pub(crate) fn open_restored(
     let job = async move {
         // Key derivation is slow: kept off the runtime's workers, which also carry the SSH connections.
         tokio::task::spawn_blocking(move || {
+            if let Some((stopped, _events, deadline)) = stopping {
+                let _ = stopped.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
             let items = build(&db)?;
             let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
             let (vault, warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;
@@ -1201,6 +1213,7 @@ pub(crate) fn open_restored(
         let done = done.clone();
         move |result: Result<(usize, Store, UnlockedVault, Option<String>), String>| {
             let (Some(ui), Some(gate), Some(done)) = (weak.upgrade(), self::gate(), done.borrow_mut().take()) else { return };
+            ui.global::<VaultUi>().set_busy(false);
             match result {
                 Ok((items, store, vault, warning)) => {
                     *gate.store.borrow_mut() = Some(store);

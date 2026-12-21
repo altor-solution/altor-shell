@@ -661,6 +661,10 @@ export component ModalHost inherits OverlayFrame {
     // init (the focus it takes there included) rather than carrying on in the leaving copy.
     property <bool> rebuild;
     changed live => {
+        if root.live == "" {
+            Ov.modal-busy = false;
+            Ov.modal-closed();
+        }
         if root.live != "" && root.live != root.shown {
             root.shown = root.live;
         } else if root.live != "" {
@@ -688,7 +692,8 @@ export component ModalHost inherits OverlayFrame {
     animate scrim { duration: root.open ? Theme.d-overlay : Theme.d-exit; easing: Ease.css; }
     // Export and restore take the wide card.
     card-w: root.shown == "backup-export" || root.shown == "backup-restore" ? 600px : 480px;
-    dismiss => { Ov.modal = ""; }
+    // A dialog that is working (an export or restore) stays until it has finished.
+    dismiss => { if !Ov.modal-busy { Ov.modal = ""; } }
 }
 
 // Text confirm: title, description, then a footer band under a hairline with the cancel / confirm pair, all set

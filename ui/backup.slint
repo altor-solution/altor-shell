@@ -178,6 +178,7 @@ export component BackupExportDialog inherits FocusScope {
     }
     preferred-height: body.preferred-height;
     min-height: body.min-height;
+    changed busy => { Ov.modal-busy = root.busy; }
     capture-key-pressed(e) => {
         if e.text == Key.Escape && !root.busy {
             Ov.modal = "";
@@ -572,6 +573,7 @@ export component BackupRestoreDialog inherits FocusScope {
     }
     preferred-height: body.preferred-height;
     min-height: body.min-height;
+    changed busy => { Ov.modal-busy = root.busy; }
     capture-key-pressed(e) => {
         if e.text == Key.Escape && !root.busy {
             Ov.modal = "";

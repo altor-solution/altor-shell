@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use altor_shell_core::backup::{self, BackupError, Mode, Payload, Rows};
@@ -125,6 +126,8 @@ pub(crate) struct RestoreDone {
     pub copies: usize,
     pub already: usize,
     pub replaced: bool,
+    /// The file that holds the vault's content from before a replace; `None` when nothing needed saving.
+    pub previous: Option<PathBuf>,
 }
 
 /// How a restore the user asked for ended.
@@ -147,6 +150,9 @@ struct State {
     held: Option<Held>,
     /// Number of the backup opened last.
     last_id: u64,
+    /// Raised when a dialog closes, the vault locks or another file is picked: a result of work started before that
+    /// no longer belongs to anything on screen and is dropped.
+    session: u64,
 }
 
 struct Held {
@@ -272,6 +278,7 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
 /// Shows the Export dialog; `locked`: opened from the lock screen, so it asks for the vault's master password.
 pub(crate) fn open_export(ctx: &Rc<AppCtx>, locked: bool) {
     let Some(ui) = ctx.app.upgrade() else { return };
+    STATE.with(|s| s.borrow_mut().session += 1);
     let b = ui.global::<BackupBridge>();
     b.set_counts(live_counts());
     b.set_export_locked(locked);
@@ -389,7 +396,32 @@ pub(crate) fn drop_held() {
         let mut s = s.borrow_mut();
         s.held = None;
         s.preview_id = None;
+        s.session += 1;
     });
+}
+
+fn session() -> u64 {
+    STATE.with(|s| s.borrow().session)
+}
+
+/// Whether the work started in `session` still has its dialog `modal` on screen.
+fn dialog_open(ui: &App, modal: &str, session: u64) -> bool {
+    self::session() == session && ui.global::<Ov>().get_modal() == modal
+}
+
+/// Holds a backup opened by work that started in `session`: `None` (the items are dropped) when the dialog closed, the
+/// vault locked or another file was picked since. Returns the number it is held under.
+fn hold_opened(session: u64, payload: Payload, seen: Rows) -> Option<u64> {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.session != session {
+            return None;
+        }
+        s.last_id += 1;
+        let id = s.last_id;
+        s.held = Some(Held { id, payload, seen });
+        Some(id)
+    })
 }
 
 /// Whether the open vault names a sync server: a replace then reaches the other devices too.
@@ -422,10 +454,23 @@ fn submit_export(ui: &App, include: &BackupIncludes, password: &str, confirm: &s
         password: (!use_master).then(|| Zeroizing::new(password.to_owned())),
         locked_master: needs_master.then(|| Zeroizing::new(locked_master.to_owned())),
     };
-    export_backup(ui, req, |ui, result| {
+    let session = session();
+    export_backup(ui, req, move |ui, result| {
         let b = ui.global::<BackupBridge>();
-        b.set_export_status(status_of(&result));
-        let Ok(done) = result else { return };
+        let here = dialog_open(ui, "backup-export", session);
+        if here {
+            b.set_export_status(status_of(&result));
+        }
+        let done = match result {
+            Ok(done) => done,
+            Err(e) => {
+                // The dialog is gone (the vault locked meanwhile): the outcome still has to reach the user.
+                if !here {
+                    overlay::toast_error(&e);
+                }
+                return;
+            }
+        };
         let toast = export_toast(&done);
         let last = LastExport { file: done.file, items: done.items, at: SystemTime::now() };
         let noted = vault_ui::store().ok_or_else(|| "the vault database is not available".to_owned()).and_then(|s| save_last_export(&s, &last));
@@ -433,7 +478,9 @@ fn submit_export(ui: &App, include: &BackupIncludes, password: &str, confirm: &s
             overlay::toast_error(&format!("The backup was saved, but the Backup page could not note it: {e}"));
         }
         b.set_last_export(last_export_text().into());
-        overlay::close_modal(ui);
+        if here {
+            overlay::close_modal(ui);
+        }
         overlay::toast(&toast, None);
     });
 }
@@ -482,30 +529,47 @@ fn submit_apply(ui: &App, mode: RestoreMode) {
         return;
     };
     b.set_restore_status(status(true, ""));
-    apply_restore(ui, id, mode, |ui, result| {
+    let session = session();
+    apply_restore(ui, id, mode, move |ui, result| {
         let b = ui.global::<BackupBridge>();
+        let here = dialog_open(ui, "backup-restore", session);
         let done = match result {
             Ok(Applied::Done(done)) => done,
             Ok(Applied::Refreshed { rows, notes }) => {
-                show_review(&b, &rows, &notes);
-                b.set_restore_status(status(false, "The vault changed while you were reviewing. Check the updated list, then restore again."));
+                if here {
+                    show_review(&b, &rows, &notes);
+                    b.set_restore_status(status(false, "The vault changed while you were reviewing. Check the updated list, then restore again."));
+                }
                 return;
             }
             Err(e) => {
-                b.set_restore_status(status(false, &e));
+                // The dialog is gone (the vault locked meanwhile): the outcome still has to reach the user.
+                if here {
+                    b.set_restore_status(status(false, &e));
+                } else {
+                    overlay::toast_error(&e);
+                }
                 return;
             }
         };
-        b.set_restore_status(status(false, ""));
-        overlay::close_modal(ui);
-        let text = if done.replaced {
-            "Vault replaced · previous content kept as altor.db.bak".to_owned()
-        } else {
-            let copies = if done.copies == 1 { "1 copy".to_owned() } else { format!("{} copies", done.copies) };
-            format!("Added {} new items and {copies} · {} were already here", done.added, done.already)
-        };
-        overlay::toast(&text, None);
+        if here {
+            b.set_restore_status(status(false, ""));
+            overlay::close_modal(ui);
+        }
+        overlay::toast(&restore_toast(&done), None);
     });
+}
+
+/// The toast after a restore: what was added, or where the vault's previous content went.
+fn restore_toast(done: &RestoreDone) -> String {
+    if done.replaced {
+        return match &done.previous {
+            Some(file) => format!("Vault replaced · previous content kept as {}", file_name_of(file)),
+            None => "The vault already held exactly this backup · nothing was changed".to_owned(),
+        };
+    }
+    let copies = if done.copies == 1 { "1 copy".to_owned() } else { format!("{} copies", done.copies) };
+    format!("Added {} new items and {copies} · {} were already here", done.added, done.already)
 }
 
 fn now_secs() -> u64 {
@@ -708,7 +772,9 @@ const MAX_SAME_DAY: u32 = 1000;
 /// that is already there is never replaced. `write` fills a temporary file, which is synced and only then given its
 /// final name, so the final name never holds half a backup; a failure leaves nothing behind.
 fn save_unique(dir: &Path, stem: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PathBuf> {
-    let temp = dir.join(format!("{stem}.{}.part", std::process::id()));
+    // Its own name for every call: two exports at once, in this app or in two copies of it, never share a file.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = dir.join(format!("{stem}.{}.{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let written = OpenOptions::new().write(true).create(true).truncate(true).open(&temp).and_then(|mut f| {
         write(&mut f)?;
         f.sync_all()
@@ -900,6 +966,7 @@ pub(crate) fn open_backup(ui: &App, file: PathBuf, password: Zeroizing<String>, 
     let mut info = STATE.with(|s| s.borrow().file.clone()).filter(|f| f.path == file).unwrap_or_else(|| file_info(&file));
     let is_vault = info.is_vault;
     let handle = vault_ui::open_handle();
+    let session = session();
     let job = move || {
         let opened = read_backup(&file, is_vault, &password).map_err(|e| backup_error_text(&e, is_vault))?;
         // Compared on a handle of the vault's own, so the UI thread stays free (the plan can take long with many known
@@ -909,18 +976,20 @@ pub(crate) fn open_backup(ui: &App, file: PathBuf, password: Zeroizing<String>, 
         let reviewed = review_merge(&vault, &opened.payload);
         Ok((opened, reviewed))
     };
-    run_off_loop(ui, job, move |ui, result| {
-        done(ui, result.map(|(opened, reviewed)| {
+    run_off_loop(ui, job, move |ui, result| match result {
+        Ok((opened, reviewed)) => {
             info.meta = backup_meta(&opened, &info.meta);
             let Reviewed { rows, notes, seen } = reviewed;
-            let id = STATE.with(|s| {
-                let mut s = s.borrow_mut();
-                s.last_id += 1;
-                s.held = Some(Held { id: s.last_id, payload: opened.payload, seen });
-                s.last_id
-            });
-            BackupPreview { id, file: info, rows, notes }
-        }))
+            // Dropped when the dialog closed or the vault locked while it was being opened.
+            if let Some(id) = hold_opened(session, opened.payload, seen) {
+                done(ui, Ok(BackupPreview { id, file: info, rows, notes }));
+            }
+        }
+        Err(e) => {
+            if self::session() == session {
+                done(ui, Err(e));
+            }
+        }
     });
 }
 
@@ -946,15 +1015,19 @@ fn restore_into(
     let mut vault = Vault::unlock_with_key(store.clone(), key).map_err(|e| backup_error_text(&BackupError::Vault(e), false))?;
     // The sync engine hears of the change as of any other edit.
     vault.set_change_listener(listener);
-    let done = match mode {
+    let (done, kept) = match mode {
         RestoreMode::Merge => match merge_into(&mut vault, &payload, &seen).map_err(|e| backup_error_text(&e, false))? {
-            Merged::Done(done) => done,
+            Merged::Done(done) => (done, None),
             Merged::Changed(reviewed) => return Ok(Restored::Changed(reviewed)),
         },
-        RestoreMode::Replace => backup::replace_all(&mut vault, payload, previous).map(|replaced| replaced.done).map_err(|e| backup_error_text(&e, false))?,
+        RestoreMode::Replace => {
+            let replaced = backup::replace_all(&mut vault, payload, previous).map_err(|e| backup_error_text(&e, false))?;
+            (replaced.done, replaced.previous)
+        }
     };
     let written = store.dirty_rows().map_err(|e| e.to_string())?.into_iter().map(|r| r.id).collect();
-    Ok(Restored::Done(RestoreDone { added: done.added, copies: done.copies, already: done.already, replaced: mode == RestoreMode::Replace }, written))
+    let replaced = mode == RestoreMode::Replace;
+    Ok(Restored::Done(RestoreDone { added: done.added, copies: done.copies, already: done.already, replaced, previous: kept }, written))
 }
 
 /// The items and review of the opened backup `id`, copied for one restore attempt: the held ones stay, so a restore that
@@ -967,7 +1040,12 @@ fn held_for_apply(id: u64) -> Option<(Payload, Rows)> {
 /// keeps it with the new review, and a failure leaves it as it is.
 fn settle_held(id: u64, result: &Result<Restored, String>) {
     match result {
-        Ok(Restored::Done(..)) => drop_held(),
+        // Without raising the session: the dialog that asked for it is still on screen to be closed.
+        Ok(Restored::Done(..)) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.held = None;
+            s.preview_id = None;
+        }),
         Ok(Restored::Changed(reviewed)) => STATE.with(|s| {
             if let Some(held) = s.borrow_mut().held.as_mut().filter(|h| h.id == id) {
                 held.seen = reviewed.seen;
@@ -1011,6 +1089,40 @@ pub(crate) fn apply_restore(ui: &App, preview_id: u64, mode: RestoreMode, done: 
 /// `BackupError::Busy`: another copy of the app is in the middle of a replace.
 fn settle_pending_replace(store: &Store, db: &Path) -> Result<(), BackupError> {
     backup::finish_replace(store, &sync::backup_path(db))
+}
+
+/// Whether a database error says the file is not a readable database at all.
+fn unreadable_database(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("not a database") || error.contains("malformed")
+}
+
+/// What a swap of the vault file at `db` needs first: its folder (a new machine has none yet), and an unfinished
+/// replace settled. The reason in plain words when it cannot be done.
+pub(crate) fn prepare_vault_swap(db: &Path) -> Result<(), String> {
+    if let Some(dir) = db.parent() {
+        fs::create_dir_all(dir).map_err(|e| io_error_text(&e, "create the vault folder"))?;
+    }
+    settle_before_swap(db)
+}
+
+/// Settles a replace cut short on the vault at `db` before the file is swapped out, with the plain reason when that
+/// cannot be done. A file that is no database at all has nothing to settle: it is only renamed, so it is let through.
+/// Busy (another copy of the app is replacing), locked or any other failure refuses. The handle is closed on return.
+pub(crate) fn settle_before_swap(db: &Path) -> Result<(), String> {
+    if !db.exists() {
+        return Ok(());
+    }
+    let store = match Store::open(db) {
+        Ok(store) => store,
+        Err(e) if unreadable_database(&e.to_string()) => return Ok(()),
+        Err(e) => return Err(format!("Could not open this device's vault: {e}")),
+    };
+    match settle_pending_replace(&store, db) {
+        Err(e) if unreadable_database(&e.to_string()) => Ok(()),
+        Err(e) => Err(backup_error_text(&e, false)),
+        Ok(()) => Ok(()),
+    }
 }
 
 /// How often, and how many times, a replace that another copy of the app is making is looked at again.
@@ -1068,11 +1180,7 @@ fn build_restored(temp: &Path, payload: &Payload, password: &str) -> Result<usiz
 pub(crate) fn restore_into_db(db: &Path, file: &Path, backup_password: &str, master: Option<&str>) -> Result<usize, String> {
     let is_vault = file_info(file).is_vault;
     let opened = read_backup(file, is_vault, backup_password).map_err(|e| backup_error_text(&e, is_vault))?;
-    if db.exists() {
-        // A replace cut short is settled before the vault file and its .bak are moved; the handle closes again at once.
-        let store = Store::open(db).map_err(|e| format!("Could not open this device's vault: {e}"))?;
-        settle_pending_replace(&store, db).map_err(|e| backup_error_text(&e, false))?;
-    }
+    prepare_vault_swap(db)?;
     let temp = sync::bootstrap_path(db);
     sync::remove_stale_bootstrap(db);
     let built = build_restored(&temp, &opened.payload, master.unwrap_or(backup_password));
@@ -1641,6 +1749,98 @@ mod tests {
         save_last_export(&Store::open(&db).unwrap(), &last).unwrap();
         assert_eq!(load_last_export(&Store::open(&db).unwrap()), Some(last));
         assert_eq!(load_last_export(&Store::open(&store::db_path(&TempDir::new("never").0)).unwrap()), None);
+    }
+
+    #[test]
+    fn a_lock_screen_restore_works_on_a_new_machine_where_the_data_folder_does_not_exist_yet() {
+        let device = TempDir::new("first-run");
+        let file = backup_file(&device, &[("a", "web")]);
+        let db = store::db_path(&device.0.join("altor-shell"));
+
+        assert_eq!(restore_into_db(&db, &file, FILE_PW, None), Ok(1));
+        assert_eq!(host_labels(&open_vault(&db, FILE_PW)), ["web"]);
+    }
+
+    #[test]
+    fn a_damaged_vault_file_does_not_stop_the_restore_that_is_needed_because_of_it() {
+        let device = TempDir::new("damaged");
+        let file = backup_file(&device, &[("a", "web")]);
+        let db = store::db_path(&device.0);
+        let damaged = vec![7u8; 8192];
+        fs::write(&db, &damaged).unwrap();
+
+        assert_eq!(restore_into_db(&db, &file, FILE_PW, None), Ok(1));
+
+        assert_eq!(host_labels(&open_vault(&db, FILE_PW)), ["web"]);
+        assert_eq!(fs::read(sync::backup_path(&db)).unwrap(), damaged, "the damaged file is kept, not deleted");
+    }
+
+    #[test]
+    fn a_restore_is_refused_while_another_copy_is_replacing_the_vault_and_changes_nothing() {
+        let device = TempDir::new("pending-busy");
+        let before = TempDir::new("pending-busy-before");
+        let db = make_vault(&device, MASTER, &[("new", "after-replace")]);
+        let before_db = make_vault(&before, "old master password", &[("old", "before-replace")]);
+        let file = backup_file(&device, &[("a", "web")]);
+        let id = "5b0f3c1e-1111-4222-8333-944455556666";
+        let saved = PathBuf::from(format!("{}.{id}", sync::backup_path(&db).display()));
+        fs::copy(&before_db, &saved).unwrap();
+        Store::open(&db).unwrap().set_meta("replace", &format!("replaced {id}")).unwrap();
+        let busy = File::options().write(true).create(true).truncate(false).open(format!("{}.lock", db.display())).unwrap();
+        busy.try_lock().unwrap();
+
+        let refused = restore_into_db(&db, &file, FILE_PW, None).unwrap_err();
+
+        assert!(refused.contains("try again"), "{refused}");
+        assert!(saved.exists() && !sync::backup_path(&db).exists(), "nothing was settled or moved");
+        assert_eq!(host_labels(&open_vault(&db, MASTER)), ["after-replace"]);
+    }
+
+    #[test]
+    fn two_exports_at_once_do_not_write_into_each_others_file() {
+        let out = TempDir::new("parallel");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let slow = std::thread::scope(|scope| {
+            let dir = &out.0;
+            let slow = scope.spawn(move || {
+                save_unique(dir, "altor-backup-2026-12-10", |f| {
+                    f.write_all(b"first-half|")?;
+                    started_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    f.write_all(b"second-half")
+                })
+            });
+            started_rx.recv().unwrap();
+            let quick = save_unique(&out.0, "altor-backup-2026-12-10", |f| f.write_all(b"the other export"));
+            go_tx.send(()).unwrap();
+            (slow.join().unwrap(), quick)
+        });
+        let (slow, quick) = (slow.0.unwrap(), slow.1.unwrap());
+
+        assert_eq!(fs::read(slow).unwrap(), b"first-half|second-half");
+        assert_eq!(fs::read(quick).unwrap(), b"the other export");
+    }
+
+    #[test]
+    fn a_backup_that_finished_opening_after_the_dialog_closed_is_not_held() {
+        let payload = || Payload::default();
+        let open_at = session();
+        // The dialog is closed (or the vault locked) while the backup is being decrypted.
+        drop_held();
+        assert_eq!(hold_opened(open_at, payload(), Rows::default()), None);
+        assert!(STATE.with(|s| s.borrow().held.is_none()), "the decrypted items did not land anywhere");
+
+        assert!(hold_opened(session(), payload(), Rows::default()).is_some(), "an open dialog still gets its backup");
+    }
+
+    #[test]
+    fn the_restore_toast_names_the_file_the_previous_content_went_to_and_says_nothing_when_there_is_none() {
+        let done = |previous| RestoreDone { added: 0, copies: 0, already: 0, replaced: true, previous };
+        let moved = restore_toast(&done(Some(PathBuf::from("data").join("altor.db.bak.7b3c"))));
+        assert!(moved.contains("altor.db.bak.7b3c"), "{moved}");
+        let unchanged = restore_toast(&done(None));
+        assert!(!unchanged.contains(".bak") && !unchanged.contains("kept"), "{unchanged}");
     }
 
     #[test]

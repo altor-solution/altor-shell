@@ -176,6 +176,10 @@ export global Ov {
     in property <string> modal-cancel;
     in property <bool> modal-danger;
     callback modal-accept();
+    // The dialog shown is working and cannot be dismissed (clicking outside it) until that ends.
+    in-out property <bool> modal-busy;
+    // The modal went away, whichever way: what the confirm kept for its Accept is dropped.
+    callback modal-closed();
 
     // Toasts
     in property <[ToastRow]> toasts;
