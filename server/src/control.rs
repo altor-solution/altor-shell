@@ -1213,16 +1213,30 @@ impl Control {
 
     /// Operator override for a lost authenticator: turns TOTP off for `login` (normalised).
     pub fn totp_off(&self, login: &str) -> Result<(), ControlError> {
+        if self.clear_totp("login", login)? {
+            Ok(())
+        } else {
+            Err(ControlError::UnknownLogin(login.to_owned()))
+        }
+    }
+
+    /// Admin override for a lost authenticator: turns TOTP (and a pending enrolment) off for
+    /// account `account_id`. `false` for an unknown id; already off is not an error.
+    pub fn totp_off_by_id(&self, account_id: &str) -> Result<bool, ControlError> {
+        self.clear_totp("id", account_id)
+    }
+
+    /// The one UPDATE behind both overrides; `column` is a literal chosen by the callers above.
+    fn clear_totp(&self, column: &'static str, value: &str) -> Result<bool, ControlError> {
         let now = self.now();
         let updated = self.lock().execute(
-            "UPDATE accounts SET totp_secret = NULL, totp_pending = NULL, totp_last_step = NULL, updated_at = ?1
-             WHERE login = ?2",
-            params![now, login],
+            &format!(
+                "UPDATE accounts SET totp_secret = NULL, totp_pending = NULL, totp_last_step = NULL, updated_at = ?1
+                 WHERE {column} = ?2"
+            ),
+            params![now, value],
         )?;
-        if updated == 0 {
-            return Err(ControlError::UnknownLogin(login.to_owned()));
-        }
-        Ok(())
+        Ok(updated > 0)
     }
 
     /// Replaces every setup code of a `pending_setup` account with one new code, so a lost or

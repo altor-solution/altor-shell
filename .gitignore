@@ -4,3 +4,9 @@ plans/
 /target
 /THIRD-PARTY-NOTICES.html
 docs/mockups/
+# Code-signing material, see docs/macos-signing.md
+*.p12
+*.p8
+*.cer
+*.certSigningRequest
+developer-id.*

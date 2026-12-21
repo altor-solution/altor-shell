@@ -15,7 +15,7 @@ use altor_shell_core::settings::{self, AppTheme, Settings};
 use altor_shell_core::store::{RawRow, Store, db_path};
 use altor_shell_core::sync::{SyncClient, SyncConfig, backup_path, bootstrap};
 use altor_shell_core::vault::{
-    AuthMethod, Forward, ForwardKind, Group, Host, Item, ItemData, KdfParams, Key, KnownHost, KnownHostSource,
+    ACCOUNT_SECRET_ID, AccountSecret, AuthMethod, Forward, ForwardKind, Group, Host, Item, ItemData, KdfParams, Key, KnownHost, KnownHostSource,
     UnlockedVault, Vault, VaultError,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -377,6 +377,33 @@ fn a_backup_never_carries_the_sync_server_or_its_token() {
         assert!(!text.contains(secret), "{secret}");
     }
     assert_eq!(opened.appearance, Some(Settings { sync: None, ..settings }));
+}
+
+#[test]
+fn the_account_of_a_vault_stays_out_of_backups_and_survives_a_replace() {
+    let account = ItemData::AccountSecret(AccountSecret {
+        server_url: "https://account.private.example".into(),
+        login: "alex@private.example".into(),
+        secret_key: Zeroizing::new("A1-SECRET-KEY-TEXT".into()),
+        sk_id: "sk-id-private".into(),
+        pending_secret_key: None,
+        kit_saved: true,
+    });
+    let mut from = Device::new(&full());
+    from.vault.put(Item { id: ACCOUNT_SECRET_ID.into(), data: account.clone() }).unwrap();
+
+    let (payload, skipped) = backup::collect(&from.vault, ALL);
+    assert_eq!(skipped, 0, "the account is not something the user has to be told about");
+    let text = serde_json::to_string(&payload).unwrap();
+    for secret in ["account.private.example", "alex@private.example", "A1-SECRET-KEY-TEXT", "sk-id-private"] {
+        assert!(!text.contains(secret), "{secret}");
+    }
+
+    let other = Device::new(&[host("h-1", "one", None, None)]).payload();
+    let previous = from.dir.path().join("previous.db");
+    backup::replace_all(&mut from.vault, other, &previous).unwrap();
+    assert_eq!(backup::collect(&from.vault, ALL).0.len(), 1);
+    assert_eq!(from.data(ACCOUNT_SECRET_ID), Some(account));
 }
 
 #[test]

@@ -61,6 +61,8 @@ jobs:
     needs: version
     # arm64 runner; the x86_64 half is cross-compiled and the two binaries are merged with lipo.
     runs-on: macos-15
+    # Only tag builds enter the protected environment that holds the Apple secrets; dry runs stay unsigned.
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'release' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (2026-11-15)
@@ -79,7 +81,111 @@ jobs:
             target/aarch64-apple-darwin/release/altor-shell \
             target/x86_64-apple-darwin/release/altor-shell
           lipo -info target/universal-apple-darwin/release/altor-shell
-      - run: cargo packager --release --target universal-apple-darwin --formats app,dmg
+      # Setup of the secrets: docs/macos-signing.md. An absent secret must stop the release here, because
+      # cargo-packager only warns and skips notarization when its credentials are missing.
+      - name: Check signing secrets and write the notarization key
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8_B64: ${{ secrets.APPLE_API_KEY_P8_B64 }}
+        run: |
+          missing=0
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+            APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8_B64; do
+            if [ -z "${!name}" ]; then
+              echo "::error::secret $name is not set in the 'release' environment"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          umask 077
+          printf '%s' "$APPLE_API_KEY_P8_B64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+          if ! grep -q "BEGIN PRIVATE KEY" "$RUNNER_TEMP/AuthKey.p8"; then
+            echo "::error::APPLE_API_KEY_P8_B64 is not a base64-encoded .p8 key"
+            exit 1
+          fi
+      # cargo-packager reads the identity from its config only. The committed Cargo.toml has none, so it is
+      # added to this runner's copy.
+      - name: Insert the signing identity into Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          # A quote, backslash or line break would break out of the TOML string.
+          case "$APPLE_SIGNING_IDENTITY" in
+            *[\"\\]* | *$'\n'* | *$'\r'*) valid=0 ;;
+            "Developer ID Application: "*")") valid=1 ;;
+            *) valid=0 ;;
+          esac
+          if [ "$valid" -ne 1 ]; then
+            echo "::error::APPLE_SIGNING_IDENTITY must look like: Developer ID Application: NAME (TEAMID)"
+            exit 1
+          fi
+          if ! awk '
+            { print }
+            $0 == "[package.metadata.packager.macos]" {
+              print "signing-identity = \"" ENVIRON["APPLE_SIGNING_IDENTITY"] "\""
+              found = 1
+            }
+            END { exit !found }
+          ' Cargo.toml > "$RUNNER_TEMP/Cargo.toml"; then
+            echo "::error::[package.metadata.packager.macos] not found in Cargo.toml"
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/Cargo.toml" Cargo.toml
+      - name: Package (unsigned dry run)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: cargo packager --release --target universal-apple-darwin --formats app,dmg
+      # Signs the .app and .dmg from a temporary keychain of its own; notarizes and staples only the .app.
+      - name: Package (signed)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+        run: cargo packager --release --target universal-apple-darwin --formats app,dmg
+      - name: Notarize and staple the .dmg
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
+        run: |
+          dmg=$(echo target/universal-apple-darwin/release/*.dmg)
+          result="$RUNNER_TEMP/notarization.json"
+          auth=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          # A rejected submission can still exit 0, so the reported status decides.
+          xcrun notarytool submit "$dmg" "${auth[@]}" --wait --output-format json > "$result" || true
+          cat "$result"
+          status=$(jq -r '.status // empty' "$result" || true)
+          if [ "$status" != "Accepted" ]; then
+            id=$(jq -r '.id // empty' "$result" || true)
+            [ -z "$id" ] || xcrun notarytool log "$id" "${auth[@]}" || true
+            echo "::error::notarization of the .dmg was not accepted"
+            exit 1
+          fi
+          xcrun stapler staple "$dmg"
+      - name: Verify signature, notarization and staple
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          dmg=$(echo target/universal-apple-darwin/release/*.dmg)
+          app=target/universal-apple-darwin/release/altor-shell.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          xcrun stapler validate "$dmg"
+          # With Gatekeeper switched off, spctl accepts anything, so the reported source decides.
+          assessment=$(spctl -a -vvv -t install "$dmg" 2>&1) || { echo "$assessment"; exit 1; }
+          echo "$assessment"
+          grep -q "source=Notarized Developer ID" <<< "$assessment"
+      - name: Delete the notarization key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
       - run: |
           mkdir dist
           cp target/universal-apple-darwin/release/*.dmg dist/

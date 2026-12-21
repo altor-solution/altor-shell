@@ -18,7 +18,6 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use rusqlite::ErrorCode;
 use serde::{Deserialize, Serialize};
-use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 use crate::keys::fingerprint_of_line;
@@ -27,7 +26,7 @@ use crate::settings::{self, Settings, VAULT_ITEM_ID};
 use crate::store::{Store, StoreError, db_path};
 use crate::vault::{
     Forward, Group, Host, Item, ItemData, KEY_LEN, KIND_GROUP, KIND_HOST, KIND_KEY, KdfParams, Key, KnownHost, NONCE_LEN,
-    SALT_LEN, TAG_LEN, UnlockedVault, Vault, VaultError, derive_kek, random_bytes,
+    SALT_LEN, TAG_LEN, UnlockedVault, Vault, VaultError, derive_kek, normalize_password_v2, random_bytes,
 };
 
 const MAGIC: &[u8; 8] = b"ALTORBAK";
@@ -166,7 +165,7 @@ pub fn collect(vault: &UnlockedVault, include: Includes) -> (Payload, usize) {
             ItemData::Key(k) => push(include.keys, &mut payload.keys, id, k),
             ItemData::KnownHost(k) => push(include.known_hosts, &mut payload.known_hosts, id, k),
             ItemData::Forward(f) => push(include.forwards, &mut payload.forwards, id, f),
-            ItemData::Settings(_) => {}
+            ItemData::Settings(_) | ItemData::AccountSecret(_) => {}
         }
     }
     if include.appearance {
@@ -189,16 +188,6 @@ pub struct Header {
     kdf: KdfParams,
     salt: Vec<u8>,
     nonce: [u8; NONCE_LEN],
-}
-
-/// The password in the form keys are derived from: the same text typed on macOS (decomposed accents) and on Windows
-/// (composed) gives the same key. The caller trims.
-fn decomposed(password: &str) -> Zeroizing<String> {
-    // Sized up front: growing would leave a copy behind that is never wiped.
-    let len = password.nfkd().map(char::len_utf8).sum();
-    let mut out = Zeroizing::new(String::with_capacity(len));
-    out.extend(password.nfkd());
-    out
 }
 
 /// Encrypts `payload` under `password`; `now` (Unix milliseconds) is the date the file shows. Fails with
@@ -228,7 +217,7 @@ pub fn write(payload: &Payload, password: &str, now: i64) -> Result<Vec<u8>, Bac
     out.extend_from_slice(&header_len.to_be_bytes());
     out.extend_from_slice(&header_json);
 
-    let key = derive_kek(decomposed(password).trim(), &header.salt, &header.kdf)?;
+    let key = derive_kek(&normalize_password_v2(password), &header.salt, &header.kdf)?;
     let body = cipher(&key)
         .encrypt(&XNonce::from(header.nonce), Sealed { msg: &packed, aad: &out })
         .map_err(|_| VaultError::Crypto)?;
@@ -273,7 +262,7 @@ pub fn open(file: &[u8], password: &str) -> Result<Payload, BackupError> {
     if body.len() < TAG_LEN {
         return Err(BackupError::Damaged);
     }
-    let key = derive_kek(decomposed(password).trim(), &header.salt, &header.kdf).map_err(|_| BackupError::Damaged)?;
+    let key = derive_kek(&normalize_password_v2(password), &header.salt, &header.kdf).map_err(|_| BackupError::Damaged)?;
     let packed = cipher(&key)
         .decrypt(&XNonce::from(header.nonce), Sealed { msg: body, aad })
         .map(Zeroizing::new)

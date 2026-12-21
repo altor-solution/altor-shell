@@ -44,6 +44,11 @@ icons = ["assets/icons/app-icon.png", "assets/icons/app-icon.ico", "assets/icons
 before-packaging-command = "cargo about generate about.hbs -o THIRD-PARTY-NOTICES.html"
 resources = ["THIRD-PARTY-NOTICES.html"]
 
+# Code signing is added by the release workflow in tag builds only (docs/macos-signing.md): with an identity
+# committed here, every dry run and local `cargo packager` without the certificate would fail.
+[package.metadata.packager.macos]
+minimum-system-version = "12.0"
+
 [workspace]
 members = [".", "core", "proto", "server"]
 resolver = "3"
@@ -103,8 +108,9 @@ uuid = { version = "1", features = ["v4"] }
 hmac = "0.13"
 sha1 = "0.11"
 sha2 = "0.11"
-# Backup files: compression, and one form for a password however the keyboard composed it.
+# Compression of backup files.
 flate2 = "1"
+hkdf = "0.13"
 unicode-normalization = "0.1"
 # Accounts mode: bounded cache of open tenant databases.
 moka = { version = "0.12", features = ["sync"] }

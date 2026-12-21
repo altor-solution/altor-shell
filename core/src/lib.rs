@@ -5,6 +5,7 @@ pub mod forward;
 pub mod keys;
 pub mod known_hosts;
 pub mod pty;
+pub mod secret_key;
 pub mod settings;
 pub mod sftp;
 pub mod sftp_edit;

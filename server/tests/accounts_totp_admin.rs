@@ -501,6 +501,10 @@ async fn admin_new_code(srv: &Server, id: &str) -> Resp {
     admin_req(srv, Method::POST, &format!("{}/setup-code", account_uri(id))).send(&srv.admin).await
 }
 
+async fn admin_totp_off(srv: &Server, id: &str) -> Resp {
+    admin_req(srv, Method::DELETE, &format!("{}/totp", account_uri(id))).send(&srv.admin).await
+}
+
 // ---- files ----
 
 fn tenant_file(srv: &Server, id: &str) -> PathBuf {
@@ -1361,4 +1365,69 @@ async fn the_admin_rate_limit_counts_an_ipv6_client_rotating_through_its_slash_6
     }
     assert!(refused > 0, "every new address in one /64 got a fresh admin budget");
     assert_eq!(get(in_64(2, 1)).send(&srv.admin).await.status, StatusCode::NOT_FOUND, "another /64 was limited");
+}
+
+// ---- admin turns TOTP off ----
+
+#[tokio::test]
+async fn an_admin_turning_totp_off_lets_the_user_sign_in_with_password_and_secret_key_alone() {
+    let (clock, now) = test_clock!();
+    let srv = server(now);
+    let alice = registered(&srv, "alice", 1).await;
+    let totp = enable_totp(&srv, clock, &alice).await;
+    assert_eq!(login(&srv.app, "alice", &alice.key).await.error(), "totp_required", "precondition");
+
+    let off = admin_totp_off(&srv, &alice.id).await;
+    assert_eq!(off.status, StatusCode::NO_CONTENT, "{}", off.text());
+
+    let signed_in = login(&srv.app, "alice", &alice.key).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "a code is still required: {}", signed_in.text());
+    assert_eq!(get_vault(&srv.app, &token_of(&signed_in)).await.status, StatusCode::OK);
+    // The old authenticator's seed is gone: it can be enrolled afresh.
+    let again = totp_enroll(&srv.app, &alice.token, &alice.key).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_ne!(again.json()["secret"].as_str().unwrap(), totp.base32, "the old seed was kept");
+
+    // Turning it off when it is already off, or while an enrolment is only pending, is fine.
+    assert_eq!(admin_totp_off(&srv, &alice.id).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(login(&srv.app, "alice", &alice.key).await.status, StatusCode::OK, "a pending enrolment survived");
+}
+
+#[tokio::test]
+async fn turning_totp_off_needs_the_admin_token_and_a_session_token_cannot_do_it() {
+    let (clock, now) = test_clock!();
+    let srv = server(now);
+    let alice = registered(&srv, "alice", 1).await;
+    enable_totp(&srv, clock, &alice).await;
+    let uri = format!("{}/totp", account_uri(&alice.id));
+
+    let missing = req(Method::DELETE, &uri).send(&srv.admin).await;
+    let wrong = req(Method::DELETE, &uri).bearer(&format!("{}x", srv.admin_token)).send(&srv.admin).await;
+    let session = req(Method::DELETE, &uri).bearer(&alice.token).send(&srv.admin).await;
+    for (label, resp) in [("no token", &missing), ("wrong token", &wrong), ("session token", &session)] {
+        assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "{label}: {}", resp.text());
+    }
+    let public = req(Method::DELETE, &uri).bearer(&srv.admin_token).send(&srv.app).await;
+    assert_eq!(public.status, StatusCode::NOT_FOUND, "reachable on the public listener");
+
+    assert_eq!(login(&srv.app, "alice", &alice.key).await.error(), "totp_required", "a refused call turned TOTP off");
+}
+
+#[tokio::test]
+async fn turning_totp_off_touches_one_account_and_an_unknown_id_is_not_found() {
+    let (clock, now) = test_clock!();
+    let srv = server(now);
+    let alice = registered(&srv, "alice", 1).await;
+    let bob = registered(&srv, "bob", 2).await;
+    enable_totp(&srv, clock, &alice).await;
+    enable_totp(&srv, clock, &bob).await;
+
+    assert_eq!(admin_totp_off(&srv, &alice.id).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(login(&srv.app, "alice", &alice.key).await.status, StatusCode::OK);
+    assert_eq!(login(&srv.app, "bob", &bob.key).await.error(), "totp_required", "another account lost its second factor");
+
+    let unknown = admin_totp_off(&srv, "zzzzzzzzzzzzzzzz").await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.error(), "not_found");
+    assert_eq!(login(&srv.app, "bob", &bob.key).await.error(), "totp_required");
 }
