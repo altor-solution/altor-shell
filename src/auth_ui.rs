@@ -6,7 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ const AUTH_FOCUS_AFTER: Duration = Duration::from_millis(460);
 const PROBE_DEBOUNCE: Duration = Duration::from_millis(650);
 /// How long the lock screen's leave plays once the vault opened, before the screen is removed.
 const AUTH_LEAVE: Duration = Duration::from_millis(450);
+/// What restoring a backup over this device's vault does, said before it happens.
+const RESTORE_REPLACE_WARNING: &str = "The vault on this device is replaced by the backup. It is kept as a backup file next to it (altor.db.bak).";
 
 /// What the lock screen knows about the vault on this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +60,6 @@ pub(crate) enum CloudNext {
     SignedIn,
 }
 
-#[allow(dead_code, reason = "read once restoring into a new vault is built")]
 pub(crate) struct LocalRestore {
     pub file: PathBuf,
     pub backup_password: Zeroizing<String>,
@@ -318,19 +319,39 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
                 b.set_restore_status(status(false, "Choose a backup file."));
                 return;
             };
-            b.set_restore_status(status(true, ""));
             let req = LocalRestore {
                 file,
                 backup_password: Zeroizing::new(backup_password.to_string()),
                 master: (!same).then(|| Zeroizing::new(master.to_string())),
                 remember,
             };
-            restore_into_new_vault(&ui, req, |ui, result| {
-                ui.global::<AuthBridge>().set_restore_status(status_of(&result));
-                if let Ok(items) = result {
-                    overlay::toast(&format!("Restored {items} items from the backup"), None);
-                }
-            });
+            if req.backup_password.is_empty() {
+                b.set_restore_status(status(false, "Enter the backup password."));
+                return;
+            }
+            let new_password = req.master.as_ref().unwrap_or(&req.backup_password);
+            if let Err(why) = vault_ui::check_new_password(new_password, new_password) {
+                b.set_restore_status(status(false, why));
+                return;
+            }
+            let pending = RefCell::new(Some(req));
+            let weak = ui.as_weak();
+            let start = move || {
+                let (Some(ui), Some(req)) = (weak.upgrade(), pending.borrow_mut().take()) else { return };
+                ui.global::<AuthBridge>().set_restore_status(status(true, ""));
+                restore_into_new_vault(&ui, req, |ui, result| {
+                    ui.global::<AuthBridge>().set_restore_status(status_of(&result));
+                    if let Ok(items) = result {
+                        overlay::toast(&format!("Restored {items} items from the backup"), None);
+                    }
+                });
+            };
+            // Over a vault, the restore sets it aside: asked first.
+            if ui.global::<VaultUi>().get_creating() {
+                start();
+            } else {
+                overlay::show_confirm(&ui, "Replace this device's vault?", RESTORE_REPLACE_WARNING, "Replace vault", "Cancel", true, start);
+            }
         }
     });
     b.on_export_first({
@@ -523,19 +544,13 @@ fn probe_server_with(preview: bool, url: &str) -> Probe {
     }
 }
 
-/// Restores a backup file into a new vault on this device; `Ok` carries the number of items restored.
+/// Restores a backup file into a new vault on this device, then opens it; `Ok` carries the number of items
+/// restored. A vault already here is kept as `altor.db.bak`; a wrong password or a damaged file changes nothing.
 pub(crate) fn restore_into_new_vault(ui: &App, req: LocalRestore, done: impl FnOnce(&App, Result<usize, String>) + 'static) {
-    finish(ui, PREVIEW, Duration::from_millis(1000), restore_into_new_vault_with(PREVIEW, &req), done);
-}
-
-fn restore_into_new_vault_with(preview: bool, req: &LocalRestore) -> Result<usize, String> {
-    if !preview {
-        return not_built();
-    }
-    if req.backup_password.as_str() == "wrong" {
-        return Err("Wrong backup password.".to_owned());
-    }
-    Err("Restoring a backup is not built yet (preview).".to_owned())
+    let LocalRestore { file, backup_password, master, remember } = req;
+    let vault_password = master.clone().unwrap_or_else(|| backup_password.clone());
+    let build = move |db: &Path| backup_ui::restore_into_db(db, &file, &backup_password, master.as_ref().map(|m| m.as_str()));
+    vault_ui::open_restored(ui, vault_password, remember, build, done);
 }
 
 /// Reads an add-device link (copied on a signed-in device) from the clipboard text.
@@ -683,17 +698,10 @@ mod tests {
             server: "https://api-shell.altor.dev".to_owned(),
             remember: false,
         };
-        let restore = LocalRestore {
-            file: PathBuf::from("altor-backup.altorbackup"),
-            backup_password: Zeroizing::new("correct horse".to_owned()),
-            master: None,
-            remember: false,
-        };
         assert_eq!(cloud_sign_in_with(false, &sign_in).unwrap_err(), NOT_BUILT);
         assert_eq!(cloud_verify_totp_with(false, "tu@altor.dev", "123456").unwrap_err(), NOT_BUILT);
         assert_eq!(cloud_unlock_with(false, "correct horse", false).unwrap_err(), NOT_BUILT);
         assert_eq!(create_local_over_existing_with(false).unwrap_err(), NOT_BUILT);
-        assert_eq!(restore_into_new_vault_with(false, &restore).unwrap_err(), NOT_BUILT);
         assert_eq!(probe_server_with(false, "https://sync.example.net"), Probe::Unreachable(NOT_BUILT.to_owned()));
         assert_eq!(read_add_device_link_with(false, "anything"), None);
     }

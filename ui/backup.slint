@@ -34,6 +34,8 @@ export global BackupBridge {
     in property <BackupFile> restore-file;
     in property <[BackupKindRow]> restore-rows;
     in-out property <RestoreMode> restore-mode: RestoreMode.merge;
+    // The vault names a sync server: a replace reaches the other devices too.
+    in property <bool> restore-synced;
     // A file is dragged over the window while the Restore dialog waits for one: the drop zone lights up.
     in property <bool> drop-over;
 
@@ -48,6 +50,8 @@ export global BackupBridge {
     // password of the picked file
     callback restore-open(string);
     callback restore-apply(RestoreMode);
+    // The Restore dialog closed: the opened backup's items are dropped.
+    callback restore-closed();
     callback refresh-old-vaults();
     callback delete-old-vault(string);
     // How strong a typed password looks, 0 (empty) to 4: the strength meter's lit cells.
@@ -242,6 +246,22 @@ export component BackupExportDialog inherits FocusScope {
                     alignment: start;
                     Sw { on <=> root.same; enabled: !root.busy; }
                     Text { text: "Use my master password"; color: Theme.text-secondary; font-size: Theme.font-md; vertical-alignment: center; }
+                }
+                // An open vault is asked for its master password when the backup uses it (the lock screen's field is above).
+                Collapse {
+                    open: root.same && !root.locked;
+                    VerticalLayout {
+                        padding-top: 2px;
+                        Field {
+                            password: true;
+                            text <=> root.master-password;
+                            revealable: true;
+                            placeholder: "Master password of the current vault";
+                            enabled: !root.busy;
+                            edited => { BackupBridge.export-status = { busy: false, error: "" }; }
+                            accepted => { root.submit(); }
+                        }
+                    }
                 }
                 Collapse {
                     open: !root.same;
@@ -501,6 +521,11 @@ export component BackupRestoreDialog inherits FocusScope {
     property <BackupFile> file: BackupBridge.restore-file;
     property <bool> merge: BackupBridge.restore-mode == RestoreMode.merge;
     property <string> password;
+    property <string> modal: Ov.modal;
+    // Closing the dialog (any way) drops what the opened backup holds.
+    changed modal => {
+        if root.modal != "backup-restore" { BackupBridge.restore-closed(); }
+    }
     // Totals of the review: items the merge adds (new ones and copies), and items in the file.
     property <int> adding: root.count-of(1);
     property <int> in-file: root.count-of(0);
@@ -677,7 +702,7 @@ export component BackupRestoreDialog inherits FocusScope {
                         height: 82px;
                         title: "Replace this vault";
                         danger: true;
-                        text: "This vault becomes exactly the backup (" + root.in-file + " items). Its current content is kept as altor.db.bak. Synced devices get the change too.";
+                        text: "This vault becomes exactly the backup (" + root.in-file + " items). Its current content is kept as altor.db.bak." + (BackupBridge.restore-synced ? " Synced devices get the change too." : "");
                         checked: !root.merge;
                         picked => { BackupBridge.restore-mode = RestoreMode.replace; }
                     }

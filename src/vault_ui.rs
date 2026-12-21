@@ -22,11 +22,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use altor_shell_core::settings as core_settings;
 use altor_shell_core::store::{self, Store};
 use altor_shell_core::sync::{self, FINAL_PUSH_TIMEOUT, SyncConfig, SyncEngine, SyncError, SyncEvent, SyncStatus};
-use altor_shell_core::vault::{KEY_LEN, KIND_FORWARD, KIND_HOST, KIND_KEY, KdfParams, UnlockedVault, Vault, VaultError};
+use altor_shell_core::vault::{ChangeListener, KEY_LEN, KIND_FORWARD, KIND_HOST, KIND_KEY, KdfParams, UnlockedVault, Vault, VaultError};
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use zeroize::Zeroizing;
 
-use crate::{App, Nav, Ov, Prefs, Tone, VaultUi, auth_ui, overlay};
+use crate::{App, Nav, Ov, Prefs, Tone, VaultUi, auth_ui, backup_ui, overlay};
 
 /// The open vault, `None` while locked. Shared with the screens that read and write items.
 pub type VaultCell = Rc<RefCell<Option<UnlockedVault>>>;
@@ -226,6 +226,44 @@ pub(crate) fn live_counts() -> Option<BTreeMap<String, usize>> {
     let gate = gate()?;
     let store = gate.store.borrow();
     store.as_ref()?.count_live_by_kind().ok()
+}
+
+/// The vault database's store, open also while the vault is locked; `None` without one.
+pub(crate) fn store() -> Option<Store> {
+    gate()?.store.borrow().clone()
+}
+
+/// The store and key of the open vault, for work on a worker thread that needs a vault handle of its own (the open
+/// one lives on the UI thread); `None` while locked.
+pub(crate) fn open_handle() -> Option<(Store, Zeroizing<[u8; KEY_LEN]>)> {
+    let gate = gate()?;
+    let key = gate.vault.borrow().as_ref().map(UnlockedVault::export_key)?;
+    let store = gate.store.borrow().clone()?;
+    Some((store, key))
+}
+
+/// Runs `f` on the open vault; `None` while locked or while a callback holds the vault.
+pub(crate) fn with_open_vault<R>(f: impl FnOnce(&mut UnlockedVault) -> R) -> Option<R> {
+    let gate = gate()?;
+    let mut vault = gate.vault.try_borrow_mut().ok()?;
+    vault.as_mut().map(f)
+}
+
+/// Tells the sync engine that something changed, for a write made through a vault handle of its own; `None` when
+/// no engine runs.
+pub(crate) fn change_notifier() -> Option<ChangeListener> {
+    gate()?.sync.borrow().engine.as_ref().map(SyncEngine::change_notifier)
+}
+
+/// The open vault re-reads `ids`, written through another handle, and the pages show them: what a sync pull does.
+pub(crate) fn reload_items(ui: &App, ids: &[String]) -> Result<(), String> {
+    let reloaded = with_open_vault(|vault| vault.reload(ids)).ok_or("the vault is locked")?;
+    reloaded.map_err(|e| e.to_string())?;
+    let hooks: Vec<ItemsChanged> = ITEMS_CHANGED.with(|h| h.borrow().clone());
+    for hook in hooks {
+        hook(ui, ids);
+    }
+    Ok(())
 }
 
 fn unlock_error(e: &VaultError) -> String {
@@ -588,6 +626,8 @@ fn lock(ui: &App) {
     }
     // The engine's key copy goes with it, after a last push of what is still waiting.
     stop_engine(&gate, true);
+    // A backup opened for a restore is a decrypted copy of items: it goes with the vault.
+    backup_ui::drop_held();
     // Dropping the vault zeroizes its key and decrypted secrets.
     drop(gate.vault.borrow_mut().take());
     show_sync(ui, &gate);
@@ -1115,6 +1155,72 @@ fn setup_done(ui: &App, gate: &Gate, cfg: SyncConfig, result: Result<(Store, Unl
             v.set_busy(false);
             v.set_error(why.into());
         }
+    }
+}
+
+/// Lock screen → Restore from a backup: closes every handle on this device's vault file, runs `build` (which puts
+/// the restored database at that path, keeping a vault already there as `altor.db.bak`) and opens the result with
+/// `password` as an unlock does. `done` gets the number of items restored, or why nothing changed.
+pub(crate) fn open_restored(
+    ui: &App,
+    password: Zeroizing<String>,
+    remember: bool,
+    build: impl FnOnce(&Path) -> Result<usize, String> + Send + 'static,
+    done: impl FnOnce(&App, Result<usize, String>) + 'static,
+) {
+    let Some(gate) = gate() else { return done(ui, Err("The vault is not ready.".to_owned())) };
+    let Some(db) = gate.db.clone() else { return done(ui, Err("No home directory: the vault cannot be stored.".to_owned())) };
+    // The file is renamed: every handle on it is closed first (Windows refuses otherwise), the engine's included.
+    stop_engine(&gate, true);
+    wait_stopped(&gate);
+    drop(gate.vault.borrow_mut().take());
+    drop(gate.store.borrow_mut().take());
+
+    let keys = gate.keys.clone();
+    let job = async move {
+        // Key derivation is slow: kept off the runtime's workers, which also carry the SSH connections.
+        tokio::task::spawn_blocking(move || {
+            let items = build(&db)?;
+            let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
+            let (vault, warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;
+            Ok::<_, String>((items, store, vault, warning))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    let done = Rc::new(RefCell::new(Some(done)));
+    let weak = ui.as_weak();
+    let report = {
+        let done = done.clone();
+        move |result: Result<(usize, Store, UnlockedVault, Option<String>), String>| {
+            let (Some(ui), Some(gate), Some(done)) = (weak.upgrade(), self::gate(), done.borrow_mut().take()) else { return };
+            match result {
+                Ok((items, store, vault, warning)) => {
+                    *gate.store.borrow_mut() = Some(store);
+                    ui.global::<VaultUi>().set_creating(false);
+                    opened(&ui, &gate, vault);
+                    if let Some(w) = warning {
+                        overlay::toast_error(&w);
+                    }
+                    done(&ui, Ok(items));
+                }
+                Err(why) => {
+                    // The restore left the database as it was, or absent: open whatever is there again.
+                    if let Some(db) = &gate.db
+                        && db.exists()
+                    {
+                        match Store::open(db) {
+                            Ok(store) => *gate.store.borrow_mut() = Some(store),
+                            Err(e) => overlay::toast_error(&format!("Could not open the vault database: {e}")),
+                        }
+                    }
+                    done(&ui, Err(why));
+                }
+            }
+        }
+    };
+    if let Err(e) = run_async(job, report.clone()) {
+        report(Err(e));
     }
 }
 
