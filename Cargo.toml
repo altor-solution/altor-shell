@@ -103,6 +103,9 @@ uuid = { version = "1", features = ["v4"] }
 hmac = "0.13"
 sha1 = "0.11"
 sha2 = "0.11"
+# Backup files: compression, and one form for a password however the keyboard composed it.
+flate2 = "1"
+unicode-normalization = "0.1"
 # Accounts mode: bounded cache of open tenant databases.
 moka = { version = "0.12", features = ["sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }

@@ -160,6 +160,27 @@ fn read_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
     })
 }
 
+fn upsert_item(conn: &Connection, r: &RawRow) -> StoreResult<()> {
+    conn.execute(
+        &format!(
+            "INSERT INTO items ({ITEM_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, rev = excluded.rev, \
+             ciphertext = excluded.ciphertext, deleted = excluded.deleted, \
+             updated_at = excluded.updated_at, dirty = excluded.dirty"
+        ),
+        params![
+            r.id,
+            r.kind,
+            r.rev,
+            r.ciphertext,
+            r.deleted as i64,
+            r.updated_at,
+            r.dirty as i64
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Opens (creating if needed) the database at `path`, applies pragmas and the schema.
     pub fn open(path: &Path) -> StoreResult<Store> {
@@ -279,23 +300,25 @@ impl Store {
 
     /// Inserts or replaces one item row.
     pub fn put_row(&self, r: &RawRow) -> StoreResult<()> {
-        self.conn().execute(
-            &format!(
-                "INSERT INTO items ({ITEM_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-                 ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, rev = excluded.rev, \
-                 ciphertext = excluded.ciphertext, deleted = excluded.deleted, \
-                 updated_at = excluded.updated_at, dirty = excluded.dirty"
-            ),
-            params![
-                r.id,
-                r.kind,
-                r.rev,
-                r.ciphertext,
-                r.deleted as i64,
-                r.updated_at,
-                r.dirty as i64
-            ],
-        )?;
+        upsert_item(&self.conn(), r)
+    }
+
+    /// Inserts or replaces every row in one transaction: a failure on any of them leaves the database as it was.
+    pub fn put_rows(&self, rows: &[RawRow]) -> StoreResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for r in rows {
+            upsert_item(&tx, r)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes a complete copy of the database, as it is now, to `path`, which must not exist yet. Works while the
+    /// database is in use. SQLite does not flush the copy to disk: the caller does.
+    pub fn snapshot_to(&self, path: &Path) -> StoreResult<()> {
+        let name = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
+        self.conn().execute("VACUUM INTO ?1", params![name])?;
         Ok(())
     }
 

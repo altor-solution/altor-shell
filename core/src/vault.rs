@@ -20,9 +20,9 @@ use crate::store::{RawRow, Store, StoreError, VaultRow};
 
 /// Length of the vault key and the KEK.
 pub const KEY_LEN: usize = 32;
-const NONCE_LEN: usize = 24;
-const TAG_LEN: usize = 16;
-const SALT_LEN: usize = 16;
+pub(crate) const NONCE_LEN: usize = 24;
+pub(crate) const TAG_LEN: usize = 16;
+pub(crate) const SALT_LEN: usize = 16;
 
 /// Only accepted KDF algorithm name.
 pub const KDF_ALG: &str = "argon2id";
@@ -202,7 +202,7 @@ impl KdfParams {
     }
 }
 
-fn derive_kek(
+pub(crate) fn derive_kek(
     password: &str,
     salt: &[u8],
     params: &KdfParams,
@@ -220,7 +220,7 @@ fn derive_kek(
 // ---------------------------------------------------------------------------------------------
 // AEAD
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
     let mut buf = [0u8; N];
     getrandom::fill(&mut buf).map_err(VaultError::Random)?;
     Ok(buf)
@@ -528,7 +528,7 @@ enum SlotState {
     Corrupt,
 }
 
-struct Slot {
+pub(crate) struct Slot {
     rev: i64,
     updated_at: i64,
     state: SlotState,
@@ -691,10 +691,10 @@ pub struct DeleteGroupOutcome {
 /// An open vault: the vault key plus every item decrypted in memory. Dropping it zeroizes the
 /// key and secret fields.
 pub struct UnlockedVault {
-    store: Store,
+    pub(crate) store: Store,
     vault_id: String,
     key: Zeroizing<[u8; KEY_LEN]>,
-    slots: BTreeMap<String, Slot>,
+    pub(crate) slots: BTreeMap<String, Slot>,
     now_ms: fn() -> i64,
     on_change: Option<ChangeListener>,
 }
@@ -898,6 +898,44 @@ impl UnlockedVault {
             },
         );
         Ok(())
+    }
+
+    /// Deletes `deletes` and writes `puts` as one change: all of it is stored, or nothing is. The change listener runs
+    /// once, after the commit. Refused as a whole when one of the rows is unreadable, or a deleted item is not live.
+    pub fn apply_batch(&mut self, deletes: &[String], puts: Vec<Item>) -> Result<(), VaultError> {
+        let mut rows = Vec::with_capacity(deletes.len() + puts.len());
+        for id in deletes {
+            let kind = self.get(id)?.ok_or_else(|| VaultError::NotFound(id.clone()))?.data.kind();
+            rows.push(self.batch_row(id, kind, &[], true)?);
+        }
+        for item in &puts {
+            if !valid_label(&item.id) {
+                return Err(VaultError::InvalidId);
+            }
+            rows.push(self.batch_row(&item.id, item.data.kind(), &item.data.encode()?, false)?);
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.store.put_rows(&rows)?;
+        let states = deletes.iter().map(|_| SlotState::Tombstone).chain(puts.into_iter().map(SlotState::Live));
+        for (row, state) in rows.into_iter().zip(states) {
+            self.slots.insert(row.id, Slot { rev: row.rev, updated_at: row.updated_at, state });
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// The row `write_row` would store, sealed but not written.
+    fn batch_row(&self, id: &str, kind: &str, plaintext: &[u8], deleted: bool) -> Result<RawRow, VaultError> {
+        let previous = self.writable_previous(id)?;
+        let updated_at = next_updated_at((self.now_ms)(), previous.map(|(_, at)| at));
+        let rev = match self.store.row(id)? {
+            Some(stored) => stored.rev,
+            None => previous.map_or(0, |(rev, _)| rev),
+        };
+        let ciphertext = seal(&self.key, plaintext, &item_aad(id, kind, deleted, updated_at))?;
+        Ok(RawRow { id: id.to_owned(), kind: kind.to_owned(), rev, ciphertext, deleted, updated_at, dirty: true })
     }
 
     fn group_data(&self, id: &str) -> Result<&Group, VaultError> {
