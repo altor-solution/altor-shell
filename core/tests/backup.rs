@@ -720,6 +720,30 @@ fn replace_leaves_exactly_the_backup_and_keeps_the_previous_content_aside() {
 
     let previous = Vault::unlock(Store::open(&bak).unwrap(), VAULT_PW).unwrap();
     assert_eq!(previous.items().cloned().collect::<Vec<_>>(), Device::new(&other_content()).items());
+    // The older backup made room, together with its log.
+    let (kept, _) = backup::open_vault_file(&with_suffix(&bak, ".1"), VAULT_PW).unwrap();
+    assert_eq!(kept.hosts[0].data.label, "ancient");
+}
+
+#[test]
+fn replacing_with_the_wrong_file_and_then_the_right_one_keeps_the_original_vault() {
+    let mut device = Device::new(&full());
+    let original = described(&device.vault);
+    let bak = device.bak();
+    let mut contents = Vec::new();
+    for label in ["wrong", "right"] {
+        let payload = Device::new(&[host("h-1", label, None, None)]).payload();
+        let replaced = backup::replace_all(&mut device.vault, payload, &bak).unwrap();
+        assert_eq!(replaced.previous.as_deref(), Some(bak.as_path()));
+        contents.push(described(&device.vault));
+    }
+    let content_of = |file: &Path| {
+        let mut opened = Device::new(&[]);
+        opened.merge(&backup::open_vault_file(file, VAULT_PW).unwrap().0);
+        described(&opened.vault)
+    };
+    assert_eq!(content_of(&with_suffix(&bak, ".1")), original);
+    assert_eq!([content_of(&bak), content_of(&device.db())], contents[..]);
 }
 
 #[test]
