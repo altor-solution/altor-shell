@@ -846,18 +846,21 @@ impl Control {
         Ok(())
     }
 
-    /// The account's devices, oldest first; `current_device` is flagged.
+    /// The account's devices, oldest first; `current_device` is flagged and tells whether TOTP is on.
     pub fn devices(&self, account_id: &str, current_device: &str) -> Result<Vec<DeviceRecord>, ControlError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, name, platform, app_version, created_at, last_seen_at, last_ip
+            "SELECT id, name, platform, app_version, created_at, last_seen_at, last_ip,
+                 EXISTS (SELECT 1 FROM accounts WHERE id = ?1 AND totp_secret IS NOT NULL)
              FROM devices WHERE account_id = ?1 ORDER BY created_at, id",
         )?;
         let rows = stmt
             .query_map([account_id], |r| {
                 let id: String = r.get(0)?;
+                let current = id == current_device;
                 Ok(DeviceRecord {
-                    current: id == current_device,
+                    current,
+                    two_step: if current { Some(r.get(7)?) } else { None },
                     id,
                     name: r.get(1)?,
                     platform: r.get(2)?,
