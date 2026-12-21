@@ -4,12 +4,13 @@ import { Btn, DashedFrame } from "controls.slint";
 import { VaultUi } from "vault-unlock.slint";
 import { Ov } from "state.slint";
 import {
-    AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, AuthBridge, AuthLook, AuthFocus, AuthSnap, AuthLink, AuthLabel, AuthField,
-    AuthToggle, AuthCallout, AuthError, AuthButton, AuthMeter, AuthLinks, AuthBack, AuthViewBody, AuthIdCard
+    AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, SetupText, AuthBridge, AuthLook, AuthFocus, AuthSnap, AuthLink, AuthLabel,
+    AuthField, AuthToggle, AuthCallout, AuthError, AuthButton, AuthStrength, AuthProbe, AuthLeftBehind, AuthLinks, AuthBack, AuthViewBody,
+    AuthIdCard
 } from "auth-parts.slint";
-import { AuthAccountForm, AuthAccountUnlock } from "auth-account.slint";
+import { AuthAccountForm, AuthAccountUnlock, AuthSetupCode, AuthKit } from "auth-account.slint";
 
-export { AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, AuthBridge }
+export { AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, SetupText, AuthBridge }
 
 // ---------------------------------------------------------------------------------------------------------------
 // The views.
@@ -71,23 +72,7 @@ component AuthUnlockView inherits AuthViewBody {
 component AuthSetupHead inherits VerticalLayout {
     in property <AuthMode> mode;
     // In any other tab: the vault this device holds does not come along.
-    if !AuthLook.holds(root.mode): AuthCallout {
-        // Two lines, broken where the boards break them; each piece follows the one before at its natural width.
-        Rectangle {
-            height: 18.75px;
-            t1 := Text { x: 0px; y: 1px; height: parent.height; text: "Your current "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
-            t2 := Text { x: t1.x + t1.preferred-width; y: 1px; height: parent.height; text: AuthLook.name(AuthBridge.device-mode); color: Theme.callout-warn-text; font-size: 12.5px; font-weight: 700; vertical-alignment: center; }
-            t3 := Text { x: t2.x + t2.preferred-width; y: 1px; height: parent.height; text: " vault (" + AuthBridge.device-counts + ") does not come along. "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
-            l1 := AuthLink { x: t3.x + t3.preferred-width; y: (parent.height - self.height) / 2 + 1px; text: "Export a backup first"; clicked => { AuthBridge.export-first(); } }
-            Text { x: l1.x + l1.width; y: 1px; height: parent.height; text: ", then"; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
-        }
-        Rectangle {
-            height: 18.75px;
-            u1 := Text { x: 0px; y: 1px; height: parent.height; text: "restore it after setup, or "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
-            l2 := AuthLink { x: u1.x + u1.preferred-width; y: (parent.height - self.height) / 2 + 1px; text: "unlock it"; clicked => { AuthBridge.mode = AuthBridge.device-mode; } }
-            Text { x: l2.x + l2.width; y: 1px; height: parent.height; text: " instead."; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
-        }
-    }
+    if !AuthLook.holds(root.mode): AuthLeftBehind { unlock-instead => { AuthBridge.mode = AuthBridge.device-mode; } }
     if AuthLook.holds(root.mode): AuthLinks {
         AuthBack {
             text: "Back to unlock";
@@ -108,8 +93,6 @@ component AuthSetupHead inherits VerticalLayout {
 // Local: choose the master password of a new vault on this device.
 component AuthLocalSetup inherits AuthViewBody {
     in property <bool> active;
-    property <int> score: AuthBridge.password-score(VaultUi.password);
-    property <color> score-ink: root.score == 1 ? Theme.danger : root.score == 2 ? Theme.warn : root.score == 3 ? Theme.accent : Theme.ok;
     error: VaultUi.error;
     property <int> tick: AuthBridge.focus-tick;
     changed tick => { if root.active { pw.focus-input(); } }
@@ -125,27 +108,7 @@ component AuthLocalSetup inherits AuthViewBody {
         text <=> VaultUi.password;
         edited => { VaultUi.error = ""; }
         accepted => { again.focus-input(); }
-        AuthMeter { score: root.score; }
-        Rectangle {
-            height: 16.67px - 2px;
-            HorizontalLayout {
-                y: -2px;
-                height: 16.67px;
-                Text {
-                    text: VaultUi.password == "" ? "Use a phrase only you know" : root.score == 1 ? "Weak" : root.score == 2 ? "Fair" : root.score == 3 ? "Good" : "Strong";
-                    color: VaultUi.password == "" ? Theme.dim : root.score-ink;
-                    font-size: 11.5px;
-                    vertical-alignment: center;
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if VaultUi.password != "": Text {
-                    text: VaultUi.password.character-count + " characters";
-                    color: Theme.dim;
-                    font-size: 11.5px;
-                    vertical-alignment: center;
-                }
-            }
-        }
+        AuthStrength { password: VaultUi.password; }
     }
     again := AuthField {
         label: "Confirm master password";
@@ -325,28 +288,7 @@ component AuthSelfSetup inherits AuthViewBody {
             AuthBridge.probe-server(t);
         }
         accepted => { root.submit(); }
-        probe := HorizontalLayout {
-            property <color> ink: AuthBridge.probe == ProbeKind.ok ? Theme.ok : AuthBridge.probe == ProbeKind.bad ? Theme.danger : Theme.dim;
-            height: 17.39px;
-            spacing: 6px;
-            alignment: start;
-            if AuthBridge.probe != ProbeKind.idle: VerticalLayout {
-                alignment: center;
-                Icon {
-                    width: 13px;
-                    height: 13px;
-                    source: AuthBridge.probe == ProbeKind.ok ? Icons.check : AuthBridge.probe == ProbeKind.bad ? Icons.close : Icons.retry;
-                    tint: probe.ink;
-                    transform-rotation: AuthBridge.probe != ProbeKind.checking || Theme.reduced-motion || Theme.still ? 0deg : mod(Theme.clock / 1ms, 800) * 0.45deg;
-                }
-            }
-            Text {
-                text: AuthBridge.probe == ProbeKind.idle ? "The address of your altor-server" : AuthBridge.probe-text;
-                color: probe.ink;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-        }
+        AuthProbe { }
     }
     if root.accounts: AuthAccountForm { mode: AuthMode.self-hosted; active: root.active; }
     if !root.accounts: AuthField {
@@ -895,8 +837,8 @@ component AuthModeRing inherits Rectangle {
 // The three mode cards and their ring.
 component AuthModes inherits Rectangle {
     property <length> cw: (root.width - 16px) / 3;
-    // Dimmed and out of reach while the two-step code is asked.
-    property <bool> waiting: AuthLook.asks-code();
+    // Dimmed and out of reach while a step over the tabs is open.
+    property <bool> waiting: AuthLook.over-tabs();
     height: 65.86px;
     opacity: root.waiting ? 0.45 : 1;
     animate opacity { duration: Theme.d-drawer; easing: Ease.css; }
@@ -926,8 +868,8 @@ component AuthModes inherits Rectangle {
 
 // The panes of the tabs side by side, sliding to the one shown; the frame takes the height of that pane.
 component AuthPaneWrap inherits Rectangle {
-    // 0 Local, 1 Self-hosted, 2 Altor Cloud, 3 the two-step code.
-    property <int> index: AuthLook.asks-code() ? 3
+    // 0 Local, 1 Self-hosted, 2 Altor Cloud, 3 a step over them.
+    property <int> index: AuthLook.over-tabs() ? 3
         : AuthBridge.mode == AuthMode.local ? 0 : AuthBridge.mode == AuthMode.self-hosted ? 1 : 2;
     property <length> pane-h: root.index == 0 ? p0.preferred-height : root.index == 1 ? p1.preferred-height : root.index == 2 ? p2.preferred-height : p3.preferred-height;
     changed index => { root.sliding = true; AuthSnap.loose = true; }
@@ -1006,6 +948,8 @@ component AuthPaneWrap inherits Rectangle {
         padding: 3px;
         alignment: start;
         if AuthBridge.totp-open: AuthTotp { active: root.index == 3; }
+        if AuthBridge.setup-code-open && !AuthBridge.kit-open: AuthSetupCode { active: root.index == 3; }
+        if AuthBridge.kit-open: AuthKit { }
     }
 }
 
@@ -1112,6 +1056,7 @@ export component AuthScreen inherits Rectangle {
         triggered => { root.armed = true; }
     }
     property <bool> totp-open: AuthBridge.totp-open;
+    property <bool> setup-code-open: AuthBridge.setup-code-open;
     // The vault gate asks for the token set-up (Settings → Sync → Replace): the Self-hosted tab opens on it, the
     // address and token filled in by the gate.
     property <bool> setup: VaultUi.setup;
@@ -1130,6 +1075,7 @@ export component AuthScreen inherits Rectangle {
         AuthBridge.login-refused = false;
         AuthBridge.cloud-status = { busy: AuthBridge.cloud-status.busy, error: "" };
         AuthBridge.totp-open = false;
+        AuthBridge.setup-code-open = false;
         AuthBridge.forget-sign-in();
         if root.armed && AuthBridge.device-has-vault { AuthBridge.slid(); }
     }
@@ -1143,6 +1089,7 @@ export component AuthScreen inherits Rectangle {
     }
     changed cloud-view => { if root.armed { AuthBridge.slid(); } }
     changed totp-open => { if root.armed && root.totp-open { AuthBridge.slid(); } }
+    changed setup-code-open => { if root.armed && root.setup-code-open { AuthBridge.slid(); } }
     // The replace dialog was closed without an answer.
     property <string> modal: Ov.modal;
     changed modal => {

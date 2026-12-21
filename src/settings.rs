@@ -34,6 +34,8 @@ const REMEMBER_SELECT: &str = "remember";
 const REMEMBER_FOR: [(&str, u32); 4] = [("Never", 0), ("For 1 day", 1), ("For 7 days", 7), ("For 30 days", 30)];
 /// Index of the Sync pill on the page.
 const SYNC_SECTION: i32 = 2;
+/// Index of the Account page.
+const ACCOUNT_SECTION: i32 = 6;
 
 /// What the page's callbacks share: the settings being edited and where they are saved. While the vault is open they
 /// are saved in it; the file at `path` is only used before a vault exists.
@@ -469,6 +471,15 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
             if let Some(ui) = weak.upgrade() {
                 ui.set_settings_shown(true);
                 ui.global::<Prefs>().set_open_section(SYNC_SECTION);
+            }
+        }
+    });
+    p.on_account_open({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_shown(true);
+                ui.global::<Prefs>().set_open_section(ACCOUNT_SECTION);
             }
         }
     });

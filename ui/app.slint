@@ -10,8 +10,8 @@ import { SettingsPage, Prefs, ThemeChip } from "settings.slint";
 import { Tone } from "controls.slint";
 import { SshUi, AuthField, QuickConnectDialog, AuthPromptDialog, HostKeyDialog } from "ssh-dialogs.slint";
 import { VaultUi, ChangePasswordDialog } from "vault-unlock.slint";
-import { AuthBridge, AuthScreen, AuthMode, AuthView, ProbeKind, AuthStatus, AccountState } from "auth.slint";
-import { AuthReplaceDialog, AuthNewPasswordDialog, AuthFinishDialog } from "auth-account.slint";
+import { AuthBridge, AuthScreen, AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, SetupText } from "auth.slint";
+import { AuthReplaceDialog, AuthNewPasswordDialog, AuthFinishDialog, AuthKitLaterDialog } from "auth-account.slint";
 import { BackupBridge, BackupExportDialog, BackupRestoreDialog, BackupIncludes, BackupCounts, BackupKindRow, OldVault, BackupFile, RestoreMode, BackupStatus } from "backup.slint";
 import { Nav, Page, VaultArea } from "vault.slint";
 import { HostsBridge, HostsDialogs } from "hosts.slint";
@@ -23,7 +23,7 @@ import { FilesView, FilesDialogs, FilesBridge, FileRow } from "files.slint";
 import { CalibrationSheet } from "calibrate.slint";
 export { Theme, Icons, Ov, MenuRow, ToastRow, TabItem, Prefs, ThemeChip, Tone, SshUi, AuthField, TermLink, VaultUi }
 export { Nav, Page, HostsBridge, KeysBridge, ForwardsBridge, KnownHostsBridge, Terms, TermRow, FilesBridge, FileRow }
-export { AuthBridge, AuthMode, AuthView, ProbeKind, AuthStatus, AccountState }
+export { AuthBridge, AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, SetupText }
 export { BackupBridge, BackupIncludes, BackupCounts, BackupKindRow, OldVault, BackupFile, RestoreMode, BackupStatus }
 
 // Invisible strip along a window edge that starts a system resize.
@@ -410,6 +410,7 @@ export component App inherits Window {
         if modal.shown == "account-replace": AuthReplaceDialog { }
         if modal.shown == "account-new-password": AuthNewPasswordDialog { }
         if modal.shown == "account-finish": AuthFinishDialog { }
+        if modal.shown == "account-kit-later": AuthKitLaterDialog { }
     }
     PopHost { width: parent.width; height: parent.height; }
     SelectHost {

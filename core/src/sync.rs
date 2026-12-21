@@ -1054,6 +1054,103 @@ pub fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
     Ok(())
 }
 
+/// Undoes a [`swap_in`]: the database at `target` is dropped and, when that swap `replaced` one, the earlier database
+/// comes back from [`backup_path`]. No backup is ever deleted or overwritten; one the swap moved on to a numbered name
+/// stays there. When nothing was replaced, no database is left at `target`, whatever backups lie beside it.
+///
+/// Every handle on `target` must be closed first. On an error the database at `target` is still the one swapped in, and
+/// the earlier one is still at [`backup_path`]. An interruption is settled by [`recover_swap`].
+pub fn swap_back(target: &Path, replaced: bool) -> Result<(), SyncError> {
+    if !replaced {
+        // The database itself first: what is left of an interruption is a log, which [`swap_in`] moves out of the way.
+        remove_if_there(target)?;
+        remove_db_files(target);
+        return Ok(());
+    }
+    if !backup_path(target).try_exists()? {
+        return Err(SyncError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "the earlier database is gone")));
+    }
+    let temp = bootstrap_path(target);
+    remove_db_files(&temp);
+    // Its log goes before it does, so that a log found without its database never belongs to this one.
+    for suffix in &DB_FILE_SUFFIXES[1..] {
+        remove_if_there(&with_suffix(target, suffix))?;
+    }
+    rename(target, &temp)?;
+    if let Err(e) = put_back(target) {
+        let _ = rename(&temp, target);
+        return Err(e.into());
+    }
+    remove_db_files(&temp);
+    Ok(())
+}
+
+/// Brings the database back that an interrupted [`swap_in`] or [`swap_back`] left at [`backup_path`], with none at
+/// `target`. Call at launch before [`remove_stale_bootstrap`]: the unfinished database beside `target` is what tells
+/// such an interruption from a device that has only old backups.
+pub fn recover_swap(target: &Path) -> Result<(), SyncError> {
+    if !target.try_exists()? && bootstrap_path(target).try_exists()? && backup_path(target).try_exists()? {
+        put_back(target)?;
+    }
+    Ok(())
+}
+
+/// Moves the database at [`backup_path`] to `target`, where only logs of its own may lie. The database goes last: until
+/// then an interruption leaves none at `target`, and doing it again finishes it.
+fn put_back(target: &Path) -> std::io::Result<()> {
+    let backup = backup_path(target);
+    let mut moved = Vec::new();
+    let undo = |moved: Vec<(PathBuf, PathBuf)>, e| {
+        for (from, to) in moved.iter().rev() {
+            let _ = rename(to, from);
+        }
+        Err(e)
+    };
+    for suffix in DB_FILE_SUFFIXES.iter().rev() {
+        let (from, to) = (with_suffix(&backup, suffix), with_suffix(target, suffix));
+        if !from.exists() {
+            continue;
+        }
+        if to.exists() {
+            return undo(moved, std::io::ErrorKind::AlreadyExists.into());
+        }
+        if let Err(e) = rename(&from, &to) {
+            return undo(moved, e);
+        }
+        moved.push((from, to));
+    }
+    Ok(())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Runs `f` again for a moment while it is refused: on Windows a virus scanner or an indexer that looks at a file just
+/// written keeps it from being renamed or deleted.
+fn while_locked(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for _ in 0..10 {
+        match f() {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(50)),
+            done => return done,
+        }
+    }
+    f()
+}
+
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    while_locked(|| std::fs::rename(from, to))
+}
+
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match while_locked(|| std::fs::remove_file(path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
 /// The lowest `n` for which no file of a database is at `<backup>.<n>`, and that path.
 pub(crate) fn free_numbered(backup: &Path) -> (u32, PathBuf) {
     let numbered = |n: u32| {
@@ -1177,6 +1274,72 @@ mod tests {
         assert_eq!(read("altor.db.bak").as_deref(), Some("moved in time"));
         assert_eq!(read("altor.db.bak-wal"), None, "nothing says that it belongs to that backup");
         assert_eq!(read("altor.db.bak.1-wal").as_deref(), Some("left behind"));
+    }
+
+    /// Every file in `dir` and what it holds.
+    fn files(dir: &Path) -> std::collections::BTreeMap<String, String> {
+        let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+        entries.map(|e| (e.file_name().into_string().unwrap(), std::fs::read_to_string(e.path()).unwrap())).collect()
+    }
+
+    fn put(dir: &Path, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+    }
+
+    fn held(files: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        files.iter().map(|(name, text)| ((*name).to_owned(), (*text).to_owned())).collect()
+    }
+
+    #[test]
+    fn taking_a_replace_back_loses_no_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("altor.db");
+        put(dir.path(), &[("altor.db", "current"), ("altor.db.bak", "earlier"), ("altor.db.bootstrap", "new")]);
+        swap_in(&bootstrap_path(&db), &db).unwrap();
+        put(dir.path(), &[("altor.db-wal", "log of the new one")]);
+        swap_back(&db, true).unwrap();
+        assert_eq!(files(dir.path()), held(&[("altor.db", "current"), ("altor.db.bak.1", "earlier")]));
+    }
+
+    #[test]
+    fn taking_back_the_first_vault_of_a_device_leaves_it_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("altor.db");
+        put(dir.path(), &[("altor.db.bak", "an old one"), ("altor.db.bootstrap", "new")]);
+        swap_in(&bootstrap_path(&db), &db).unwrap();
+        swap_back(&db, false).unwrap();
+        assert_eq!(files(dir.path()), held(&[("altor.db.bak", "an old one")]), "an old backup is not taken for the vault");
+    }
+
+    /// A file held open refuses to be renamed on Windows: nothing may be half moved then.
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_that_cannot_be_moved_leaves_both_vaults_whole() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("altor.db");
+        let before = [("altor.db", "new"), ("altor.db.bak", "earlier"), ("altor.db.bak-wal", "its log")];
+        put(dir.path(), &before);
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(backup_path(&db)).unwrap();
+        assert!(swap_back(&db, true).is_err());
+        drop(open);
+        assert_eq!(files(dir.path()), held(&before));
+    }
+
+    /// The app was killed with the vault moved aside and nothing in its place yet.
+    #[test]
+    fn a_vault_left_aside_by_an_interrupted_swap_is_back_at_the_next_launch() {
+        let whole = held(&[("altor.db", "current"), ("altor.db-wal", "its log"), ("altor.db.bak.1", "earlier")]);
+        for its_log in ["altor.db.bak-wal", "altor.db-wal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("altor.db");
+            put(dir.path(), &[("altor.db.bak", "current"), (its_log, "its log"), ("altor.db.bak.1", "earlier"), ("altor.db.bootstrap", "new")]);
+            recover_swap(&db).unwrap();
+            remove_stale_bootstrap(&db);
+            assert_eq!(files(dir.path()), whole, "{its_log}");
+        }
     }
 
     #[test]

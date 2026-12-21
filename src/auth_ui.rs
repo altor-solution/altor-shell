@@ -8,19 +8,23 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use altor_shell_core::account::{self as core_account, AccountError, ServerMode};
+use altor_shell_core::account::{self as core_account, AccountError, ServerMode, SetupLink};
 use altor_shell_core::secret_key::{SecretKey, SecretKeyError};
-use altor_shell_core::vault::{KIND_HOST, KIND_KEY};
+use altor_shell_core::store::Store;
+use altor_shell_core::vault::{KIND_HOST, KIND_KEY, Vault};
 use slint::{ComponentHandle, Timer, TimerMode};
 use zeroize::Zeroizing;
 
-use crate::account::{SignIn, VaultAccount};
+use crate::account::{NewAccount, SetUp, SignIn, SignInError, VaultAccount};
 use crate::app_ctx::AppCtx;
 use crate::backup_ui::{NOT_BUILT, file_name_of};
-use crate::vault_ui::{Prompt, SignInError};
-use crate::{App, AuthBridge, AuthMode, AuthStatus, AuthView, Ov, Prefs, ProbeKind, Theme, VaultUi, account, backup_ui, overlay, vault_ui};
+use crate::vault_ui::{Prompt, Swapped};
+use crate::{
+    App, AuthBridge, AuthMode, AuthStatus, AuthView, Ov, Prefs, ProbeKind, SetupText, Theme, VaultUi, account, account_kit, backup_ui, files,
+    overlay, vault_ui,
+};
 
 /// How long after a tab or view slid in its first field takes the focus (the slide has settled by then).
 const AUTH_FOCUS_AFTER: Duration = Duration::from_millis(460);
@@ -37,6 +41,7 @@ const CANCEL_SETUP_WARNING: &str = "This vault stays on this device and nothing 
 const REPLACE_MODAL: &str = "account-replace";
 const NEW_PASSWORD_MODAL: &str = "account-new-password";
 const FINISH_MODAL: &str = "account-finish";
+const KIT_NOT_WRITTEN: &str = "Couldn't save the file. Pick another folder and try again.";
 
 /// What the lock screen knows about the vault on this device.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,13 +118,18 @@ thread_local! {
     static PROBE_TIMER: Timer = Timer::default();
     /// Its password is wiped when it is dropped: on success, on Back, when the tab changes and when the app closes.
     static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+    /// An account setup that waits for the answer to replacing the vault; its password and code are wiped with it.
+    static HELD_SETUP: RefCell<Option<SetUp>> = const { RefCell::new(None) };
+    /// The lock screen comes up on the sign-in of an account, not on the vault this device holds.
+    static ASKED_TO_SIGN_IN: Cell<bool> = const { Cell::new(false) };
     /// Counts `AuthBridge.sign-in-wait` down.
     static WAIT_TIMER: Timer = Timer::default();
 }
 
-/// Drops the sign-in that waits for the user.
+/// Drops the sign-in or the setup that waits for the user.
 pub(crate) fn forget_sign_in() {
     HELD.with(|h| h.borrow_mut().take());
+    HELD_SETUP.with(|h| h.borrow_mut().take());
 }
 
 /// `d` stretched as the theme stretches every transition (the screenshot harness slows them down).
@@ -148,7 +158,10 @@ pub(crate) fn leave(ui: &App, then: impl FnOnce(&App) + 'static) {
     Timer::single_shot(scaled(ui, AUTH_LEAVE), move || {
         if let Some(ui) = weak.upgrade() {
             then(&ui);
-            ui.global::<AuthBridge>().set_leaving(false);
+            let b = ui.global::<AuthBridge>();
+            b.set_leaving(false);
+            // Shown until the screen was gone.
+            b.set_kit_secret_key("".into());
         }
     });
 }
@@ -378,11 +391,43 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
             }
         }
     });
-    b.on_open_setup_code(|| overlay::toast_error(NOT_BUILT));
+    let on = |f: fn(&App)| {
+        let ctx = ctx.clone();
+        move || {
+            if let Some(ui) = ctx.app.upgrade() {
+                f(&ui);
+            }
+        }
+    };
+    b.on_open_setup_code(on(open_setup_code));
+    b.on_setup_code_back(on(leave_setup_code));
+    b.on_setup_continue(on(vault_ui::close_lock_screen));
+    b.on_read_setup(|text| read_setup(&text));
+    b.on_setup_with_code({
+        let ctx = ctx.clone();
+        move |password, confirm, remember| {
+            if let Some(ui) = ctx.app.upgrade() {
+                setup_with_code(&ui, Zeroizing::new(password.to_string()), &confirm, remember);
+            }
+        }
+    });
+    b.on_copy_secret_key(on(|ui| overlay::copy_text(&ui.global::<AuthBridge>().get_kit_secret_key(), "Secret Key copied")));
+    b.on_save_kit(on(save_kit));
+    b.on_kit_saved(on(kit_saved));
+    b.on_kit_later(on(|ui| {
+        overlay::close_modal(ui);
+        vault_ui::close_lock_screen(ui);
+    }));
+    b.on_go_to_sign_in(on(go_to_sign_in));
     b.on_replace_confirmed({
         let ctx = ctx.clone();
         move || {
             let Some(ui) = ctx.app.upgrade() else { return };
+            // The form under the dialog tells how far the setup is.
+            if let Some(req) = HELD_SETUP.with(|h| h.borrow_mut().take()) {
+                overlay::close_modal(&ui);
+                return run_account_setup(&ui, req, true);
+            }
             let Some(held) = HELD.with(|h| h.borrow_mut().take()) else { return };
             let b = ui.global::<AuthBridge>();
             b.set_replace_busy(true);
@@ -540,6 +585,13 @@ pub(crate) fn refresh_device(ui: &App) {
     b.set_self_view(view(AuthModeRs::SelfHosted));
     b.set_cloud_view(view(AuthModeRs::Cloud));
     b.set_totp_open(false);
+    b.set_setup_code_open(false);
+    b.set_kit_open(false);
+    clear_setup_form(ui);
+    if ASKED_TO_SIGN_IN.take() {
+        b.set_mode(AuthMode::Cloud);
+        b.set_cloud_view(AuthView::Setup);
+    }
     // Over a vault, the unlock field takes the focus once the screen has come in.
     if id.has_vault {
         focus_after_slide(ui);
@@ -662,10 +714,33 @@ pub(crate) fn cloud_sign_in(ui: &App, req: CloudSignIn, done: impl FnOnce(&App, 
     run_sign_in(ui, held, None, done);
 }
 
+/// Puts the vault of the account in `req` on this device and opens it, syncing. A vault already here is refused unless
+/// `replacing`, which the user confirmed; it stays as `altor.db.bak`.
+fn sign_in(ui: &App, req: SignIn, totp: Option<Zeroizing<String>>, replacing: bool, done: impl FnOnce(&App, Result<(), SignInError>) + 'static) {
+    let (keys, secrets) = (vault_ui::keychain(), vault_ui::device_secrets());
+    // A database without a vault in it is in the way of the new one, and nothing to ask about.
+    let replacing = replacing || !vault_ui::has_vault();
+    let job = move |db: PathBuf, days: u32| async move {
+        let totp = totp.as_ref().map(|t| t.as_str());
+        let (session, warning) = account::sign_in(&db, &req, totp, replacing, secrets.as_ref()).await?;
+        let swapped = vault_ui::on_blocking_pool(move || {
+            let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
+            store.set_meta(vault_ui::META_REMEMBER_DAYS, &days.to_string()).map_err(|e| e.to_string())?;
+            let vault = Vault::unlock_with_secret_key(store.clone(), &req.password, &req.secret_key).map_err(|e| vault_ui::unlock_error(&e))?;
+            let forgot = vault_ui::set_remembered(&store, keys.as_ref(), vault.vault_id(), &vault.export_key(), req.remember).err();
+            let warning = warning.or(forgot.map(|e| format!("Could not remember the vault on this device: {e}")));
+            let session = account::vault_account(&store).map(|a| (a.label, session.token.clone()));
+            Ok(Swapped { store, vault, warning, session, stay: false, value: () })
+        });
+        Ok(swapped.await?)
+    };
+    vault_ui::swap_vault(ui, job, done);
+}
+
 fn run_sign_in(ui: &App, held: Held, code: Option<Zeroizing<String>>, done: impl FnOnce(&App, Result<CloudNext, String>) + 'static) {
     let again = Held { req: held.req.clone(), replacing: held.replacing };
     let (with_code, tab) = (code.is_some(), ui.global::<AuthBridge>().get_mode());
-    vault_ui::sign_in(ui, held.req, code, held.replacing, move |ui, result| {
+    sign_in(ui, held.req, code, held.replacing, move |ui, result| {
         let b = ui.global::<AuthBridge>();
         let refused = match result {
             Ok(()) => return done(ui, Ok(CloudNext::SignedIn)),
@@ -698,6 +773,253 @@ fn run_sign_in(ui: &App, held: Held, code: Option<Zeroizing<String>>, done: impl
         }
         done(ui, Err(why));
     });
+}
+
+/// The setup link in what the user typed, or the one a code alone makes up with `server` and `login`.
+fn setup_link(text: &str, server: &str, login: &str) -> Result<SetupLink, String> {
+    let text = text.trim();
+    if text.to_ascii_lowercase().starts_with("altor:") {
+        return SetupLink::parse(text).map_err(|e| match e {
+            core_account::LinkError::Format => "That isn't a whole setup link. Copy all of it, from altor:// to the end.".to_owned(),
+            other => format!("That setup link can't be used: {other}."),
+        });
+    }
+    let (server, login) = (server.trim(), login.trim().to_lowercase());
+    if text.is_empty() {
+        return Err("Paste the setup link or code.".to_owned());
+    }
+    if server.is_empty() {
+        return Err("Enter the server address.".to_owned());
+    }
+    if !account::is_valid_login(&login) {
+        return Err(if login.is_empty() { "Enter your login.".to_owned() } else { account::LOGIN_RULE.to_owned() });
+    }
+    Ok(SetupLink { server: server.to_owned(), login, code: Zeroizing::new(text.to_owned()) })
+}
+
+/// What the setup form shows about the text typed in it.
+fn read_setup(text: &str) -> SetupText {
+    if !text.trim().to_ascii_lowercase().starts_with("altor:") {
+        return SetupText::default();
+    }
+    match setup_link(text, "", "") {
+        Ok(link) => SetupText {
+            link: true,
+            cloud: account::is_altor_cloud(&link.server),
+            login: link.login.into(),
+            host: account::host_of(&link.server).into(),
+            problem: "".into(),
+        },
+        Err(why) => SetupText { problem: why.into(), ..Default::default() },
+    }
+}
+
+/// "Have a setup code?": the setup form over the tab shown.
+fn open_setup_code(ui: &App) {
+    let (b, v) = (ui.global::<AuthBridge>(), ui.global::<VaultUi>());
+    clear_setup_form(ui);
+    v.set_password("".into());
+    v.set_confirm("".into());
+    if b.get_mode() == AuthMode::Cloud {
+        b.set_setup_server(b.get_cloud_server());
+        b.invoke_probe_server(b.get_cloud_server());
+    } else {
+        // Checked already, on the tab.
+        b.set_setup_server(v.get_setup_url());
+    }
+    b.set_setup_code_open(true);
+}
+
+/// Back to the tab the setup form was opened from.
+fn leave_setup_code(ui: &App) {
+    let (b, v) = (ui.global::<AuthBridge>(), ui.global::<VaultUi>());
+    // The answer shown on the Self-hosted tab is about its own address.
+    if b.get_setup_server() != v.get_setup_url() {
+        b.invoke_probe_server(v.get_setup_url());
+    }
+    b.set_setup_code_open(false);
+    clear_setup_form(ui);
+    v.set_password("".into());
+    v.set_confirm("".into());
+}
+
+fn clear_setup_form(ui: &App) {
+    let b = ui.global::<AuthBridge>();
+    b.set_setup_text("".into());
+    b.set_setup_server("".into());
+    b.set_setup_login("".into());
+    b.set_setup_status(status(false, ""));
+    b.set_setup_note("".into());
+    b.set_setup_finishing(false);
+    b.set_setup_pending("".into());
+}
+
+/// Sets an account up with the link or code in the form, in a new vault under `password`. Over another vault the user
+/// is asked first; the vault an earlier try of the same setup left is gone on with.
+fn setup_with_code(ui: &App, password: Zeroizing<String>, confirm: &str, remember: bool) {
+    let b = ui.global::<AuthBridge>();
+    if b.get_setup_status().busy {
+        return;
+    }
+    b.set_setup_note("".into());
+    let link = match setup_link(&b.get_setup_text(), &b.get_setup_server(), &b.get_setup_login()) {
+        Ok(link) => link,
+        Err(why) => return b.set_setup_status(status(false, &why)),
+    };
+    if let Err(why) = vault_ui::check_new_password(&password, confirm) {
+        return b.set_setup_status(status(false, why));
+    }
+    if vault_ui::holds_account(&link.login, &link.server) {
+        refresh_device(ui);
+        return b.set_unlock_same_account(true);
+    }
+    b.set_setup_host(account::host_of(&link.server).into());
+    b.set_setup_status(status(true, ""));
+    let req = SetUp { link, password, remember };
+    if !vault_ui::has_vault() {
+        return run_account_setup(ui, req, false);
+    }
+    let (store, asked) = (vault_ui::store(), req.clone());
+    let job = vault_ui::on_blocking_pool(move || Ok(store.is_some_and(|s| account::setup_to_go_on_with(&s, &asked.link, &asked.password).is_some())));
+    let weak = ui.as_weak();
+    vault_ui::run_job(job, move |same: Result<bool, String>| {
+        let Some(ui) = weak.upgrade() else { return };
+        if same == Ok(true) {
+            return run_account_setup(&ui, req, false);
+        }
+        let b = ui.global::<AuthBridge>();
+        b.set_setup_status(status(false, ""));
+        b.set_replace_action(format!("Setting up {}", req.link.login).into());
+        HELD_SETUP.with(|h| *h.borrow_mut() = Some(req));
+        overlay::show_modal(&ui, REPLACE_MODAL);
+    });
+}
+
+fn run_account_setup(ui: &App, req: SetUp, replacing: bool) {
+    let b = ui.global::<AuthBridge>();
+    b.set_setup_finishing(false);
+    b.set_setup_status(status(true, ""));
+    let (keys, secrets, server) = (vault_ui::keychain(), vault_ui::device_secrets(), req.link.server.clone());
+    // A database without a vault in it is in the way of the new one, and nothing to ask about.
+    let replacing = replacing || !vault_ui::has_vault();
+    let weak = ui.as_weak();
+    let finishing = move || {
+        let _ = weak.upgrade_in_event_loop(|ui| ui.global::<AuthBridge>().set_setup_finishing(true));
+    };
+    let job = move |db: PathBuf, days: u32| async move {
+        let made = account::set_up(&db, &req, replacing, secrets.as_ref(), finishing).await?;
+        let swapped = vault_ui::on_blocking_pool(move || {
+            let NewAccount { store, vault, session, warning } = made;
+            // The server knows this vault by now: what fails here is told, and never undoes the setup.
+            let kept = store.set_meta(vault_ui::META_REMEMBER_DAYS, &days.to_string()).map_err(|e| e.to_string());
+            let kept = kept.and_then(|()| vault_ui::set_remembered(&store, keys.as_ref(), vault.vault_id(), &vault.export_key(), req.remember));
+            let warning = warning.or(kept.err().map(|e| format!("Could not remember the vault on this device: {e}")));
+            let (session, pending) = match session {
+                Ok(session) => (Some(session), None),
+                Err(e) => (None, Some(e)),
+            };
+            Ok(Swapped { store, vault, warning, session, stay: true, value: pending })
+        });
+        Ok(swapped.await?)
+    };
+    vault_ui::swap_vault(ui, job, move |ui, result: Result<Option<AccountError>, SignInError>| {
+        let b = ui.global::<AuthBridge>();
+        let failed = match result {
+            Ok(None) => return show_kit(ui),
+            Ok(Some(e)) => {
+                b.set_setup_pending(account::setup_pending(&e, &server).into());
+                String::new()
+            }
+            Err(SignInError::Refused(e)) => {
+                if matches!(e, AccountError::InvalidSetupCode) {
+                    b.set_setup_note("Ask for a new setup code. Nothing on this device was changed.".into());
+                }
+                account::set_up_error(&e, &server)
+            }
+            Err(SignInError::Failed(why)) => why,
+        };
+        b.set_setup_finishing(false);
+        b.set_setup_status(status(false, &failed));
+    });
+}
+
+/// The server, login and Secret Key of the open vault's account.
+fn open_kit() -> Option<(String, String, SecretKey)> {
+    let store = vault_ui::store()?;
+    vault_ui::with_open_vault(|vault| account::kit_of(&store, vault, vault_ui::device_secrets().as_ref())).flatten()
+}
+
+/// A setup went through: its Emergency Kit takes the place of the form, before the lock screen leaves.
+fn show_kit(ui: &App) {
+    let Some((_, _, key)) = open_kit() else {
+        overlay::toast_error("Could not read the Secret Key. Save your Emergency Kit in Settings → Account.");
+        return vault_ui::close_lock_screen(ui);
+    };
+    let b = ui.global::<AuthBridge>();
+    b.set_kit_secret_key(key.display().as_str().into());
+    b.set_kit_file("".into());
+    b.set_kit_error("".into());
+    b.set_kit_open(true);
+    clear_setup_form(ui);
+}
+
+/// `Altor-Emergency-Kit-<login>.pdf`, with the login's characters that every file system takes.
+fn kit_file_name(login: &str) -> String {
+    let login: String = login.chars().map(|c| if c.is_ascii_alphanumeric() || "._@+-".contains(c) { c } else { '_' }).take(100).collect();
+    format!("Altor-Emergency-Kit-{login}.pdf")
+}
+
+/// Asks where to save the Emergency Kit of the open vault and writes it: in the step after a setup, or from Settings →
+/// Account.
+fn save_kit(ui: &App) {
+    let Some((server, login, key)) = open_kit() else { return overlay::toast_error("Could not read the Secret Key of this account.") };
+    // The native dialog runs its own loop: nothing is borrowed while it is open.
+    let picked = rfd::FileDialog::new()
+        .set_title("Save your Emergency Kit")
+        .add_filter("PDF", &["pdf"])
+        .set_file_name(kit_file_name(&login))
+        .save_file();
+    let Some(path) = picked else { return };
+    let days = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_secs() / 86_400) as i64);
+    let (year, month, day) = files::civil(days);
+    let kit = account_kit::emergency_kit_pdf(&server, &login, &key, &format!("{year}-{month:02}-{day:02}"));
+    let b = ui.global::<AuthBridge>();
+    let saved = std::fs::write(&path, &*kit).is_ok();
+    let file = file_name_of(&path);
+    match (b.get_kit_open(), saved) {
+        (true, true) => {
+            b.set_kit_error("".into());
+            b.set_kit_file(file.into());
+        }
+        // Set anew, so that a second failure is seen too.
+        (true, false) => {
+            b.set_kit_error("".into());
+            b.set_kit_error(KIT_NOT_WRITTEN.into());
+        }
+        (false, true) => overlay::toast(&format!("Saved {file}"), None),
+        (false, false) => overlay::toast_error(KIT_NOT_WRITTEN),
+    }
+}
+
+/// "I saved it": the reminder goes, and so does the step after a setup.
+fn kit_saved(ui: &App) {
+    match vault_ui::with_open_vault(|vault| vault.set_kit_saved(true)) {
+        Some(Ok(())) => ui.global::<AuthBridge>().set_kit_reminder(false),
+        Some(Err(e)) => overlay::toast_error(&format!("Could not note that the kit is saved: {e}")),
+        None => overlay::toast_error("The vault is busy. Try again."),
+    }
+    if ui.get_locked() {
+        vault_ui::close_lock_screen(ui);
+    }
+}
+
+/// Settings → Account → Go to sign-in: the lock screen, on the sign-in of an account.
+fn go_to_sign_in(ui: &App) {
+    ASKED_TO_SIGN_IN.set(true);
+    ui.invoke_lock_vault();
+    if !ui.get_locked() {
+        ASKED_TO_SIGN_IN.set(false);
+    }
 }
 
 /// Counts down the wait a server asked for, on every sign-in button.
@@ -836,7 +1158,7 @@ pub(crate) fn go_on_with_setup(ui: &App, password: Zeroizing<String>) {
         Err(failure) if failure.offline => {
             overlay::toast(&format!("Can't reach {host}. Connecting to it finishes the next time you unlock."), None);
         }
-        // Over another dialog it waits in Settings → Sync.
+        // Over another dialog it waits in Settings → Account.
         Err(failure) => {
             if ui.global::<Ov>().get_modal().is_empty() {
                 show_finish(ui, failure);
@@ -895,7 +1217,7 @@ fn ask_to_cancel_setup(ui: &App) {
     });
 }
 
-/// Settings → Sync → Sign in again: a new session for the account of the open vault, whose changes then sync. The
+/// Settings → Account → Sign in again: a new session for the account of the open vault, whose changes then sync. The
 /// Secret Key and the two-step code are asked for only once they turn out to be needed.
 fn sign_in_again(ui: &App, password: Zeroizing<String>, secret_key: Zeroizing<String>, code: Zeroizing<String>) {
     let b = ui.global::<AuthBridge>();
@@ -1193,6 +1515,29 @@ mod tests {
         assert_eq!(code_digit("12", -1), "2");
         assert_eq!(code_digit("12", 5), "");
         assert_eq!(code_digit("", -1), "");
+    }
+
+    #[test]
+    fn a_setup_link_tells_whose_account_it_is_and_a_code_alone_has_to_be_told() {
+        let text = " altor://setup?server=https%3A%2F%2Fsync.example.net&login=alice&code=9F2K-7QXM-31PD ";
+        let read = read_setup(text);
+        assert!(read.link && !read.cloud);
+        assert_eq!((read.login.as_str(), read.host.as_str()), ("alice", "sync.example.net"));
+        // The link decides, whatever the fields of a code hold.
+        let link = setup_link(text, "https://other.example.net", "bob").unwrap();
+        assert_eq!((link.server.as_str(), link.login.as_str(), link.code.as_str()), ("https://sync.example.net", "alice", "9F2K-7QXM-31PD"));
+
+        assert!(!read_setup("9F2K-7QXM-31PD").link);
+        for (server, login) in [("", "alice"), ("https://sync.example.net", ""), ("https://sync.example.net", "alice smith")] {
+            assert!(setup_link("9F2K-7QXM-31PD", server, login).is_err(), "{server:?} {login:?}");
+        }
+        let link = setup_link("9F2K-7QXM-31PD", " https://sync.example.net ", " Alice ").unwrap();
+        assert_eq!((link.server.as_str(), link.login.as_str()), ("https://sync.example.net", "alice"));
+
+        // A link cut short is refused, not taken for a code; and what it holds is not repeated.
+        let cut = "altor://setup?server=https%3A%2F%2Fsync.example.net&code=9F2K-7QXM-31PD";
+        assert!(!read_setup(cut).problem.is_empty());
+        assert!(!setup_link(cut, "https://sync.example.net", "alice").unwrap_err().contains("9F2K"));
     }
 
     #[test]

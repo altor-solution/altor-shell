@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use altor_shell_core::account::AccountError;
 use altor_shell_core::secret_key::SecretKey;
 use altor_shell_core::settings as core_settings;
 use altor_shell_core::store::{self, Store};
@@ -33,7 +32,7 @@ use altor_shell_core::vault::{ACCOUNT_SECRET_ID, ChangeListener, KEY_LEN, KIND_F
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use zeroize::Zeroizing;
 
-use crate::account::{self, EngineKind, SignIn};
+use crate::account::{self, EngineKind};
 use crate::device_secrets::{DeviceSecrets, OsDeviceSecrets};
 use crate::{AccountState, App, AuthBridge, Nav, Ov, Prefs, Tone, VaultUi, auth_ui, backup_ui, overlay};
 
@@ -47,7 +46,7 @@ const META_REMEMBER: &str = "remember_device";
 /// `meta` key: when the remembered key stops opening the vault (Unix ms).
 const META_REMEMBER_UNTIL: &str = "remember_until";
 /// `meta` key: how many days a key is remembered for, as picked in Settings → Security.
-const META_REMEMBER_DAYS: &str = "remember_days";
+pub(crate) const META_REMEMBER_DAYS: &str = "remember_days";
 const DEFAULT_REMEMBER_DAYS: u32 = 7;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// Modal id of the change-password dialog in `ui/vault-unlock.slint`.
@@ -154,7 +153,7 @@ fn remember_expired(store: &Store, now: i64) -> Result<bool, String> {
 /// Keeps (`on`) or forgets the vault key in the keychain, then records the choice for the next launch. The choice is
 /// recorded only once the keychain did what was asked, so a failure leaves the password prompt in place. Keeping it
 /// starts its period anew.
-fn set_remembered(store: &Store, keys: &dyn KeyStore, vault_id: &str, key: &[u8; KEY_LEN], on: bool) -> Result<(), String> {
+pub(crate) fn set_remembered(store: &Store, keys: &dyn KeyStore, vault_id: &str, key: &[u8; KEY_LEN], on: bool) -> Result<(), String> {
     if on {
         keys.set(vault_id, key)?;
         restart_period(store, now_ms())?;
@@ -322,7 +321,7 @@ pub(crate) fn reload_items(ui: &App, ids: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn unlock_error(e: &VaultError) -> String {
+pub(crate) fn unlock_error(e: &VaultError) -> String {
     match e {
         VaultError::WrongPassword => "Wrong master password.".to_string(),
         other => format!("Could not unlock the vault: {other}"),
@@ -426,8 +425,14 @@ pub fn start(
     on_unlocked: impl Fn(&App) + 'static,
 ) {
     let db = settings_path.as_deref().and_then(Path::parent).map(store::db_path);
+    let mut left_aside = None;
     if let Some(db) = &db {
-        sync::remove_stale_bootstrap(db);
+        // The app may have been killed with the vault moved aside. Until it is back nothing is cleaned up, so that the
+        // next launch can still tell.
+        match sync::recover_swap(db) {
+            Ok(()) => sync::remove_stale_bootstrap(db),
+            Err(e) => left_aside = Some(e),
+        }
     }
     let gate = Rc::new(Gate {
         vault,
@@ -511,6 +516,12 @@ pub fn start(
         ui.global::<VaultUi>().set_error("No home directory: the vault cannot be stored.".into());
         return;
     };
+    if let Some(e) = left_aside {
+        // Not the Create card: a new vault would take the place of the one waiting beside it.
+        show_locked(ui, &gate, false);
+        ui.global::<VaultUi>().set_error(format!("Your vault is kept as altor.db.bak and could not be put back: {e}. Close other copies of Altor Shell and start it again.").into());
+        return;
+    }
     // `ALTOR_NO_SEED=1` with the harness on: no demo vault, so an empty data directory launches as a first run.
     #[cfg(debug_assertions)]
     let no_seed = crate::screenshot_harness::active() && std::env::var_os("ALTOR_NO_SEED").is_some_and(|v| v == "1");
@@ -561,7 +572,7 @@ pub fn start(
 }
 
 /// The keychain "Remember on this device" uses; debug builds pointed at a throwaway data directory use none.
-fn keychain() -> Arc<dyn KeyStore> {
+pub(crate) fn keychain() -> Arc<dyn KeyStore> {
     #[cfg(debug_assertions)]
     if crate::screenshot_harness::active() {
         return Arc::new(crate::screenshot_harness::NoKeychain);
@@ -597,9 +608,36 @@ fn show_locked(ui: &App, gate: &Gate, creating: bool) {
     ui.set_locked(true);
 }
 
-/// The vault is open: keep it, move a pre-vault settings file into it, and show the app again. An account setup that
-/// was cut off goes on with the `password` just typed; opened without one, it asks.
-fn opened(ui: &App, gate: &Gate, mut vault: UnlockedVault, password: Option<Zeroizing<String>>) {
+/// The vault is open: [`fill`]s the app with it and shows the app again.
+fn opened(ui: &App, gate: &Gate, vault: UnlockedVault, password: Option<Zeroizing<String>>) {
+    // Opened with the remembered key before the window is up: no lock screen was seen, so none leaves.
+    let on_screen = ui.window().is_visible();
+    if !on_screen {
+        ui.set_locked(false);
+    }
+    // The pages fill under the lock screen while it plays its leave.
+    fill(ui, gate, vault, password);
+    show_prompt(ui, gate);
+    if on_screen {
+        close_lock_screen(ui);
+    }
+}
+
+/// The lock screen leaves over the open vault.
+pub(crate) fn close_lock_screen(ui: &App) {
+    auth_ui::leave(ui, |ui| {
+        // Locked again while the screen was leaving: it stays.
+        let Some(gate) = self::gate().filter(|g| g.vault.borrow().is_some()) else { return };
+        ui.set_locked(false);
+        // The terminal could not take the keys while the screen was up.
+        ui.invoke_focus_terminal();
+        show_prompt(ui, &gate);
+    });
+}
+
+/// Keeps the open vault, moves a pre-vault settings file into it, fills the pages and starts sync. An account setup
+/// that was cut off goes on with the `password` just typed; opened without one, it asks.
+fn fill(ui: &App, gate: &Gate, mut vault: UnlockedVault, password: Option<Zeroizing<String>>) {
     if let Some(path) = &gate.settings_path
         && let Err(e) = core_settings::import_into_vault(&mut vault, path)
     {
@@ -614,12 +652,6 @@ fn opened(ui: &App, gate: &Gate, mut vault: UnlockedVault, password: Option<Zero
     v.set_remember(gate.store.borrow().as_ref().is_some_and(remembered));
     v.set_setup(false);
     v.set_setup_token("".into());
-    // Opened with the remembered key before the window is up: no lock screen was seen, so none leaves.
-    let on_screen = ui.window().is_visible();
-    if !on_screen {
-        ui.set_locked(false);
-    }
-    // The pages fill under the lock screen while it plays its leave.
     (gate.on_unlocked)(ui);
     start_engine(ui, gate);
     gate.asked.set(None);
@@ -628,17 +660,6 @@ fn opened(ui: &App, gate: &Gate, mut vault: UnlockedVault, password: Option<Zero
         Some(password) if setup => auth_ui::go_on_with_setup(ui, password),
         _ if setup => gate.prompt.set(Some(Prompt::FinishSetup)),
         _ => check_queued(gate),
-    }
-    show_prompt(ui, gate);
-    if on_screen {
-        auth_ui::leave(ui, |ui| {
-            // Locked again while the screen was leaving: it stays.
-            let Some(gate) = self::gate().filter(|g| g.vault.borrow().is_some()) else { return };
-            ui.set_locked(false);
-            // The terminal could not take the keys while the screen was up.
-            ui.invoke_focus_terminal();
-            show_prompt(ui, &gate);
-        });
     }
 }
 
@@ -772,7 +793,7 @@ fn show_prompt(ui: &App, gate: &Gate) {
     }
 }
 
-/// The prompt the open vault has now, asked for by the user (Settings → Sync).
+/// The prompt the open vault has now, asked for by the user (Settings → Account).
 pub(crate) fn ask_again(ui: &App) {
     let Some(gate) = gate() else { return };
     if unfinished_setup().is_some() {
@@ -1178,7 +1199,7 @@ fn start_engine(ui: &App, gate: &Gate) {
     show_sync(ui, gate);
 }
 
-/// Puts the account of the open vault on Settings → Sync: whose it is, and whether it needs the user. The Secret Key
+/// Puts the account of the open vault on Settings → Account: whose it is, and whether it needs the user. The Secret Key
 /// is looked up here, not at every sync tick.
 fn show_account(ui: &App, gate: &Gate) {
     let b = ui.global::<AuthBridge>();
@@ -1189,10 +1210,12 @@ fn show_account(ui: &App, gate: &Gate) {
         (None, Some((account, _))) => (account.login.as_str(), account.server.as_str()),
         (None, None) => ("", ""),
     };
+    let has_account = held.is_some();
     b.set_account_login(login.into());
     b.set_account_server(server.into());
     b.set_account_host(account::host_of(server).into());
     b.set_again_needs_key(held.is_some_and(|(_, stored)| stored.key.is_none()));
+    b.set_kit_reminder(gate.vault.borrow().as_ref().is_some_and(|v| matches!(v.kit_saved(), Ok(false))) && has_account);
     b.set_again_needs_code(false);
     b.set_again_status(crate::AuthStatus::default());
 }
@@ -1281,7 +1304,7 @@ fn end_session(ui: &App, gate: &Gate) {
             let weak = ui.as_weak();
             move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.global::<Prefs>().invoke_sync_open();
+                    ui.global::<Prefs>().invoke_account_open();
                 }
             }
         }))),
@@ -1542,20 +1565,22 @@ fn reopen_store(gate: &Gate) {
 }
 
 /// A vault that was put in place of the one on this device, open.
-struct Swapped<T> {
-    store: Store,
-    vault: UnlockedVault,
-    warning: Option<String>,
+pub(crate) struct Swapped<T> {
+    pub store: Store,
+    pub vault: UnlockedVault,
+    pub warning: Option<String>,
     /// The session that came with it, by account label.
-    session: Option<(String, Zeroizing<String>)>,
+    pub session: Option<(String, Zeroizing<String>)>,
+    /// The lock screen has more to show: it stays until [`close_lock_screen`].
+    pub stay: bool,
     /// What the caller wants to hear.
-    value: T,
+    pub value: T,
 }
 
 /// Lock screen: closes every handle on this device's vault file, has `job` put another vault at that path (told the
 /// path and for how many days this device remembers a key) and shows it open. Any failure, a panic of the job
 /// included, leaves the vault that is there locked as it was.
-fn swap_vault<T, E, F>(ui: &App, job: impl FnOnce(PathBuf, u32) -> F, done: impl FnOnce(&App, Result<T, E>) + 'static)
+pub(crate) fn swap_vault<T, E, F>(ui: &App, job: impl FnOnce(PathBuf, u32) -> F, done: impl FnOnce(&App, Result<T, E>) + 'static)
 where
     T: Send + 'static,
     E: From<String> + Send + 'static,
@@ -1593,13 +1618,19 @@ where
         let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) else { return };
         ui.global::<VaultUi>().set_busy(false);
         match result {
-            Ok(Swapped { store, vault, warning, session, value }) => {
+            Ok(Swapped { store, vault, warning, session, stay, value }) => {
                 *gate.store.borrow_mut() = Some(store);
                 if session.is_some() {
                     *gate.session.borrow_mut() = session;
                 }
                 ui.global::<VaultUi>().set_creating(false);
-                opened(&ui, &gate, vault, None);
+                if stay {
+                    fill(&ui, &gate, vault, None);
+                    // The lock screen says itself how far a setup got.
+                    gate.prompt.set(None);
+                } else {
+                    opened(&ui, &gate, vault, None);
+                }
                 if let Some(w) = warning {
                     overlay::toast_error(&w);
                 }
@@ -1630,7 +1661,7 @@ pub(crate) fn open_restored(
             let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
             store.set_meta(META_REMEMBER_DAYS, &days.to_string()).map_err(|e| e.to_string())?;
             let (vault, warning) = unlock_with_password(store.clone(), &password, remember, keys.as_ref()).map_err(|e| unlock_error(&e))?;
-            Ok(Swapped { store, vault, warning, session: None, value })
+            Ok(Swapped { store, vault, warning, session: None, stay: false, value })
         })
     };
     swap_vault(ui, job, done);
@@ -1649,52 +1680,6 @@ fn create_over_with(db: &Path, password: &str, params: KdfParams) -> Result<usiz
     let placed = created.and_then(|()| sync::swap_in(&temp, db).map_err(|e| e.to_string()));
     sync::remove_stale_bootstrap(db);
     placed.map(|()| 0).map_err(|e| format!("Could not create the vault: {e}. This device's vault is unchanged."))
-}
-
-/// A sign-in that did not go through.
-pub(crate) enum SignInError {
-    Refused(AccountError),
-    Failed(String),
-}
-
-impl From<String> for SignInError {
-    fn from(why: String) -> Self {
-        SignInError::Failed(why)
-    }
-}
-
-/// Lock screen → Sign in: puts the vault of the account in `req` on this device and opens it, syncing. A vault already
-/// here is refused unless `replacing`, which the user confirmed; it stays as `altor.db.bak`.
-pub(crate) fn sign_in(
-    ui: &App,
-    req: SignIn,
-    totp: Option<Zeroizing<String>>,
-    replacing: bool,
-    done: impl FnOnce(&App, Result<(), SignInError>) + 'static,
-) {
-    let Some((keys, secrets)) = gate().map(|g| (g.keys.clone(), g.secrets.clone())) else {
-        return done(ui, Err(SignInError::Failed("The vault is not ready.".to_owned())));
-    };
-    // A database without a vault in it is in the way of the new one, and nothing to ask about.
-    let replacing = replacing || !has_vault();
-    let job = move |db: PathBuf, days: u32| async move {
-        if let Some(dir) = db.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let totp = totp.as_ref().map(|t| t.as_str());
-        let (session, warning) = account::sign_in(&db, &req, totp, replacing, secrets.as_ref()).await.map_err(SignInError::Refused)?;
-        let swapped = on_blocking_pool(move || {
-            let store = Store::open(&db).map_err(|e| format!("Could not open the new vault: {e}"))?;
-            store.set_meta(META_REMEMBER_DAYS, &days.to_string()).map_err(|e| e.to_string())?;
-            let vault = Vault::unlock_with_secret_key(store.clone(), &req.password, &req.secret_key).map_err(|e| unlock_error(&e))?;
-            let forgot = set_remembered(&store, keys.as_ref(), vault.vault_id(), &vault.export_key(), req.remember).err();
-            let warning = warning.or(forgot.map(|e| format!("Could not remember the vault on this device: {e}")));
-            let session = account::vault_account(&store).map(|a| (a.label, session.token.clone()));
-            Ok(Swapped { store, vault, warning, session, value: () })
-        });
-        Ok(swapped.await?)
-    };
-    swap_vault(ui, job, done);
 }
 
 #[cfg(test)]

@@ -15,6 +15,8 @@ raw-window-handle = { workspace = true }
 arboard = { workspace = true }
 keyring = { workspace = true }
 rfd = { workspace = true }
+qrcode = { workspace = true }
+pdf-writer = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 zeroize = { workspace = true }
 
@@ -83,6 +85,9 @@ raw-window-handle = "0.6"
 arboard = { version = "3.7", default-features = false }
 keyring = "4"
 rfd = "0.18"
+# The Emergency Kit: its QR code and its PDF page.
+qrcode = { version = "0.15", default-features = false }
+pdf-writer = "0.15"
 # macOS window chrome: the versions winit 0.30 already depends on.
 objc2 = "0.5.2"
 objc2-app-kit = { version = "0.2.2", features = ["NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }

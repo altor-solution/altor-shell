@@ -6,7 +6,6 @@ import { Ov } from "state.slint";
 // The three ways a device holds its vault; one tab each on the lock screen.
 export enum AuthMode { local, self-hosted, cloud }
 // What a tab shows: unlock the vault this device holds, set one up, or restore one from a backup file.
-// Reserved for the account integration: `setup-code`.
 export enum AuthView { unlock, setup, restore }
 // The Self-hosted address check under the URL field.
 export enum ProbeKind { idle, checking, ok, bad }
@@ -15,9 +14,11 @@ export enum ProbeKind { idle, checking, ok, bad }
 export enum AccountState { none, signed-in, signed-out, unfinished, new-password }
 // Busy / error state of a view whose work runs in Rust.
 export struct AuthStatus { busy: bool, error: string }
+// What a setup link says (`link`): whose account it is, on Altor Cloud or not. Neither set nor a `problem`: the text
+// is a setup code alone.
+export struct SetupText { link: bool, cloud: bool, login: string, host: string, problem: string }
 
 // State of the lock screen beyond the vault gate itself (`VaultUi`): written by src/auth_ui.rs, read by `AuthScreen`.
-// Reserved for the account integration: `cloud-setup-code(...)`, `kit-*`, `needs-new-password`.
 export global AuthBridge {
     // A vault exists on this device (false = first run).
     in property <bool> device-has-vault;
@@ -90,7 +91,29 @@ export global AuthBridge {
     // master password, so the way out is told.
     in property <bool> finish-ask-code;
     in property <bool> finish-way-out;
-    // Settings → Sync: the account of the open vault, and signing in to it again on this device.
+    // The step that sets up an account with a setup link or code, over the tab signing in.
+    in-out property <bool> setup-code-open;
+    // The link or code. A code alone does not say where it belongs: the server and the login are typed then.
+    in-out property <string> setup-text;
+    in-out property <string> setup-server;
+    in-out property <string> setup-login;
+    in-out property <AuthStatus> setup-status;
+    // Said under a refusal.
+    in-out property <string> setup-note;
+    // The server's answer was lost, and it is being asked what became of the setup.
+    in property <bool> setup-finishing;
+    // The server's host while its answer is awaited; why the vault, which is in place, is not connected yet.
+    in property <string> setup-host;
+    in property <string> setup-pending;
+    // The Emergency Kit step after a setup: the Secret Key, the file the kit was saved as ("" = not yet) and why it
+    // could not be.
+    in property <bool> kit-open;
+    in property <string> kit-secret-key;
+    in property <string> kit-file;
+    in property <string> kit-error;
+    // The user has not confirmed yet that the kit of the open vault is saved.
+    in property <bool> kit-reminder;
+    // Settings → Account: the account of the open vault, and signing in to it again on this device.
     in property <AccountState> account-state;
     in property <string> account-login;
     in property <string> account-server;
@@ -118,6 +141,19 @@ export global AuthBridge {
     // master password, Secret Key, remember.
     callback account-unlock-with-key(string, string, bool);
     callback open-setup-code();
+    pure callback read-setup(string) -> SetupText;
+    // new master password, confirm, remember.
+    callback setup-with-code(string, string, bool);
+    callback setup-code-back();
+    // Into the app with a setup the server has not confirmed.
+    callback setup-continue();
+    callback copy-secret-key();
+    callback save-kit();
+    // "I saved it", and "Remind me later".
+    callback kit-saved();
+    callback kit-later();
+    // Settings → Account: locks the vault and opens the sign-in of an account.
+    callback go-to-sign-in();
     callback replace-confirmed();
     callback submit-new-password(string);
     // master password.
@@ -171,6 +207,10 @@ export global AuthLook {
     // The two-step code is being asked in place of the tab's view.
     pure public function asks-code() -> bool {
         return AuthBridge.totp-open && AuthBridge.mode != AuthMode.local;
+    }
+    // A step over the tabs: the two-step code, a setup with a code, the Emergency Kit.
+    pure public function over-tabs() -> bool {
+        return self.asks-code() || AuthBridge.setup-code-open || AuthBridge.kit-open;
     }
     // The Self-hosted tab is about a server that keeps accounts: its vault's, or the one at the address typed.
     pure public function self-has-accounts() -> bool {
@@ -566,6 +606,7 @@ export component AuthError inherits HorizontalLayout {
 // before the label, faded, and it takes no presses; disabled it is faded the same way.
 export component AuthButton inherits Rectangle {
     in property <string> label;
+    in property <image> icon;
     in property <color> fill: Theme.btn-primary;
     in property <bool> busy;
     in property <bool> enabled: true;
@@ -621,6 +662,10 @@ export component AuthButton inherits Rectangle {
                     transform-rotation: Theme.reduced-motion || Theme.still ? 0deg : mod(Theme.clock / 1ms, 800) * 0.45deg;
                 }
             }
+            if root.icon.width > 0 && !root.busy: Rectangle {
+                width: 14px;
+                Icon { y: (parent.height - self.height) / 2; width: 14px; height: 14px; source: root.icon; tint: root.ink; }
+            }
             Text {
                 text: root.label;
                 color: root.ink;
@@ -674,6 +719,79 @@ export component AuthMeter inherits Rectangle {
         property <color> fill: i < root.score ? root.ink : Theme.card-border;
         animate fill { duration: Theme.d-drawer; easing: Ease.css; }
         background: self.fill;
+    }
+}
+
+// The meter with the strength in words and the length under it.
+export component AuthStrength inherits VerticalLayout {
+    in property <string> password;
+    property <int> score: AuthBridge.password-score(root.password);
+    property <color> score-ink: root.score == 1 ? Theme.danger : root.score == 2 ? Theme.warn : root.score == 3 ? Theme.accent : Theme.ok;
+    spacing: 7px;
+    AuthMeter { score: root.score; }
+    Rectangle {
+        height: 16.67px - 2px;
+        HorizontalLayout {
+            y: -2px;
+            height: 16.67px;
+            Text {
+                text: root.password == "" ? "Use a phrase only you know" : root.score == 1 ? "Weak" : root.score == 2 ? "Fair" : root.score == 3 ? "Good" : "Strong";
+                color: root.password == "" ? Theme.dim : root.score-ink;
+                font-size: 11.5px;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.password != "": Text {
+                text: root.password.character-count + " characters";
+                color: Theme.dim;
+                font-size: 11.5px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// The answer of the server at the address typed, under its field.
+export component AuthProbe inherits HorizontalLayout {
+    property <color> ink: AuthBridge.probe == ProbeKind.ok ? Theme.ok : AuthBridge.probe == ProbeKind.bad ? Theme.danger : Theme.dim;
+    height: 17.39px;
+    spacing: 6px;
+    alignment: start;
+    if AuthBridge.probe != ProbeKind.idle: VerticalLayout {
+        alignment: center;
+        Icon {
+            width: 13px;
+            height: 13px;
+            source: AuthBridge.probe == ProbeKind.ok ? Icons.check : AuthBridge.probe == ProbeKind.bad ? Icons.close : Icons.retry;
+            tint: root.ink;
+            transform-rotation: AuthBridge.probe != ProbeKind.checking || Theme.reduced-motion || Theme.still ? 0deg : mod(Theme.clock / 1ms, 800) * 0.45deg;
+        }
+    }
+    Text {
+        text: AuthBridge.probe == ProbeKind.idle ? "The address of your altor-server" : AuthBridge.probe-text;
+        color: root.ink;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+}
+
+// The vault this device holds does not come along to a new one.
+export component AuthLeftBehind inherits AuthCallout {
+    callback unlock-instead;
+    // Two lines, broken where the boards break them; each piece follows the one before at its natural width.
+    Rectangle {
+        height: 18.75px;
+        t1 := Text { x: 0px; y: 1px; height: parent.height; text: "Your current "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+        t2 := Text { x: t1.x + t1.preferred-width; y: 1px; height: parent.height; text: AuthLook.name(AuthBridge.device-mode); color: Theme.callout-warn-text; font-size: 12.5px; font-weight: 700; vertical-alignment: center; }
+        t3 := Text { x: t2.x + t2.preferred-width; y: 1px; height: parent.height; text: " vault (" + AuthBridge.device-counts + ") does not come along. "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+        l1 := AuthLink { x: t3.x + t3.preferred-width; y: (parent.height - self.height) / 2 + 1px; text: "Export a backup first"; clicked => { AuthBridge.export-first(); } }
+        Text { x: l1.x + l1.width; y: 1px; height: parent.height; text: ", then"; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+    }
+    Rectangle {
+        height: 18.75px;
+        u1 := Text { x: 0px; y: 1px; height: parent.height; text: "restore it after setup, or "; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
+        l2 := AuthLink { x: u1.x + u1.preferred-width; y: (parent.height - self.height) / 2 + 1px; text: "unlock it"; clicked => { root.unlock-instead(); } }
+        Text { x: l2.x + l2.width; y: 1px; height: parent.height; text: " instead."; color: Theme.callout-warn-text; font-size: 12.5px; vertical-alignment: center; }
     }
 }
 

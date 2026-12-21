@@ -2,7 +2,7 @@ import { AboutSlint } from "std-widgets.slint";
 import { Theme, Ease } from "theme.slint";
 import { Ov } from "state.slint";
 import { Icon, Icons, IconButton, ScrollThumb, Collapse } from "primitives.slint";
-import { Btn, Field, Sw, Seg, Tone, ToneColor, PageHeader } from "controls.slint";
+import { Btn, Field, Sw, Seg, Tone, ToneColor, PageHeader, Badge } from "controls.slint";
 import { VaultUi, FieldLabel } from "vault-unlock.slint";
 import { Nav } from "vault.slint";
 import { BackupBridge, BackupSection } from "backup.slint";
@@ -73,10 +73,11 @@ export global Prefs {
     in property <Tone> sync-note-tone: Tone.neutral;
     // The server holds another vault: the danger card shows.
     in-out property <bool> sync-mismatch;
-    // The section shown, picked in the sidebar: 0 Appearance, 1 Terminal, 2 Sync, 3 Security, 4 About, 5 Backup.
+    // The section shown, picked in the sidebar: 0 Appearance, 1 Terminal, 2 Sync, 3 Security, 4 About, 5 Backup,
+    // 6 Account.
     in-out property <int> section;
     // The section the page shows when it opens (or now, when already open): 0 Appearance, 1 Terminal, 2 Sync,
-    // 3 Security, 4 About, 5 Backup; -1 for none.
+    // 3 Security, 4 About, 5 Backup, 6 Account; -1 for none.
     in-out property <int> open-section: -1;
     // Turn sync on (url, token) or off.
     callback sync-enable(bool, string, string);
@@ -87,6 +88,8 @@ export global Prefs {
     callback sync-replace();
     // The title-bar indicator was clicked: open Settings → Sync.
     callback sync-open();
+    // Opens Settings → Account.
+    callback account-open();
 }
 
 // Select trigger: shows `label` and a chevron, and opens the shared select list under it (no search field: a short
@@ -219,6 +222,10 @@ export component SetRow inherits Rectangle {
     in property <bool> rule;
     // The label is a file name: in the monospace face.
     in property <bool> mono;
+    // Before the label: a glyph on a tile of 36 px in a tone, or the number of a step.
+    in property <image> tile;
+    in property <Tone> tile-tone: Tone.accent;
+    in property <string> number;
     height: max(Theme.settings-row-min, line.preferred-height);
     if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
     line := HorizontalLayout {
@@ -226,7 +233,27 @@ export component SetRow inherits Rectangle {
         padding-right: 18px;
         padding-top: root.rule ? 12px : 11px;
         padding-bottom: 11px;
-        spacing: 18px;
+        spacing: root.number != "" ? 14px : 18px;
+        if root.tile.width > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                border-radius: 8px;
+                background: ToneColor.tint(root.tile-tone);
+                Icon { width: 17px; height: 17px; source: root.tile; tint: ToneColor.ink(root.tile-tone); }
+            }
+        }
+        if root.number != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: Theme.accent-tint;
+                Text { text: root.number; color: Theme.accent; font-size: 11.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
         // Drawn half a pixel above its centred place (same height): in the same line box Slint lands these glyphs lower
         // than the browser lands the board's, which put the first row's label in its sub-line's box.
         VerticalLayout {
@@ -444,18 +471,14 @@ component AccountSignInAgain inherits SetSection {
     }
 }
 
-// Settings → Sync for a vault that belongs to an account: how it syncs, and what the account waits for.
+// Settings → Sync for a vault that belongs to an account: how it syncs.
 component AccountSync inherits VerticalLayout {
-    property <AccountState> state: AuthBridge.account-state;
-    spacing: 26px;
-    if root.state == AccountState.signed-out: AuthCallout {
-        AuthNote { text: "You're signed out on this device. Your data is still here, and your offline changes will sync after you sign in again."; }
-    }
     SetSection {
         title: "Sync";
         SetRow {
             label: "Synced via your account";
-            tip: AuthBridge.account-login + " on " + AuthBridge.account-host;
+            tip: AuthBridge.account-login + " on " + AuthBridge.account-host + ". Manage it in Settings → Account.";
+            Btn { label: "Open Account"; clicked => { Prefs.account-open(); } }
         }
         SetRow {
             rule: true;
@@ -478,21 +501,7 @@ component AccountSync inherits VerticalLayout {
             padding-bottom: 12px;
             Text { text: Prefs.sync-last-error; color: Theme.dim; font-size: Theme.font-sm; wrap: word-wrap; }
         }
-        if root.state == AccountState.unfinished: SetRow {
-            rule: true;
-            label: "Setup didn't finish";
-            tip: "This vault isn't connected to the account yet";
-            Btn { label: "Cancel setup"; kind: 4; clicked => { AuthBridge.cancel-setup(); } }
-            Btn { label: "Finish connecting…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
-        }
-        if root.state == AccountState.new-password: SetRow {
-            rule: true;
-            label: "Your credentials were changed on another device";
-            tip: "This device needs the master password to keep syncing";
-            Btn { label: "Enter password…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
-        }
     }
-    if root.state == AccountState.signed-out: AccountSignInAgain { }
 }
 
 // The page's header (title, and a sub-line on some pages) with the 22 px under it; it rises in as the page shows.
@@ -512,6 +521,105 @@ component SetHead inherits Rectangle {
         title: root.title;
         sub: root.sub;
     }
+}
+
+// The Secret Key of the open vault is on no paper yet.
+component KitReminder inherits Rectangle {
+    border-radius: 7px;
+    background: Theme.warn-tint;
+    border-width: 1px;
+    border-color: Theme.callout-warn-ring;
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        padding-top: 11px;
+        padding-bottom: 11px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon { source: Icons.triangle-alert; width: 15px; height: 15px; tint: Theme.callout-warn-text; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            StyledText {
+                text: @markdown("**Your Emergency Kit isn't saved yet.** Without your Secret Key, a new device can't open this vault.");
+                default-color: Theme.callout-warn-text;
+                default-font-size: 12.5px;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 6px;
+                Btn { small: true; label: "Download kit"; clicked => { AuthBridge.save-kit(); } }
+                Btn { small: true; kind: 4; label: "I saved it"; clicked => { AuthBridge.kit-saved(); } }
+            }
+        }
+    }
+}
+
+// Settings → Account: what an account is for and how to get one, or the account of the open vault and what it waits for.
+component AccountPage inherits VerticalLayout {
+    property <AccountState> state: AuthBridge.account-state;
+    property <bool> offline: Prefs.sync-label == "Offline";
+    spacing: 26px;
+    if root.state == AccountState.none: SetSection {
+        title: "What an account gives you";
+        SetRow { tile: Icons.retry; label: "The same vault on every device"; tip: "Hosts, keys and rules stay in sync. The server only ever sees encrypted data."; }
+        SetRow { rule: true; tile: Icons.shield; tile-tone: Tone.ok; label: "Your Secret Key stays with you"; tip: "A Secret Key and your master password open the vault. We never see either."; }
+        SetRow { rule: true; tile: Icons.archive; tile-tone: Tone.warn; label: "An Emergency Kit to get back in"; tip: "A PDF with everything a new device needs, except your master password."; }
+    }
+    if root.state == AccountState.none: SetSection {
+        step: 2;
+        title: "Move this vault to an account";
+        hint: "Setting up an account always starts a new, empty vault. Nothing is moved for you.";
+        SetRow {
+            number: "1";
+            label: "Export a backup";
+            tip: "An encrypted file with your hosts, keys, known hosts and forwards.";
+            Btn { label: "Export backup…"; icon: Icons.download; icon-size: 14px; clicked => { BackupBridge.open-export(false); } }
+        }
+        SetRow {
+            rule: true;
+            number: "2";
+            label: "Sign in or set up from the lock screen";
+            tip: "Your current vault stays on this device as altor.db.bak.";
+            Btn { label: "Go to sign-in"; icon: Icons.lock; icon-size: 14px; clicked => { AuthBridge.go-to-sign-in(); } }
+        }
+        SetRow { rule: true; number: "3"; label: "Restore the backup"; tip: "In Settings → Backup, choose Merge into this vault."; }
+    }
+    if root.state == AccountState.signed-out: AuthCallout {
+        AuthNote { text: "You're signed out on this device. Your data is still here, and your offline changes will sync after you sign in again."; }
+    }
+    if root.state != AccountState.none && AuthBridge.kit-reminder: KitReminder { }
+    if root.state != AccountState.none && root.state != AccountState.signed-out: SetSection {
+        title: "Signed in on this device";
+        SetRow {
+            tile: Icons.user;
+            label: AuthBridge.account-login;
+            tip: AuthBridge.account-host + " · " + (root.state == AccountState.unfinished ? "not connected yet" : root.offline ? "changes sync when you reconnect" : Prefs.sync-status.to-lowercase());
+            Badge {
+                dot: true;
+                tone: root.state == AccountState.unfinished || root.offline ? Tone.warn : Tone.ok;
+                text: root.state == AccountState.unfinished ? "Not connected" : root.offline ? "Offline" : "Connected";
+            }
+        }
+        if root.state == AccountState.unfinished: SetRow {
+            rule: true;
+            label: "Setup didn't finish";
+            tip: "This vault isn't connected to the account yet";
+            Btn { label: "Cancel setup"; kind: 4; clicked => { AuthBridge.cancel-setup(); } }
+            Btn { label: "Finish connecting…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
+        }
+        if root.state == AccountState.new-password: SetRow {
+            rule: true;
+            label: "Your credentials were changed on another device";
+            tip: "This device needs the master password to keep syncing";
+            Btn { label: "Enter password…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
+        }
+    }
+    if root.state == AccountState.signed-out: AccountSignInAgain { }
 }
 
 // One run of a monospace sample line: `run` in `ink`, starting `at` characters in. Slint puts a text's origin on a
@@ -691,8 +799,9 @@ export component SettingsPage inherits Rectangle {
     property <int> section: Prefs.section;
     // Leaves Settings.
     callback back();
-    property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About", "Backup"];
-    property <[string]> subs: ["", "", AuthBridge.account-state != AccountState.none ? "End-to-end encrypted. The server only sees ciphertext." : "Optional · your own altor-server, which only ever sees encrypted data", "", "", "Move your vault between Local, Self-hosted and Altor Cloud, or keep a copy offline"];
+    property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About", "Backup", "Account"];
+    property <[string]> subs: ["", "", AuthBridge.account-state != AccountState.none ? "End-to-end encrypted. The server only sees ciphertext." : "Optional · your own altor-server, which only ever sees encrypted data", "", "", "Move your vault between Local, Self-hosted and Altor Cloud, or keep a copy offline",
+        AuthBridge.account-state != AccountState.none ? "End-to-end encrypted. The server only sees ciphertext." : "Optional · sync through an account, end-to-end encrypted"];
     // Sync was switched on here: the server fields stay open while it is checked, also when that fails.
     property <bool> sync-open;
     property <int> wanted: Prefs.open-section;
@@ -1019,6 +1128,10 @@ export component SettingsPage inherits Rectangle {
                     alignment: start;
                     AboutSlint { width: 160px; }
                 }
+            }
+            if root.section == 6: VerticalLayout {
+                SetHead { title: root.names[6]; sub: root.subs[6]; }
+                AccountPage { }
             }
             if root.section == 5: BackupSection {
                 SetHead { title: root.names[5]; sub: root.subs[5]; }

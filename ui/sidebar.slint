@@ -752,7 +752,7 @@ export component Sidebar inherits Rectangle {
                 x: 8px;
                 width: Theme.sidebar-width - 16px;
                 to-y: Prefs.section == 1 ? terminal-row.y : Prefs.section == 2 ? sync-row.y : Prefs.section == 3 ? security-row.y
-                    : Prefs.section == 5 ? backup-row.y : Prefs.section == 4 ? about-row.y : appearance-row.y;
+                    : Prefs.section == 6 ? account-row.y : Prefs.section == 5 ? backup-row.y : Prefs.section == 4 ? about-row.y : appearance-row.y;
             }
             BackRow { x: 8px; y: 4px; width: Theme.sidebar-width - 16px; clicked => { root.settings-back(); } }
             // Rows of 36 under labels of 17.39, each label 14 under what precedes it and 4 over its first row.
@@ -761,10 +761,11 @@ export component Sidebar inherits Rectangle {
             terminal-row := NavRow { x: 8px; y: 111.39px; width: Theme.sidebar-width - 16px; text: "Terminal"; icon: Icons.termsq; icon-tint: Theme.ok; active: Prefs.section == 1; clicked => { Prefs.section = 1; } }
             SetNavLabel { x: 8px; y: 161.39px; width: Theme.sidebar-width - 16px; text: "Vault"; }
             sync-row := NavRow { x: 8px; y: 182.78px; width: Theme.sidebar-width - 16px; text: "Sync"; icon: Icons.retry; icon-tint: Theme.violet; active: Prefs.section == 2; clicked => { Prefs.section = 2; } }
-            security-row := NavRow { x: 8px; y: 218.78px; width: Theme.sidebar-width - 16px; text: "Security"; icon: Icons.lock; icon-tint: Theme.danger; active: Prefs.section == 3; clicked => { Prefs.section = 3; } }
-            backup-row := NavRow { x: 8px; y: 254.78px; width: Theme.sidebar-width - 16px; text: "Backup"; icon: Icons.archive; icon-tint: Theme.warn; active: Prefs.section == 5; clicked => { Prefs.section = 5; } }
-            SetNavLabel { x: 8px; y: 304.78px; width: Theme.sidebar-width - 16px; text: "Other"; }
-            about-row := NavRow { x: 8px; y: 326.17px; width: Theme.sidebar-width - 16px; text: "About"; icon: Icons.info; icon-tint: Theme.muted; active: Prefs.section == 4; clicked => { Prefs.section = 4; } }
+            account-row := NavRow { x: 8px; y: 218.78px; width: Theme.sidebar-width - 16px; text: "Account"; icon: Icons.user; active: Prefs.section == 6; clicked => { Prefs.section = 6; } }
+            security-row := NavRow { x: 8px; y: 254.78px; width: Theme.sidebar-width - 16px; text: "Security"; icon: Icons.lock; icon-tint: Theme.danger; active: Prefs.section == 3; clicked => { Prefs.section = 3; } }
+            backup-row := NavRow { x: 8px; y: 290.78px; width: Theme.sidebar-width - 16px; text: "Backup"; icon: Icons.archive; icon-tint: Theme.warn; active: Prefs.section == 5; clicked => { Prefs.section = 5; } }
+            SetNavLabel { x: 8px; y: 340.78px; width: Theme.sidebar-width - 16px; text: "Other"; }
+            about-row := NavRow { x: 8px; y: 362.17px; width: Theme.sidebar-width - 16px; text: "About"; icon: Icons.info; icon-tint: Theme.muted; active: Prefs.section == 4; clicked => { Prefs.section = 4; } }
         }
     }
     // The vault footer: who is signed in and how the vault syncs (opens Settings → Security), Settings, Lock.

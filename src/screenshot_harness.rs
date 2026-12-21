@@ -44,7 +44,14 @@
 //!   the locked demo vault, drawn as an account's: auth-unlock-account, auth-unlock-self (on a server of one's own),
 //!   auth-unlock-key (its Secret Key asked for), auth-unlock-key-wrong; auth-replace (the question before an account
 //!   replaces the demo vault); once open: account-new-password, account-new-key, account-finish, account-finish-code,
-//!   account-finish-out, settings-account, settings-signed-out, settings-signed-out-key;
+//!   account-finish-out; settings-sync-account (Settings → Sync of an account's vault); Settings → Account:
+//!   settings-account, settings-account-none (the demo vault, which has none), settings-account-offline,
+//!   settings-account-kit (the kit not saved yet), settings-account-unfinished, settings-signed-out,
+//!   settings-signed-out-key;
+//! - setting an account up, first run: auth-setup (the form empty), auth-setup-link, auth-setup-code (a code alone, its
+//!   server and login typed), auth-setup-busy, auth-setup-finishing, auth-setup-offline, auth-setup-invalid, auth-kit
+//!   (the Emergency Kit), auth-kit-saved, auth-kit-failed, auth-kit-later (its dialog); over the locked demo vault:
+//!   auth-setup-vault, auth-replace-setup;
 //! - more of the lock screen's motion:
 //!   motion-auth-mode (first run, Local to Self-hosted), motion-auth-view (first run, Local's restore view),
 //!   motion-auth-enter (the open vault locks). The first-run pages need `ALTOR_NO_SEED=1` and an empty data directory;
@@ -168,13 +175,14 @@ const SECTION_SYNC: i32 = 2;
 const SECTION_SECURITY: i32 = 3;
 const SECTION_ABOUT: i32 = 4;
 const SECTION_BACKUP: i32 = 5;
+const SECTION_ACCOUNT: i32 = 6;
 /// Where the Export dialog's "Use my master password" switch sits (window points).
 const EXPORT_SAME_SWITCH: (f32, f32) = (465.0, 464.0);
 /// When the demo vault's copy was left behind by a replace: Dec 8 2026, 12:00 UTC.
 const OLD_VAULT_REPLACED_AT: u64 = 1_796_731_200;
 /// Lock-screen pages: they show once the lock screen is up, the vault still locked. The first-run ones run without the
 /// demo vault (`ALTOR_NO_SEED`); the others keep it locked (`LOCKED_VAULT_PAGES`).
-const LOCK_PAGES: [&str; 21] = [
+const LOCK_PAGES: [&str; 34] = [
     "auth-local",
     "auth-local-restore",
     "auth-unlock",
@@ -196,8 +204,21 @@ const LOCK_PAGES: [&str; 21] = [
     "auth-unlock-key",
     "auth-unlock-key-wrong",
     "auth-replace",
+    "auth-setup",
+    "auth-setup-link",
+    "auth-setup-code",
+    "auth-setup-busy",
+    "auth-setup-finishing",
+    "auth-setup-offline",
+    "auth-setup-invalid",
+    "auth-setup-vault",
+    "auth-replace-setup",
+    "auth-kit",
+    "auth-kit-saved",
+    "auth-kit-failed",
+    "auth-kit-later",
 ];
-const LOCKED_VAULT_PAGES: [&str; 8] = [
+const LOCKED_VAULT_PAGES: [&str; 10] = [
     "auth-unlock",
     "auth-switch",
     "export-locked",
@@ -206,6 +227,8 @@ const LOCKED_VAULT_PAGES: [&str; 8] = [
     "auth-unlock-key",
     "auth-unlock-key-wrong",
     "auth-replace",
+    "auth-setup-vault",
+    "auth-replace-setup",
 ];
 /// How long after the lock screen comes up a lock-screen page sets itself up: the window is showing by then.
 const LOCK_SCREEN_AFTER: Duration = Duration::from_millis(400);
@@ -217,6 +240,9 @@ const SYNC_TOKEN: &str = "altor_tk_8a7d6f";
 const CONNECTED_FOR: Duration = Duration::from_secs(11 * 60);
 const PROBE_ANSWER: &str = "altor-server 0.3.1 · access-token mode · 38 ms";
 const ACCOUNT_EMAIL: &str = "tu@altor.dev";
+/// Reads as a setup link; no server knows its code.
+const SETUP_LINK: &str = "altor://setup?server=https%3A%2F%2Fapi-shell.altor.dev&login=tu%40altor.dev&code=9F2K-7QXM-31PD";
+const SETUP_CODE: &str = "9F2K-7QXM-31PD";
 /// Reads as a Secret Key; no account has it.
 const ACCOUNT_KEY: &str = "A1-QX7M2K-9TR4V-WB3HN-6PZDY-F8CJE-5GSKA2-W";
 
@@ -572,7 +598,61 @@ fn show_on_lock_screen(ui: &App, page: &str, scale: f32) {
             b.set_replace_action(format!("Signing in as {ACCOUNT_EMAIL}").into());
             later(ui, DIALOG_AFTER, |ui| overlay::show_modal(ui, "account-replace"));
         }
+        page if page.starts_with("auth-setup") || page == "auth-replace-setup" => setup_form(ui, page),
+        page if page.starts_with("auth-kit") => {
+            b.set_mode(AuthMode::Cloud);
+            b.set_kit_secret_key(ACCOUNT_KEY.into());
+            b.set_kit_open(true);
+            match page {
+                "auth-kit-saved" => b.set_kit_file(format!("Altor-Emergency-Kit-{ACCOUNT_EMAIL}.pdf").into()),
+                "auth-kit-failed" => b.set_kit_error("Couldn't save the file. Pick another folder and try again.".into()),
+                "auth-kit-later" => later(ui, DIALOG_AFTER, |ui| overlay::show_modal(ui, "account-kit-later")),
+                _ => {}
+            }
+        }
         // auth-local, auth-unlock: the lock screen as it comes up.
+        _ => {}
+    }
+}
+
+/// The setup form as `page` shows it: from the Altor Cloud tab with a link, from the Self-hosted one with a code.
+fn setup_form(ui: &App, page: &str) {
+    let (b, v) = (ui.global::<AuthBridge>(), ui.global::<VaultUi>());
+    b.set_mode(if page == "auth-setup-code" { AuthMode::SelfHosted } else { AuthMode::Cloud });
+    b.set_setup_code_open(true);
+    b.set_setup_host("api-shell.altor.dev".into());
+    if page == "auth-setup" {
+        return;
+    }
+    b.set_setup_text(SETUP_LINK.into());
+    if page != "auth-setup-link" {
+        v.set_password("Correct-horse-battery-7".into());
+        v.set_confirm("Correct-horse-battery-7".into());
+    }
+    match page {
+        "auth-setup-code" => {
+            b.set_setup_text(SETUP_CODE.into());
+            b.set_setup_server(SYNC_URL.into());
+            b.set_setup_login("alex".into());
+            b.set_probe(ProbeKind::Ok);
+            b.set_probe_text("altor-server · accounts mode".into());
+        }
+        "auth-setup-busy" => b.set_setup_status(AuthStatus { busy: true, error: "".into() }),
+        "auth-setup-finishing" => {
+            b.set_setup_status(AuthStatus { busy: true, error: "".into() });
+            b.set_setup_finishing(true);
+        }
+        "auth-setup-offline" => {
+            b.set_setup_pending(crate::account::setup_pending(&altor_shell_core::account::AccountError::Offline, crate::account::ALTOR_CLOUD_URL).into());
+        }
+        "auth-setup-invalid" => {
+            b.set_setup_status(refused("This setup code is invalid or already used."));
+            b.set_setup_note("Ask for a new setup code. Nothing on this device was changed.".into());
+        }
+        "auth-replace-setup" => {
+            b.set_replace_action(format!("Setting up {ACCOUNT_EMAIL}").into());
+            later(ui, DIALOG_AFTER, |ui| overlay::show_modal(ui, "account-replace"));
+        }
         _ => {}
     }
 }
@@ -609,9 +689,9 @@ fn account_vault(ui: &App, mode: AuthMode, key: bool) {
     }
 }
 
-/// Settings → Sync as an account vault in `state` shows it.
+/// Settings → Account as an account vault in `state` shows it.
 fn account_settings(ui: &App, state: AccountState) {
-    settings_page(ui, SECTION_SYNC);
+    settings_page(ui, SECTION_ACCOUNT);
     let (b, p) = (ui.global::<AuthBridge>(), ui.global::<Prefs>());
     b.set_account_state(state);
     b.set_account_login("alex".into());
@@ -1400,6 +1480,21 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
         "settings-terminal" => settings_page(ui, SECTION_TERMINAL),
         "settings-sync" => settings_page(ui, SECTION_SYNC),
         "settings-account" => account_settings(ui, AccountState::SignedIn),
+        "settings-sync-account" => {
+            account_settings(ui, AccountState::SignedIn);
+            settings_page(ui, SECTION_SYNC);
+        }
+        "settings-account-none" => settings_page(ui, SECTION_ACCOUNT),
+        "settings-account-offline" => {
+            account_settings(ui, AccountState::SignedIn);
+            ui.global::<Prefs>().set_sync_label("Offline".into());
+            ui.global::<Prefs>().set_sync_status("Offline".into());
+        }
+        "settings-account-kit" => {
+            account_settings(ui, AccountState::SignedIn);
+            ui.global::<AuthBridge>().set_kit_reminder(true);
+        }
+        "settings-account-unfinished" => account_settings(ui, AccountState::Unfinished),
         "settings-signed-out" => account_settings(ui, AccountState::SignedOut),
         "settings-signed-out-key" => {
             account_settings(ui, AccountState::SignedOut);

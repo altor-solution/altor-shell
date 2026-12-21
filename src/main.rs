@@ -1,6 +1,7 @@
 //! altor-shell desktop app: one window with a title bar, a sidebar and any number of local terminals in tabs.
 
 mod account;
+mod account_kit;
 mod app_ctx;
 mod auth_ui;
 mod backup_ui;
