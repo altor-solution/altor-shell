@@ -3,7 +3,7 @@
 //! Exports write an encrypted `.altorbackup` file into Downloads; restores read one (or an old vault file) and add
 //! its items to the open vault, or replace the vault with them. The vault lives on the UI thread, so everything that
 //! reads files or runs Argon2 works on a handle of its own on a worker thread and reports back through `done` on the
-//! event loop. `PREVIEW`, `not_built` and `finish` stay for the lock screen's seams that are not built yet.
+//! event loop.
 
 use std::cell::RefCell;
 use std::fs::{self, File, OpenOptions};
@@ -16,22 +16,17 @@ use altor_shell_core::backup::{self, BackupError, Mode, Payload, Rows};
 use altor_shell_core::store::Store;
 use altor_shell_core::vault::{ChangeListener, KEY_LEN, KIND_FORWARD, KIND_GROUP, KIND_HOST, KIND_KEY, KIND_KNOWN_HOST, KdfParams, Vault, VaultError};
 use altor_shell_core::{settings, store, sync};
-use slint::{ComponentHandle, ModelRc, Timer, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
-use crate::{App, BackupBridge, BackupCounts, BackupFile, BackupIncludes, BackupKindRow, BackupStatus, OldVault, Ov, files, overlay, vault_ui};
+use crate::device_secrets::DeviceSecrets;
+use crate::{App, BackupBridge, BackupCounts, BackupFile, BackupIncludes, BackupKindRow, BackupStatus, OldVault, Ov, account, files, overlay, vault_ui};
 
-/// Debug builds simulate the seams that are not built yet; release builds refuse them.
-pub(crate) const PREVIEW: bool = cfg!(debug_assertions);
-/// What a seam that is not built yet answers in a release build.
+/// What a button whose work is not built yet answers.
 pub(crate) const NOT_BUILT: &str = "Not available in this build yet.";
 /// Fewest characters a backup password may have.
 const MIN_BACKUP_PASSWORD_CHARS: usize = 10;
-
-pub(crate) fn not_built<T>() -> Result<T, String> {
-    Err(NOT_BUILT.to_owned())
-}
 
 /// The last part of `path`, or "" when it has none.
 pub(crate) fn file_name_of(path: &Path) -> String {
@@ -511,21 +506,6 @@ fn last_export_text() -> String {
     format!("{} · {} items · {name}", files::format_modified(secs_of(last.at), now_secs(), 0), last.items)
 }
 
-/// Runs `done` with `result`: after `delay` on the event loop in a preview (while the window exists), at once
-/// otherwise.
-pub(crate) fn finish<R: 'static>(ui: &App, preview: bool, delay: Duration, result: R, done: impl FnOnce(&App, R) + 'static) {
-    if !preview {
-        done(ui, result);
-        return;
-    }
-    let weak = ui.as_weak();
-    Timer::single_shot(delay, move || {
-        if let Some(ui) = weak.upgrade() {
-            done(&ui, result);
-        }
-    });
-}
-
 // ---------------------------------------------------------------------------------------------
 // Seams
 
@@ -597,7 +577,7 @@ fn export_to(dir: &Path, source: ExportSource, include: Includes, password: Opti
     let (payload, skipped) = match source {
         ExportSource::Open { store, key } => {
             let vault = match master {
-                Some(master) => Vault::unlock(store, master).map_err(|e| match e {
+                Some(master) => account::open_to_read(store, master, vault_ui::device_secrets().as_ref()).map_err(|e| match e {
                     VaultError::WrongPassword => "Wrong master password.".to_owned(),
                     other => backup_error_text(&BackupError::Vault(other), false),
                 })?,
@@ -607,7 +587,7 @@ fn export_to(dir: &Path, source: ExportSource, include: Includes, password: Opti
         }
         ExportSource::File(path) => {
             let master = master.ok_or("Enter the master password of the current vault.")?;
-            let (all, skipped) = backup::open_vault_file(&path, master).map_err(|e| match e {
+            let (all, skipped) = open_vault_file(&path, master, vault_ui::device_secrets().as_ref()).map_err(|e| match e {
                 BackupError::WrongPassword => "Wrong master password.".to_owned(),
                 other => backup_error_text(&other, true),
             })?;
@@ -738,7 +718,7 @@ fn backup_error_text(e: &BackupError, vault_file: bool) -> String {
         BackupError::WrongPassword if vault_file => "That password doesn't open this vault file.".to_owned(),
         BackupError::Io(e) => io_error_text(e, "read the file"),
         BackupError::Vault(VaultError::SecretKeyRequired) => {
-            "This vault belongs to an account and needs its Secret Key, which cannot be entered here yet.".to_owned()
+            "This vault file also needs its Secret Key, which isn't on this device.".to_owned()
         }
         other => other.to_string(),
     }
@@ -775,10 +755,15 @@ struct Opened {
     exported: Option<(i64, usize, u64)>,
 }
 
+/// Reads a vault file with its master password; one of an account also with its Secret Key, when `secrets` has it.
+fn open_vault_file(path: &Path, password: &str, secrets: &dyn DeviceSecrets) -> Result<(Payload, usize), BackupError> {
+    backup::open_vault_file_with(path, password, |store| account::stored_key(store, secrets).key)
+}
+
 /// Reads a backup file, or an old vault file with its master password. Runs Argon2: call off the UI thread.
 fn read_backup(path: &Path, is_vault: bool, password: &str) -> Result<Opened, BackupError> {
     if is_vault {
-        let (payload, skipped) = backup::open_vault_file(path, password)?;
+        let (payload, skipped) = open_vault_file(path, password, vault_ui::device_secrets().as_ref())?;
         return Ok(Opened { payload, skipped, exported: None });
     }
     // Refused before it is read into memory.
@@ -1363,6 +1348,22 @@ mod tests {
         open.reload(&written).unwrap();
         assert_eq!(host_labels(&open), ["db"], "the vault is exactly the backup");
         assert_eq!(host_labels(&open_vault(&bak, MASTER)), ["cache", "web"], "what it held is kept");
+    }
+
+    #[test]
+    fn an_old_vault_file_of_an_account_opens_with_the_secret_key_kept_here_or_says_what_is_missing() {
+        use crate::account::tests::{PW, account_vault, label};
+        let (device, secrets) = (TempDir::new("account-bak"), crate::device_secrets::tests::MemDeviceSecrets::default());
+        let file = device.0.join("altor.db.bak");
+        let key = altor_shell_core::secret_key::SecretKey::generate().unwrap();
+        drop(account_vault(&file, &key));
+
+        let missing = open_vault_file(&file, PW, &secrets).err().unwrap();
+        assert_eq!(backup_error_text(&missing, true), "This vault file also needs its Secret Key, which isn't on this device.");
+
+        secrets.set_secret_key(&label(), &key).unwrap();
+        assert_eq!(open_vault_file(&file, PW, &secrets).unwrap().0.hosts.len(), 1);
+        assert!(matches!(open_vault_file(&file, "wrong", &secrets), Err(BackupError::WrongPassword)));
     }
 
     #[test]

@@ -6,6 +6,8 @@ import { Btn, Field, Sw, Seg, Tone, ToneColor, PageHeader } from "controls.slint
 import { VaultUi, FieldLabel } from "vault-unlock.slint";
 import { Nav } from "vault.slint";
 import { BackupBridge, BackupSection } from "backup.slint";
+import { AccountState, AuthBridge, AuthCallout, AuthError } from "auth-parts.slint";
+import { AuthNote } from "auth-account.slint";
 
 // A terminal theme the settings page offers: its name, its background (the swatch) and text colour, and the colours
 // its sample draws a prompt, a path, a script and a comment in.
@@ -39,8 +41,8 @@ export global Prefs {
     callback toggle-picked(string, bool);
     // Security: open the change-password dialog.
     callback change-password();
-    // How long "Remember on this device" says the key is kept while it is on: a label this session only, the key itself
-    // stays in the OS keychain until it is turned off.
+    // How long "Remember on this device" keeps the vault key while it is on; past it the next start asks for the
+    // master password.
     in-out property <string> remember-for: "For 7 days";
     // The Remember list is about to open: fill Ov.sel-options.
     callback remember-open();
@@ -330,6 +332,169 @@ export component SetSection inherits Rectangle {
     }
 }
 
+// A value that cannot be edited here, before a lock.
+component LockedValue inherits Rectangle {
+    in property <string> text;
+    in property <bool> mono;
+    height: Theme.input-height;
+    border-radius: Theme.radius-input;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.line;
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text { text: root.text; color: Theme.muted; font-family: root.mono ? Theme.mono : Theme.sans; font-size: Theme.font-md; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            Icon { source: Icons.lock; width: 14px; height: 14px; tint: Theme.dim; }
+        }
+    }
+}
+
+// A new session for the account of the open vault. The Secret Key and the two-step code are asked for when needed.
+component AccountSignInAgain inherits SetSection {
+    property <bool> busy: AuthBridge.again-status.busy;
+    in-out property <string> password;
+    in-out property <string> secret-key;
+    in-out property <string> code;
+    function edited() {
+        AuthBridge.again-status = { busy: false, error: "" };
+    }
+    function submit() {
+        AuthBridge.sign-in-again(root.password, root.secret-key, root.code);
+    }
+    step: 2;
+    title: "Sign in again";
+    VerticalLayout {
+        padding: 17px;
+        spacing: 14px;
+        HorizontalLayout {
+            spacing: 12px;
+            FieldLabel { width: (parent.width - 12px) / 2; text: "Server"; LockedValue { text: AuthBridge.account-server; mono: true; } }
+            FieldLabel { width: (parent.width - 12px) / 2; text: "Login"; LockedValue { text: AuthBridge.account-login; } }
+        }
+        HorizontalLayout {
+            alignment: start;
+            FieldLabel {
+                width: 380px;
+                text: "Master password";
+                Field {
+                    placeholder: "Master password";
+                    password: true;
+                    revealable: true;
+                    enabled: !root.busy;
+                    text <=> root.password;
+                    edited => { root.edited(); }
+                    accepted => { root.submit(); }
+                }
+            }
+        }
+        if !AuthBridge.again-needs-key: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                Icon { source: Icons.key; width: 13px; height: 13px; tint: Theme.ok; }
+            }
+            Text { text: "Secret Key found on this device"; color: Theme.ok; font-size: Theme.font-sm; vertical-alignment: center; }
+        }
+        if AuthBridge.again-needs-key: FieldLabel {
+            text: "Secret Key";
+            Field {
+                placeholder: "A1-XXXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX-X";
+                mono: true;
+                enabled: !root.busy;
+                text <=> root.secret-key;
+                hint: "In your Emergency Kit, or in Settings → Account on a signed-in device.";
+                edited(t) => {
+                    root.secret-key = AuthBridge.format-secret-key(t);
+                    root.edited();
+                }
+                accepted => { root.submit(); }
+            }
+        }
+        if AuthBridge.again-needs-code: FieldLabel {
+            text: "Two-step code";
+            Field {
+                placeholder: "6-digit code from your authenticator app";
+                mono: true;
+                enabled: !root.busy;
+                text <=> root.code;
+                edited(t) => {
+                    root.code = AuthBridge.code-digits(t);
+                    root.edited();
+                }
+                accepted => { root.submit(); }
+                init => { self.focus-input(); }
+            }
+        }
+        if AuthBridge.again-status.error != "": AuthError { text: AuthBridge.again-status.error; }
+        HorizontalLayout {
+            alignment: start;
+            Btn {
+                label: root.busy ? "Signing in…" : AuthBridge.sign-in-wait > 0 ? "Try again in " + AuthBridge.sign-in-wait + " s" : "Sign in";
+                kind: 1;
+                busy: root.busy;
+                enabled: AuthBridge.sign-in-wait == 0;
+                clicked => { root.submit(); }
+            }
+        }
+    }
+}
+
+// Settings → Sync for a vault that belongs to an account: how it syncs, and what the account waits for.
+component AccountSync inherits VerticalLayout {
+    property <AccountState> state: AuthBridge.account-state;
+    spacing: 26px;
+    if root.state == AccountState.signed-out: AuthCallout {
+        AuthNote { text: "You're signed out on this device. Your data is still here, and your offline changes will sync after you sign in again."; }
+    }
+    SetSection {
+        title: "Sync";
+        SetRow {
+            label: "Synced via your account";
+            tip: AuthBridge.account-login + " on " + AuthBridge.account-host;
+        }
+        SetRow {
+            rule: true;
+            label: "Status";
+            tip: Prefs.sync-status;
+            tip-color: Prefs.sync-tone == Tone.danger || Prefs.sync-tone == Tone.warn ? ToneColor.ink(Prefs.sync-tone) : Theme.muted;
+            Btn {
+                kind: 1;
+                label: Prefs.sync-spinning ? "Syncing…" : "Sync now";
+                icon: Icons.retry;
+                icon-size: 14px;
+                busy: Prefs.sync-spinning;
+                enabled: Prefs.sync-on;
+                clicked => { Prefs.sync-now(); }
+            }
+        }
+        if Prefs.sync-last-error != "": VerticalLayout {
+            padding-left: 18px;
+            padding-right: 18px;
+            padding-bottom: 12px;
+            Text { text: Prefs.sync-last-error; color: Theme.dim; font-size: Theme.font-sm; wrap: word-wrap; }
+        }
+        if root.state == AccountState.unfinished: SetRow {
+            rule: true;
+            label: "Setup didn't finish";
+            tip: "This vault isn't connected to the account yet";
+            Btn { label: "Cancel setup"; kind: 4; clicked => { AuthBridge.cancel-setup(); } }
+            Btn { label: "Finish connecting…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
+        }
+        if root.state == AccountState.new-password: SetRow {
+            rule: true;
+            label: "Your credentials were changed on another device";
+            tip: "This device needs the master password to keep syncing";
+            Btn { label: "Enter password…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
+        }
+    }
+    if root.state == AccountState.signed-out: AccountSignInAgain { }
+}
+
 // The page's header (title, and a sub-line on some pages) with the 22 px under it; it rises in as the page shows.
 component SetHead inherits Rectangle {
     in property <string> title;
@@ -527,7 +692,7 @@ export component SettingsPage inherits Rectangle {
     // Leaves Settings.
     callback back();
     property <[string]> names: ["Appearance", "Terminal", "Sync", "Security", "About", "Backup"];
-    property <[string]> subs: ["", "", "Optional · your own altor-server, which only ever sees encrypted data", "", "", "Move your vault between Local, Self-hosted and Altor Cloud, or keep a copy offline"];
+    property <[string]> subs: ["", "", AuthBridge.account-state != AccountState.none ? "End-to-end encrypted. The server only sees ciphertext." : "Optional · your own altor-server, which only ever sees encrypted data", "", "", "Move your vault between Local, Self-hosted and Altor Cloud, or keep a copy offline"];
     // Sync was switched on here: the server fields stay open while it is checked, also when that fails.
     property <bool> sync-open;
     property <int> wanted: Prefs.open-section;
@@ -685,7 +850,8 @@ export component SettingsPage inherits Rectangle {
             }
             if root.section == 2: VerticalLayout {
                 SetHead { title: root.names[2]; sub: root.subs[2]; }
-                SetSection {
+                if AuthBridge.account-state != AccountState.none: AccountSync { }
+                if AuthBridge.account-state == AccountState.none: SetSection {
                     SetRow {
                         label: "Enable sync";
                         tip: "Keep hosts, keys and rules the same on every device";
@@ -699,7 +865,7 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
                 // The server and the danger zone fold away while sync is off and nothing is set up.
-                Collapse {
+                if AuthBridge.account-state == AccountState.none: Collapse {
                     open: root.sync-open || Prefs.sync-enabled || Prefs.sync-url != "" || Prefs.sync-token-saved || Prefs.sync-mismatch;
                     VerticalLayout {
                         padding-top: 26px;

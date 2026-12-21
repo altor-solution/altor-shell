@@ -10,6 +10,9 @@ export enum AuthMode { local, self-hosted, cloud }
 export enum AuthView { unlock, setup, restore }
 // The Self-hosted address check under the URL field.
 export enum ProbeKind { idle, checking, ok, bad }
+// The account of the open vault: `none` for a vault without one; `unfinished` is a setup that was cut off, and
+// `new-password` a master password (or Secret Key) changed on another device.
+export enum AccountState { none, signed-in, signed-out, unfinished, new-password }
 // Busy / error state of a view whose work runs in Rust.
 export struct AuthStatus { busy: bool, error: string }
 
@@ -65,9 +68,11 @@ export global AuthBridge {
     in property <string> restore-file-name;
     // Account server of the Cloud sign-in.
     in-out property <string> cloud-server: "https://api-shell.altor.dev";
-    // What "Paste add-device link" fills in.
+    in-out property <bool> cloud-server-open;
+    // What "Paste add-device link" fills in; the form shown takes both when the tick is bumped.
     in-out property <string> cloud-fill-email;
     in-out property <string> cloud-fill-sk;
+    in property <int> cloud-fill-tick;
     // Bumped by Rust a moment after a tab or view slid in: the view shown then puts the focus in its first field.
     in property <int> focus-tick;
     // Replacing this device's vault: "Signing in as alex", and whether it is under way.
@@ -75,10 +80,24 @@ export global AuthBridge {
     in property <bool> replace-busy;
     // The prompt for the master password another device set.
     in-out property <AuthStatus> new-password-status;
+    // It was the Secret Key that changed, perhaps the password with it.
+    in property <bool> new-password-key-changed;
     // The prompt that finishes an account setup: the server's host, and whether it could not be reached just now.
     in property <string> finish-server;
     in-out property <AuthStatus> finish-status;
     in property <bool> finish-offline;
+    // The server knows nothing of the setup, so its setup code can be entered again; it has the account under another
+    // master password, so the way out is told.
+    in property <bool> finish-ask-code;
+    in property <bool> finish-way-out;
+    // Settings → Sync: the account of the open vault, and signing in to it again on this device.
+    in property <AccountState> account-state;
+    in property <string> account-login;
+    in property <string> account-server;
+    in property <string> account-host;
+    in-out property <AuthStatus> again-status;
+    in property <bool> again-needs-key;
+    in property <bool> again-needs-code;
     // The vault opened: the screen fades out and grows a little before it is removed.
     in property <bool> leaving;
 
@@ -93,6 +112,8 @@ export global AuthBridge {
     // email, master password, Secret Key, account server, remember.
     callback cloud-sign-in(string, string, string, string, bool);
     callback cloud-totp(string);
+    // The user left a sign-in that waited for them: its password is dropped.
+    callback forget-sign-in();
     callback paste-add-device-link();
     // master password, Secret Key, remember.
     callback account-unlock-with-key(string, string, bool);
@@ -101,6 +122,13 @@ export global AuthBridge {
     callback submit-new-password(string);
     // master password.
     callback finish-connecting(string);
+    // master password, setup code or setup link.
+    callback finish-with-code(string, string);
+    callback cancel-setup();
+    // Opens the prompt the account waits for.
+    callback account-attention();
+    // master password, Secret Key ("" unless asked for), two-step code (the same).
+    callback sign-in-again(string, string, string);
     callback pick-restore-file();
     // backup password, use it as the master password, master password, remember.
     callback restore-local(string, bool, string, bool);
@@ -523,14 +551,15 @@ export component AuthCallout inherits Rectangle {
 export component AuthError inherits HorizontalLayout {
     in property <string> text;
     in property <bool> centred;
-    height: 18.13px;
+    min-height: 18.13px;
     spacing: 8px;
     alignment: root.centred ? center : start;
     VerticalLayout {
-        alignment: center;
+        padding-top: 2px;
+        alignment: start;
         Icon { source: Icons.triangle-alert; width: 14px; height: 14px; tint: Theme.danger; }
     }
-    Text { text: root.text; color: Theme.danger; font-size: 12.5px; vertical-alignment: center; }
+    Text { text: root.text; color: Theme.danger; font-size: 12.5px; wrap: word-wrap; vertical-alignment: center; }
 }
 
 // The big primary button of a view (`.btn-pri.big`): 38 px, the mode's colour. Busy: the refresh glyph turning

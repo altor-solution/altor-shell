@@ -2,13 +2,14 @@ import { Theme, Ease } from "theme.slint";
 import { Icon, Icons } from "primitives.slint";
 import { Btn, DashedFrame } from "controls.slint";
 import { VaultUi } from "vault-unlock.slint";
+import { Ov } from "state.slint";
 import {
-    AuthMode, AuthView, ProbeKind, AuthStatus, AuthBridge, AuthLook, AuthFocus, AuthSnap, AuthLink, AuthLabel, AuthField,
+    AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, AuthBridge, AuthLook, AuthFocus, AuthSnap, AuthLink, AuthLabel, AuthField,
     AuthToggle, AuthCallout, AuthError, AuthButton, AuthMeter, AuthLinks, AuthBack, AuthViewBody, AuthIdCard
 } from "auth-parts.slint";
 import { AuthAccountForm, AuthAccountUnlock } from "auth-account.slint";
 
-export { AuthMode, AuthView, ProbeKind, AuthStatus, AuthBridge }
+export { AuthMode, AuthView, ProbeKind, AuthStatus, AccountState, AuthBridge }
 
 // ---------------------------------------------------------------------------------------------------------------
 // The views.
@@ -600,7 +601,10 @@ component AuthTotp inherits AuthViewBody {
     AuthLinks {
         AuthBack {
             text: "Back";
-            clicked => { AuthBridge.totp-open = false; }
+            clicked => {
+                AuthBridge.totp-open = false;
+                AuthBridge.forget-sign-in();
+            }
         }
         Rectangle { horizontal-stretch: 1; }
         if AuthBridge.mode == AuthMode.cloud: HorizontalLayout {
@@ -784,6 +788,9 @@ component AuthModeCard inherits Rectangle {
     // Where the boards' grid puts this card (a fraction of a pixel) minus where it is drawn, on whole pixels.
     in property <length> grid-dx;
     callback picked;
+    // Too narrow for the tile, the name and the chip side by side: the tile goes, the words stay inside the card.
+    property <bool> narrow: root.width < 170px;
+    property <length> text-x: root.narrow ? 13px : 58px;
     property <color> tile-color: root.on ? AuthLook.tint(root.mode) : Theme.hover;
     animate tile-color { duration: Theme.d-drawer; easing: Ease.css; }
     property <color> icon-ink: root.on ? AuthLook.c(root.mode) : Theme.muted;
@@ -798,6 +805,7 @@ component AuthModeCard inherits Rectangle {
     accessible-label: AuthLook.name(root.mode);
     accessible-checked: root.on;
     Rectangle {
+        visible: !root.narrow;
         x: 13px;
         y: (root.height - 34px) / 2;
         width: 34px;
@@ -809,7 +817,7 @@ component AuthModeCard inherits Rectangle {
         Icon { x: (34px - 17px) / 2 + root.grid-dx; width: 17px; height: 17px; source: AuthLook.icon(root.mode); tint: root.icon-ink; }
     }
     HorizontalLayout {
-        x: 58px;
+        x: root.text-x;
         y: 13px;
         height: 19.56px;
         spacing: 6px;
@@ -833,7 +841,7 @@ component AuthModeCard inherits Rectangle {
         }
     }
     HorizontalLayout {
-        x: 58px;
+        x: root.text-x;
         y: 35.56px;
         height: 15px;
         spacing: 6px;
@@ -1121,6 +1129,8 @@ export component AuthScreen inherits Rectangle {
         // Altor Cloud and Self-hosted sign in through the same form state: a refusal stays on the tab it was for.
         AuthBridge.login-refused = false;
         AuthBridge.cloud-status = { busy: AuthBridge.cloud-status.busy, error: "" };
+        AuthBridge.totp-open = false;
+        AuthBridge.forget-sign-in();
         if root.armed && AuthBridge.device-has-vault { AuthBridge.slid(); }
     }
     changed local-view => {
@@ -1133,6 +1143,11 @@ export component AuthScreen inherits Rectangle {
     }
     changed cloud-view => { if root.armed { AuthBridge.slid(); } }
     changed totp-open => { if root.armed && root.totp-open { AuthBridge.slid(); } }
+    // The replace dialog was closed without an answer.
+    property <string> modal: Ov.modal;
+    changed modal => {
+        if root.modal == "" && !AuthBridge.replace-busy && !AuthBridge.totp-open { AuthBridge.forget-sign-in(); }
+    }
     // Nothing behind the screen takes the pointer.
     TouchArea { }
     Rectangle {

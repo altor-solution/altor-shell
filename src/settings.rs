@@ -178,6 +178,10 @@ fn connect(ui: &App, store: &Store, url: &str, token: &str) {
     if p.get_sync_busy() {
         return;
     }
+    if vault_ui::is_account_vault() {
+        sync_note(ui, "This vault syncs through its account, not with an access token.", Tone::Danger);
+        return;
+    }
     let (cfg, local) = match (sync_config(store, url, token), vault_ui::vault_id()) {
         (Ok(cfg), Some(local)) => (cfg, local),
         (Err(why), _) => {

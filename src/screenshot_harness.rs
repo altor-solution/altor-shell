@@ -35,7 +35,14 @@
 //! - lock screen, shown after it has read the device: auth-local (first run), auth-local-restore (first run, restore
 //!   from a backup), auth-self and auth-self-probe (first run, Self-hosted, its address checked), auth-cloud and
 //!   auth-totp (first run, Altor Cloud, its two-step code asked), auth-unlock (the demo vault locked), auth-switch (the
-//!   demo vault locked, the Self-hosted tab picked), export-locked (the same with its Export dialog); motion:
+//!   demo vault locked, the Self-hosted tab picked), export-locked (the same with its Export dialog);
+//! - account vaults, first run: auth-cloud-server (the account server unfolded), auth-cloud-error (a refused sign-in),
+//!   auth-cloud-narrow (the smallest window), auth-self-accounts / auth-self-error (a server that keeps accounts); over
+//!   the locked demo vault, drawn as an account's: auth-unlock-account, auth-unlock-self (on a server of one's own),
+//!   auth-unlock-key (its Secret Key asked for), auth-unlock-key-wrong; auth-replace (the question before an account
+//!   replaces the demo vault); once open: account-new-password, account-new-key, account-finish, account-finish-code,
+//!   account-finish-out, settings-account, settings-signed-out, settings-signed-out-key;
+//! - more of the lock screen's motion:
 //!   motion-auth-mode (first run, Local to Self-hosted), motion-auth-view (first run, Local's restore view),
 //!   motion-auth-enter (the open vault locks). The first-run pages need `ALTOR_NO_SEED=1` and an empty data directory;
 //! - shared dialogs, menus and toasts: confirm (a dangerous text confirm), hostkey-new, hostkey-mismatch, unlock,
@@ -78,10 +85,11 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel};
 use zeroize::Zeroizing;
 
 use crate::app_ctx::AppCtx;
+use crate::device_secrets::DeviceSecrets;
 use crate::tabs::{Active, GroupId, ROW_DROP, ROW_TERM, Signin, Status, TabId, TabView};
 use crate::vault_ui::KeyStore;
 use crate::{
-    App, AuthBridge, AuthMode, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge,
+    AccountState, App, AuthBridge, AuthMode, AuthStatus, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge,
     HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay,
     ssh_session,
 };
@@ -162,7 +170,7 @@ const SECTION_BACKUP: i32 = 5;
 const OLD_VAULT_REPLACED_AT: u64 = 1_796_731_200;
 /// Lock-screen pages: they show once the lock screen is up, the vault still locked. The first-run ones run without the
 /// demo vault (`ALTOR_NO_SEED`); the others keep it locked (`LOCKED_VAULT_PAGES`).
-const LOCK_PAGES: [&str; 11] = [
+const LOCK_PAGES: [&str; 21] = [
     "auth-local",
     "auth-local-restore",
     "auth-unlock",
@@ -174,8 +182,27 @@ const LOCK_PAGES: [&str; 11] = [
     "export-locked",
     "motion-auth-mode",
     "motion-auth-view",
+    "auth-cloud-server",
+    "auth-cloud-error",
+    "auth-cloud-narrow",
+    "auth-self-accounts",
+    "auth-self-error",
+    "auth-unlock-account",
+    "auth-unlock-self",
+    "auth-unlock-key",
+    "auth-unlock-key-wrong",
+    "auth-replace",
 ];
-const LOCKED_VAULT_PAGES: [&str; 3] = ["auth-unlock", "auth-switch", "export-locked"];
+const LOCKED_VAULT_PAGES: [&str; 8] = [
+    "auth-unlock",
+    "auth-switch",
+    "export-locked",
+    "auth-unlock-account",
+    "auth-unlock-self",
+    "auth-unlock-key",
+    "auth-unlock-key-wrong",
+    "auth-replace",
+];
 /// How long after the lock screen comes up a lock-screen page sets itself up: the window is showing by then.
 const LOCK_SCREEN_AFTER: Duration = Duration::from_millis(400);
 /// The boards' Self-hosted server, its check's answer and the Altor Cloud account.
@@ -186,6 +213,8 @@ const SYNC_TOKEN: &str = "altor_tk_8a7d6f";
 const CONNECTED_FOR: Duration = Duration::from_secs(11 * 60);
 const PROBE_ANSWER: &str = "altor-server 0.3.1 · access-token mode · 38 ms";
 const ACCOUNT_EMAIL: &str = "tu@altor.dev";
+/// Reads as a Secret Key; no account has it.
+const ACCOUNT_KEY: &str = "A1-QX7M2K-9TR4V-WB3HN-6PZDY-F8CJE-5GSKA2-W";
 
 /// The harness is on: a throwaway data directory was named.
 pub fn active() -> bool {
@@ -245,6 +274,18 @@ impl KeyStore for NoKeychain {
         Ok(())
     }
     fn delete(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl DeviceSecrets for NoKeychain {
+    fn read(&self, _: &str, _: &str) -> Result<Option<Zeroizing<String>>, String> {
+        Ok(None)
+    }
+    fn write(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn remove(&self, _: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
 }
@@ -490,8 +531,93 @@ fn show_on_lock_screen(ui: &App, page: &str, scale: f32) {
         }
         "motion-auth-mode" => fire_motion(ui, scale, |ui| ui.global::<AuthBridge>().set_mode(AuthMode::SelfHosted)),
         "motion-auth-view" => fire_motion(ui, scale, |ui| ui.global::<AuthBridge>().set_local_view(AuthView::Restore)),
+        "auth-cloud-server" => {
+            b.set_mode(AuthMode::Cloud);
+            b.set_cloud_server_open(true);
+        }
+        "auth-cloud-error" => {
+            b.set_mode(AuthMode::Cloud);
+            later(ui, DIALOG_AFTER, |ui| fill_sign_in(ui, ACCOUNT_EMAIL, "Email, master password or Secret Key doesn't match."));
+        }
+        "auth-cloud-narrow" => {
+            ui.window().set_size(slint::LogicalSize::new(900.0, 700.0));
+            b.set_mode(AuthMode::Cloud);
+        }
+        "auth-self-accounts" | "auth-self-error" => {
+            b.set_mode(AuthMode::SelfHosted);
+            ui.global::<VaultUi>().set_setup_url(SYNC_URL.into());
+            b.set_probe(ProbeKind::Ok);
+            b.set_probe_text("altor-server · accounts mode".into());
+            b.set_self_accounts(true);
+            if page == "auth-self-error" {
+                later(ui, DIALOG_AFTER, |ui| {
+                    fill_sign_in(ui, "alex", "This Secret Key belongs to another account. Check it against your Emergency Kit.");
+                });
+            }
+        }
+        "auth-unlock-account" => account_vault(ui, AuthMode::Cloud, true),
+        "auth-unlock-self" => account_vault(ui, AuthMode::SelfHosted, true),
+        "auth-unlock-key" => account_vault(ui, AuthMode::Cloud, false),
+        "auth-unlock-key-wrong" => {
+            account_vault(ui, AuthMode::Cloud, false);
+            b.set_unlock_key_mismatch(true);
+            b.set_cloud_unlock_status(refused("That Secret Key doesn't match this vault."));
+        }
+        "auth-replace" => {
+            b.set_mode(AuthMode::Cloud);
+            b.set_replace_action(format!("Signing in as {ACCOUNT_EMAIL}").into());
+            later(ui, DIALOG_AFTER, |ui| overlay::show_modal(ui, "account-replace"));
+        }
         // auth-local, auth-unlock: the lock screen as it comes up.
         _ => {}
+    }
+}
+
+fn refused(why: &str) -> AuthStatus {
+    AuthStatus { busy: false, error: why.into() }
+}
+
+/// The sign-in form filled in, and refused.
+fn fill_sign_in(ui: &App, login: &str, why: &'static str) {
+    let b = ui.global::<AuthBridge>();
+    b.set_cloud_fill_email(login.into());
+    b.set_cloud_fill_sk(ACCOUNT_KEY.into());
+    b.set_cloud_fill_tick(b.get_cloud_fill_tick() + 1);
+    later(ui, DIALOG_AFTER, move |ui| ui.global::<AuthBridge>().set_cloud_status(refused(why)));
+}
+
+/// Draws the locked demo vault as an account's, with or without its Secret Key on this device.
+fn account_vault(ui: &App, mode: AuthMode, key: bool) {
+    let b = ui.global::<AuthBridge>();
+    let cloud = mode == AuthMode::Cloud;
+    b.set_device_account(true);
+    b.set_device_mode(mode);
+    b.set_device_title(if cloud { ACCOUNT_EMAIL } else { "alex" }.into());
+    b.set_device_sub(if cloud { "api-shell.altor.dev" } else { "sync.example.net" }.into());
+    b.set_device_initial(if cloud { "T" } else { "A" }.into());
+    b.set_secret_key_found(key);
+    b.set_unlock_needs_key(!key);
+    b.set_mode(mode);
+    if cloud {
+        b.set_cloud_view(AuthView::Unlock);
+    } else {
+        b.set_self_view(AuthView::Unlock);
+    }
+}
+
+/// Settings → Sync as an account vault in `state` shows it.
+fn account_settings(ui: &App, state: AccountState) {
+    settings_page(ui, SECTION_SYNC);
+    let (b, p) = (ui.global::<AuthBridge>(), ui.global::<Prefs>());
+    b.set_account_state(state);
+    b.set_account_login("alex".into());
+    b.set_account_server(SYNC_URL.into());
+    b.set_account_host("sync.example.net".into());
+    if state == AccountState::SignedOut {
+        p.set_sync_on(false);
+        p.set_sync_label("Signed out".into());
+        p.set_sync_status("Signed out · your changes sync after you sign in again".into());
+        p.set_sync_tone(crate::Tone::Warn);
     }
 }
 
@@ -1238,6 +1364,31 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
         }
         "settings-terminal" => settings_page(ui, SECTION_TERMINAL),
         "settings-sync" => settings_page(ui, SECTION_SYNC),
+        "settings-account" => account_settings(ui, AccountState::SignedIn),
+        "settings-signed-out" => account_settings(ui, AccountState::SignedOut),
+        "settings-signed-out-key" => {
+            account_settings(ui, AccountState::SignedOut);
+            let b = ui.global::<AuthBridge>();
+            b.set_again_needs_key(true);
+            b.set_again_needs_code(true);
+            b.set_again_status(refused("No Secret Key on this device fits. Enter the one from your Emergency Kit."));
+        }
+        "account-new-password" | "account-new-key" => {
+            vault_page(ui, Page::Hosts);
+            ui.global::<AuthBridge>().set_new_password_key_changed(page() == "account-new-key");
+            later(ui, DIALOG_AFTER, |ui| overlay::show_modal(ui, "account-new-password"));
+        }
+        "account-finish" | "account-finish-code" | "account-finish-out" => {
+            vault_page(ui, Page::Hosts);
+            let b = ui.global::<AuthBridge>();
+            b.set_finish_server("sync.example.net".into());
+            b.set_finish_ask_code(page() == "account-finish-code");
+            b.set_finish_way_out(page() == "account-finish-out");
+            if page() == "account-finish-code" {
+                b.set_finish_status(refused("This setup code is invalid or already used."));
+            }
+            later(ui, DIALOG_AFTER, |ui| overlay::show_modal(ui, "account-finish"));
+        }
         // The boards' Remember select reads "For 7 days", which it does while the vault key is remembered: drawn only,
         // the harness keychain keeps nothing.
         "settings-security" => {

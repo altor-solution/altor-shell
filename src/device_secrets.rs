@@ -8,6 +8,8 @@ use zeroize::Zeroizing;
 /// Keychain service names; the account under each is [`account_label`].
 const SECRET_KEY_SERVICE: &str = "altor-shell.secret-key";
 const SESSION_SERVICE: &str = "altor-shell.session";
+/// Most Secret Keys kept for one account: Windows Credential Manager holds 2,560 bytes an entry.
+const MAX_SECRET_KEYS: usize = 8;
 
 /// `<login>@<server origin>`: names an account on this device. The login is lower-cased, as servers store it; `None`
 /// when `server` is not an address the app would connect to.
@@ -30,17 +32,38 @@ pub trait DeviceSecrets: Send + Sync {
     /// Removing an entry that is not there succeeds.
     fn remove(&self, service: &str, account: &str) -> Result<(), String>;
 
-    /// The Secret Keys kept for `account`; one that no longer reads as a Secret Key counts as absent.
+    /// The Secret Keys kept for `account`, the latest first; one that no longer reads as a Secret Key counts as absent.
     fn secret_keys(&self, account: &str) -> Result<Vec<SecretKey>, String> {
         let stored = self.read(SECRET_KEY_SERVICE, account)?;
-        Ok(stored.and_then(|text| SecretKey::parse(&text).ok()).into_iter().collect())
+        Ok(stored.map(|text| text.lines().filter_map(|line| SecretKey::parse(line).ok()).collect()).unwrap_or_default())
     }
 
-    /// Keeps `key` for `account` in place of the one kept before.
+    /// Keeps `key` for `account` next to the ones kept before: until a change of the key is confirmed, the vault may
+    /// still need the old one, and so may an old copy of the vault.
+    fn add_secret_key(&self, account: &str, key: &SecretKey) -> Result<(), String> {
+        let mut kept = self.secret_keys(account)?;
+        kept.retain(|k| k.id() != key.id());
+        kept.insert(0, key.clone());
+        kept.truncate(MAX_SECRET_KEYS);
+        // One entry with a key on each line: it is replaced as a whole, so no key is ever lost half way. Exact
+        // capacity: a string that grows leaves its old buffer behind unwiped.
+        let lines: Vec<Zeroizing<String>> = kept.iter().map(SecretKey::display).collect();
+        let mut text = Zeroizing::new(String::with_capacity(lines.iter().map(|l| l.len() + 1).sum()));
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
+        self.write(SECRET_KEY_SERVICE, account, &text)
+    }
+
+    /// Keeps `key` for `account` in place of every one kept before.
     fn set_secret_key(&self, account: &str, key: &SecretKey) -> Result<(), String> {
         self.write(SECRET_KEY_SERVICE, account, &key.display())
     }
 
+    #[allow(dead_code, reason = "called once a device can forget its account in Settings")]
     fn delete_secret_key(&self, account: &str) -> Result<(), String> {
         self.remove(SECRET_KEY_SERVICE, account)
     }
@@ -148,6 +171,19 @@ pub(crate) mod tests {
         assert!(ids(&secrets, &label("bob", "https://a.example")).is_empty());
         // The same account, however its login and address were typed.
         assert_eq!(ids(&secrets, &label(" Alice ", "https://A.example/")), [key.id()]);
+    }
+
+    #[test]
+    fn a_new_secret_key_is_kept_next_to_the_earlier_one_until_it_replaces_it() {
+        let secrets = MemDeviceSecrets::default();
+        let account = label("alice", "https://a.example");
+        let (old, new) = (SecretKey::generate().unwrap(), SecretKey::generate().unwrap());
+        for key in [&old, &new, &new] {
+            secrets.add_secret_key(&account, key).unwrap();
+        }
+        assert_eq!(ids(&secrets, &account), [new.id(), old.id()]);
+        secrets.set_secret_key(&account, &new).unwrap();
+        assert_eq!(ids(&secrets, &account), [new.id()]);
     }
 
     #[test]

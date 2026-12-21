@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 use crate::forward::{DEFAULT_BIND, is_loopback};
 use crate::keys::fingerprint_of_line;
 use crate::known_hosts::{base64_decode, host_port};
+use crate::secret_key::SecretKey;
 use crate::settings::{self, Settings, VAULT_ITEM_ID};
 use crate::store::{RawRow, Store, StoreError, db_path};
 use crate::vault::{
@@ -312,6 +313,16 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// deleted before returning. The vault this process has open can be read too; do not open the one at `path` while this
 /// runs. Runs Argon2: call off the UI thread.
 pub fn open_vault_file(path: &Path, password: &str) -> Result<(Payload, usize), BackupError> {
+    open_vault_file_with(path, password, |_| None)
+}
+
+/// [`open_vault_file`], also for the vault of an account: `secret_key` is given the file's store and returns the
+/// Secret Key that fits it, if this device has one. Without it such a file is [`VaultError::SecretKeyRequired`].
+pub fn open_vault_file_with(
+    path: &Path,
+    password: &str,
+    secret_key: impl FnOnce(&Store) -> Option<SecretKey>,
+) -> Result<(Payload, usize), BackupError> {
     // Declared before the vault that opens the copy, so deleted after it is closed: Windows keeps open files.
     let dir = tempfile::tempdir()?;
     let copy = db_path(dir.path());
@@ -319,7 +330,11 @@ pub fn open_vault_file(path: &Path, password: &str) -> Result<(Payload, usize), 
     if !Store::snapshot_if_open(path, &copy).map_err(|e| vault_file_error(e.into()))? {
         copy_database(path, &copy, || ())?;
     }
-    let vault = Store::open(&copy).map_err(VaultError::Store).and_then(|s| Vault::unlock(s, password)).map_err(vault_file_error)?;
+    let opened = Store::open(&copy).map_err(VaultError::Store).and_then(|store| match secret_key(&store) {
+        Some(key) => Vault::unlock_with_secret_key(store, password, &key),
+        None => Vault::unlock(store, password),
+    });
+    let vault = opened.map_err(vault_file_error)?;
     Ok(collect(&vault, Includes::ALL))
 }
 
