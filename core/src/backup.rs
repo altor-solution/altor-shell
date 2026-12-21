@@ -59,8 +59,8 @@ pub enum BackupError {
     PreviousNotSaved,
     /// The vault changed after the [`Plan`] was made; nothing was written. Make a new plan.
     Stale,
-    /// The vault kept changing while it was being copied or replaced, or another running copy of the app is replacing
-    /// it. Nothing was replaced.
+    /// The vault kept changing while it was being copied or replaced, another program kept it locked, or another running
+    /// copy of the app is replacing it. Nothing was restored.
     Busy,
     Io(io::Error),
     Vault(VaultError),
@@ -102,7 +102,14 @@ impl From<io::Error> for BackupError {
 
 impl From<VaultError> for BackupError {
     fn from(e: VaultError) -> Self {
-        BackupError::Vault(e)
+        match e {
+            VaultError::Store(StoreError::Sqlite(ref sql))
+                if matches!(sql.sqlite_error_code(), Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) =>
+            {
+                BackupError::Busy
+            }
+            other => BackupError::Vault(other),
+        }
     }
 }
 
@@ -302,12 +309,16 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Reads a whole vault database (`altor.db`, or the `.bak` a replace left) with its master password. Returns what
 /// [`collect`] returns. Opening a vault writes to its file, so this works on a private copy, still encrypted and
-/// deleted before returning. Runs Argon2: call off the UI thread.
+/// deleted before returning. The vault this process has open can be read too; do not open the one at `path` while this
+/// runs. Runs Argon2: call off the UI thread.
 pub fn open_vault_file(path: &Path, password: &str) -> Result<(Payload, usize), BackupError> {
     // Declared before the vault that opens the copy, so deleted after it is closed: Windows keeps open files.
     let dir = tempfile::tempdir()?;
     let copy = db_path(dir.path());
-    copy_database(path, &copy, || ())?;
+    // On macOS and Linux, closing a file read here would drop every lock SQLite holds on it in this process.
+    if !Store::snapshot_if_open(path, &copy).map_err(|e| vault_file_error(e.into()))? {
+        copy_database(path, &copy, || ())?;
+    }
     let vault = Store::open(&copy).map_err(VaultError::Store).and_then(|s| Vault::unlock(s, password)).map_err(vault_file_error)?;
     Ok(collect(&vault, Includes::ALL))
 }
@@ -377,7 +388,7 @@ fn vault_file_error(e: VaultError) -> BackupError {
         {
             BackupError::Damaged
         }
-        other => BackupError::Vault(other),
+        other => other.into(),
     }
 }
 
@@ -615,8 +626,14 @@ fn settle_replace(store: &Store, backup_path: &Path) -> Result<(), BackupError> 
     store.set_meta_flushed(META_REPLACE_FLUSH, &unused).map_err(VaultError::Store)?;
     let Some((step, saved)) = unsettled(store, backup_path)? else { return Ok(()) };
     match step.as_str() {
-        STEP_REPLACED => rename_database(&saved, backup_path)?,
-        STEP_SAVING => fs::remove_file(&saved)?,
+        STEP_REPLACED => rename_database(&saved, backup_path).map_err(|e| naming(backup_path, e))?,
+        STEP_SAVING => {
+            // SQLite leaves one when it is killed while it writes the copy. First, as the copy is what is looked for.
+            match fs::remove_file(with_suffix(&saved, "-journal")) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => fs::remove_file(&saved)?,
+            }
+        }
         _ => return Ok(()),
     }
     flush_dir_of(backup_path)?;
@@ -640,15 +657,29 @@ fn saved_path(backup_path: &Path, id: &str) -> PathBuf {
 
 /// Fails when a file at `path` could not be replaced, before anything depends on it.
 fn check_replaceable(path: &Path) -> io::Result<()> {
-    match fs::metadata(path) {
+    let checked = match fs::metadata(path) {
         Ok(meta) if meta.is_dir() => {
             Err(io::Error::new(io::ErrorKind::IsADirectory, "a folder is in the place of the backup file"))
+        }
+        Ok(meta) if is_protected(&meta) => {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "the backup file is read-only"))
         }
         // Onto itself: changes nothing, and Windows refuses it while another program has the file open.
         Ok(_) => fs::rename(path, path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-    }
+    };
+    checked.map_err(|e| naming(path, e))
+}
+
+/// Whether the system refuses to replace the file. Elsewhere than on Windows only its folder decides that.
+fn is_protected(meta: &fs::Metadata) -> bool {
+    cfg!(windows) && meta.permissions().readonly()
+}
+
+/// `e` with the file the user has to look at.
+fn naming(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
 /// Copies the open database, complete and on disk, to a file of its own next to `backup_path`. Returns its id.
@@ -683,9 +714,27 @@ fn flush_dir_of(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Renames a closed database together with its log, if it has one, to a name not in use.
+fn rename_with_log(from: &Path, to: &Path) -> io::Result<()> {
+    let (wal, new_wal) = (with_suffix(from, "-wal"), with_suffix(to, "-wal"));
+    match fs::rename(&wal, &new_wal) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::rename(&new_wal, &wal);
+    })
+}
+
 /// Renames a closed database without a log onto `to`. A write-ahead log of the database that was there would be
 /// replayed into the new one, so it steps aside first, and comes back when the rename fails.
 fn rename_database(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::metadata(to).is_ok_and(|meta| is_protected(&meta)) {
+        // Protected since the replace began. Waiting for that to end would block every later replace, so the file the
+        // user wants to keep makes room instead, under a name of its own.
+        let kept = with_suffix(to, &format!(".read-only-{}", uuid::Uuid::new_v4()));
+        rename_with_log(to, &kept)?;
+    }
     let wal = with_suffix(to, "-wal");
     let aside = with_suffix(to, "-wal.old");
     let moved = match fs::rename(&wal, &aside) {
@@ -1232,9 +1281,9 @@ impl<'a> Planner<'a> {
                 _ => None,
             })
             .collect();
-        // Every forward that starts by itself: the vault's, then those added here.
+        // Every forward that starts by itself: the vault's, then those added here. Without a host none can.
         let mut listening: Vec<ForwardForm> =
-            vault_forwards.iter().filter(|(_, f)| f.forward.auto_start).map(|(_, f)| f.clone()).collect();
+            vault_forwards.iter().filter(|(_, f)| f.forward.auto_start && f.host.is_some()).map(|(_, f)| f.clone()).collect();
         let mut settled = Vec::new();
         for entry in &self.payload.forwards {
             let host = entry.data.host_id.as_deref().and_then(|id| match file_hosts.get(id) {
@@ -1247,14 +1296,13 @@ impl<'a> Planner<'a> {
             let mut verdict = compare(&entry.id, &item, &as_copy, &vault_forwards, |v| v.same_rule(&item));
             let mut auto_start = item.forward.auto_start;
             if auto_start && !matches!(verdict, Verdict::Already(_)) {
-                if listening.iter().any(|other| other.collides(&item)) {
-                    // An earlier restore may have added it with its automatic start off, for the same reason as now.
-                    let (off, copy_off) = (item.without_auto_start(), as_copy.without_auto_start());
-                    match compare(&entry.id, &off, &copy_off, &vault_forwards, |_| false) {
-                        Verdict::Already(id) => verdict = Verdict::Already(id),
-                        _ => auto_start = false,
-                    }
-                } else {
+                // An earlier restore may have added it with its automatic start off. The reason can be gone.
+                let (off, copy_off) = (item.without_auto_start(), as_copy.without_auto_start());
+                if let Verdict::Already(id) = compare(&entry.id, &off, &copy_off, &vault_forwards, |_| false) {
+                    verdict = Verdict::Already(id);
+                } else if listening.iter().any(|other| other.collides(&item)) {
+                    auto_start = false;
+                } else if item.host.is_some() {
                     listening.push(item);
                 }
             }
@@ -1419,6 +1467,7 @@ mod tests {
             if cut_short {
                 let saved = OpenOptions::new().write(true).open(saved_path(&scene.bak, &id)).unwrap();
                 saved.set_len(100).unwrap();
+                fs::write(with_suffix(&saved_path(&scene.bak, &id), "-journal"), b"").unwrap();
             }
             scene.restart().unwrap();
             assert_eq!((labels(&scene.db), labels(&scene.bak)), (vec!["current".into()], vec!["earlier".into()]));
@@ -1463,6 +1512,75 @@ mod tests {
         fs::remove_dir_all(&scene.bak).unwrap();
         scene.restart().unwrap();
         assert_eq!(labels(&scene.bak), ["current"]);
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn set_read_only(path: &Path, on: bool) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(on);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Windows refuses to replace a read-only file, and would do so only after the vault was replaced.
+    #[cfg(windows)]
+    #[test]
+    fn a_write_protected_backup_file_refuses_a_replace_before_anything_is_written() {
+        let (scene, mut vault) = Scene::new();
+        set_read_only(&scene.bak, true);
+        let rows = vault.store.rows().unwrap();
+        let refused = replace_all(&mut vault, scene.payload.clone(), &scene.bak);
+        set_read_only(&scene.bak, false);
+        assert!(refused.unwrap_err().to_string().contains("altor.db.bak"));
+        assert_eq!(vault.store.rows().unwrap(), rows);
+        assert_eq!(vault.store.meta(META_REPLACE).unwrap(), None);
+        assert_eq!(labels(&scene.bak), ["earlier"]);
+
+        replace_all(&mut vault, scene.payload.clone(), &scene.bak).unwrap();
+        assert_eq!(labels(&scene.bak), ["current"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_file_protected_after_a_replace_neither_blocks_the_next_one_nor_is_lost() {
+        let (scene, mut vault) = Scene::new();
+        let id = save_previous(&vault.store, &scene.bak).unwrap();
+        commit(&mut vault, &scene, &id).unwrap();
+        set_read_only(&scene.bak, true);
+        scene.restart().unwrap();
+        assert_eq!(labels(&scene.bak), ["current"]);
+        let files = scene.files();
+        assert_eq!(files.len(), 3, "{files:?}");
+        let kept = scene.dir.path().join(files.iter().find(|name| name.contains("read-only")).unwrap());
+        assert_eq!(labels(&kept), ["earlier"]);
+        set_read_only(&kept, false);
+        replace_all(&mut vault, Payload::default(), &scene.bak).unwrap();
+        assert_eq!(labels(&scene.bak), ["restored"]);
+    }
+
+    /// Not a test by itself: the other process of the test below.
+    #[test]
+    fn a_vault_opened_and_closed_in_a_process_of_its_own() {
+        if let Some(dir) = std::env::var_os(CHILD_DIR).map(PathBuf::from) {
+            Store::open(&db_path(&dir)).unwrap().rows().unwrap();
+        }
+    }
+
+    /// On macOS and Linux a program that closes any handle on a file loses all its locks on it. Another one then takes
+    /// itself for the last user of the database and deletes the log.
+    #[test]
+    fn reading_the_open_vault_as_a_file_does_not_let_go_of_it() {
+        let (scene, vault) = Scene::new();
+        assert_eq!(labels(&scene.db), ["current"]);
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backup::tests::a_vault_opened_and_closed_in_a_process_of_its_own"])
+            .env(CHILD_DIR, scene.dir.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(other.success());
+        assert!(with_suffix(&scene.db, "-wal").exists());
+        drop(vault);
     }
 
     #[cfg(unix)]

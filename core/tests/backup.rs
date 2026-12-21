@@ -1074,6 +1074,31 @@ fn a_plan_made_before_sync_stored_a_change_is_refused_and_the_next_one_knows_it(
 }
 
 #[test]
+fn a_vault_another_program_keeps_locked_is_reported_as_busy() {
+    let payload = Device::new(&full()).payload();
+    let attempt = |replace: bool| {
+        let mut to = Device::new(&other_content());
+        let rows = to.rows();
+        let sql = rusqlite::Connection::open(to.db()).unwrap();
+        sql.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let refused = if replace {
+            let bak = to.bak();
+            backup::replace_all(&mut to.vault, payload.clone(), &bak).unwrap_err()
+        } else {
+            let plan = backup::plan(&to.vault, &payload, Mode::Merge);
+            backup::apply(&mut to.vault, plan).unwrap_err()
+        };
+        assert!(matches!(refused, BackupError::Busy), "replace {replace}: {refused:?}");
+        assert_eq!(to.rows(), rows);
+    };
+    // Each waits for seconds before it gives up.
+    std::thread::scope(|s| {
+        s.spawn(|| attempt(true));
+        s.spawn(|| attempt(false));
+    });
+}
+
+#[test]
 fn a_push_to_the_server_does_not_make_a_plan_stale() {
     let mut to = Device::new(&full());
     let payload = Device::new(&[host("h-9", "nine", None, None)]).payload();
@@ -1160,6 +1185,29 @@ fn an_address_written_another_way_is_the_same_forward() {
     let with = |bind| Device::new(&[host("h-a", "a", None, None), listening("f", "h-a", ForwardKind::Local, bind, 5432)]);
     let done = with("::1").merge(&with("0:0:0:0:0:0:0:1").payload());
     assert_eq!(done, Done { added: 0, copies: 0, already: 2 });
+}
+
+#[test]
+fn a_forward_restored_without_auto_start_is_recognised_after_the_port_became_free() {
+    let mut to = Device::new(&[host("h-a", "a", None, None), listening("mine", "h-a", ForwardKind::Local, "127.0.0.1", 5432)]);
+    let theirs = [host("h-b", "b", None, None), listening("theirs", "h-b", ForwardKind::Local, "127.0.0.1", 5432)];
+    let payload = Device::new(&theirs).payload();
+    to.merge(&payload);
+    to.vault.delete("mine").unwrap();
+    assert_eq!(to.merge(&payload), Done { added: 0, copies: 0, already: 2 });
+}
+
+#[test]
+fn a_forward_without_a_host_does_not_take_the_port_from_a_restored_one() {
+    let dead = |id| listening(id, "h-gone", ForwardKind::Local, "127.0.0.1", 5432);
+    let works = [host("h-b", "b", None, None), listening("works", "h-b", ForwardKind::Local, "127.0.0.1", 5432)];
+    // It cannot start, whether the vault has it or the backup.
+    let mut to = Device::new(&[dead("dead")]);
+    to.merge(&Device::new(&works).payload());
+    assert_eq!(auto_started(&to), ["dead", "works"]);
+    let mut empty = Device::new(&[]);
+    empty.merge(&Device::new(&[&[dead("a-dead")], &works[..]].concat()).payload());
+    assert_eq!(auto_started(&empty), ["a-dead", "works"]);
 }
 
 #[test]

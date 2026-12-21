@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -138,6 +138,9 @@ pub struct Store {
     remote_changes: Arc<AtomicU64>,
 }
 
+/// The databases this process has open, by their resolved path.
+static OPEN: Mutex<Vec<(PathBuf, Weak<Mutex<Connection>>)>> = Mutex::new(Vec::new());
+
 impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Store").finish_non_exhaustive()
@@ -234,8 +237,14 @@ impl Store {
                 "BEGIN; {SCHEMA} {upgrade} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
             ))?;
         }
+        let conn = Arc::new(Mutex::new(conn));
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|(_, conn)| conn.strong_count() > 0);
+        if let Ok(path) = path.canonicalize() {
+            open.push((path, Arc::downgrade(&conn)));
+        }
         Ok(Store {
-            conn: Arc::new(Mutex::new(conn)),
+            conn,
             remote_changes: Arc::default(),
         })
     }
@@ -422,9 +431,19 @@ impl Store {
     /// Writes a complete copy of the database, as it is now, to `path`, which must not exist yet. Works while the
     /// database is in use. SQLite does not flush the copy to disk: the caller does.
     pub fn snapshot_to(&self, path: &Path) -> StoreResult<()> {
-        let name = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
-        self.conn().execute("VACUUM INTO ?1", params![name])?;
-        Ok(())
+        snapshot(&self.conn(), path)
+    }
+
+    /// [`Store::snapshot_to`] of the database at `path` if this process has it open. Returns whether it has.
+    pub(crate) fn snapshot_if_open(path: &Path, to: &Path) -> StoreResult<bool> {
+        let Ok(path) = path.canonicalize() else { return Ok(false) };
+        let conn = {
+            let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+            open.iter().filter(|(at, _)| *at == path).find_map(|(_, conn)| conn.upgrade())
+        };
+        let Some(conn) = conn else { return Ok(false) };
+        snapshot(&conn.lock().unwrap_or_else(PoisonError::into_inner), to)?;
+        Ok(true)
     }
 
     /// Item rows with local changes not yet pushed.
@@ -654,6 +673,12 @@ impl Store {
             .execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
         Ok(())
     }
+}
+
+fn snapshot(conn: &Connection, path: &Path) -> StoreResult<()> {
+    let name = path.to_str().ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
+    conn.execute("VACUUM INTO ?1", params![name])?;
+    Ok(())
 }
 
 /// Whether the vault row is still the one stamped `updated_at` (pushed or not) and older than a row
