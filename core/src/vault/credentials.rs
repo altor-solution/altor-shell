@@ -206,7 +206,8 @@ impl UnlockedVault {
     /// that has no account yet, which becomes an account vault. Item rows are not involved: the vault key stays.
     ///
     /// `params` must ask for the Argon2 cost the vault already has ([`VaultError::BadKdfParams`] otherwise): other
-    /// devices drop a queued row that costs more than their own, so they would never adopt the change.
+    /// devices drop a queued row that costs more than their own, so they would never adopt the change. A new password
+    /// of nothing but spaces is [`VaultError::EmptyPassword`].
     pub fn prepare_credentials(
         &self,
         old_pw: &str,
@@ -215,6 +216,9 @@ impl UnlockedVault {
         new_sk: &SecretKey,
         params: KdfParams,
     ) -> Result<CredentialChange, VaultError> {
+        if normalize_password_v2(new_pw).is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
         let current = self.store.vault_row()?.ok_or(VaultError::NoVault)?;
         let current_params = KdfParams::parse_checked(&current.kdf_params, &current.salt)?;
         if (params.m, params.t, params.p) != (current_params.m, current_params.t, current_params.p) {
@@ -253,10 +257,13 @@ impl UnlockedVault {
         Ok(CredentialChange { row, read_updated_at, old_auth_key, new_auth_key: auth_key(&new_kek) })
     }
 
-    /// Stores a prepared change as it is, clean: the server already holds the same row. [`VaultError::Stale`], and
-    /// nothing written, when the vault row was replaced since the change was prepared.
+    /// Stores a prepared change as it is, clean: the server already holds the same row. Fine to repeat, also when
+    /// sync brought the change here first. [`VaultError::Stale`], and nothing written, when the vault row was replaced
+    /// by another one since the change was prepared.
     pub fn commit_credentials(&mut self, change: &CredentialChange) -> Result<(), VaultError> {
-        if self.store.replace_vault_row_if(change.read_updated_at, &change.row)? {
+        if self.store.replace_vault_row_if(change.read_updated_at, &change.row)?
+            || self.store.vault_row()?.as_ref() == Some(&change.row)
+        {
             Ok(())
         } else {
             Err(VaultError::Stale)

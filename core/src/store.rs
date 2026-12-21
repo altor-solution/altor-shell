@@ -250,9 +250,12 @@ impl Store {
     }
 
     /// Replaces the vault row, but only while it is still the one stamped `expected_updated_at`. Returns whether it was
-    /// replaced.
+    /// replaced. A queued row no newer than `v` goes with it: it can never be adopted any more, and it still wraps the
+    /// vault key with credentials that were just retired.
     pub fn replace_vault_row_if(&self, expected_updated_at: i64, v: &VaultRow) -> StoreResult<bool> {
-        let n = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE vault SET vault_id = ?2, salt = ?3, kdf_params = ?4, wrapped_key = ?5, key_check = ?6, \
              updated_at = ?7, dirty = ?8, mac = ?9 WHERE updated_at = ?1",
             params![
@@ -267,7 +270,12 @@ impl Store {
                 v.mac
             ],
         )?;
-        Ok(n > 0)
+        if n == 0 {
+            return Ok(false);
+        }
+        drop_retired_pending(&tx, v.updated_at)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Clears the vault row's dirty flag, but only if it was not rewritten since `updated_at`.
