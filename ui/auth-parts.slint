@@ -39,6 +39,9 @@ export global AuthBridge {
     // kept here, but for an older or newer state of the vault.
     in property <bool> unlock-needs-key;
     in property <bool> unlock-key-mismatch;
+    // An unlock was refused and another device changed the Secret Key: the view asks for it, while the earlier master
+    // password still opens the vault with the key kept here.
+    in property <bool> unlock-key-changed;
     // The account just entered in a sign-in is the one this device already holds.
     in property <bool> unlock-same-account;
     // How long "Remember on this device" keeps the vault key, as picked in Settings → Security.

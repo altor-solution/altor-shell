@@ -136,6 +136,12 @@ pub fn stored_key(store: &Store, secrets: &dyn DeviceSecrets) -> StoredKey {
     StoredKey { mismatch: key.is_none() && !kept.is_empty(), key }
 }
 
+/// Another device changed the Secret Key of the vault in `store`, and the key kept here is still the earlier one.
+pub fn key_changed_elsewhere(store: &Store, secrets: &dyn DeviceSecrets) -> bool {
+    let (row, queued) = (sk_id_of(store.vault_row().ok().flatten()), sk_id_of(store.pending_vault().ok().flatten()));
+    queued.is_some() && queued != row && stored_key(store, secrets).key.is_some_and(|key| Some(key.id()) == row.as_deref())
+}
+
 fn account_item(vault: &UnlockedVault) -> Option<AccountSecret> {
     match vault.get(ACCOUNT_SECRET_ID) {
         Ok(Some(Item { data: ItemData::AccountSecret(secret), .. })) => Some(secret.clone()),
@@ -315,15 +321,10 @@ fn new_key_not_kept(why: &str) -> String {
 }
 
 /// [`UnlockedVault::adopt_pending`]: a new Secret Key is in the keychain, next to the old one, before the vault needs
-/// it; the old one goes once the vault has taken the change over.
+/// it. The old one stays: a copy of the vault from before the change (altor.db.bak) opens with nothing else.
 fn adopt(store: &Store, vault: &mut UnlockedVault, password: &str, secrets: &dyn DeviceSecrets) -> Result<AdoptOutcome, VaultError> {
     let label = vault_account(store).ok_or(VaultError::NoVault)?.label;
-    let outcome = vault.adopt_pending(password, |key| secrets.add_secret_key(&label, key))?;
-    if let AdoptOutcome::Adopted { new_sk: Some(key) } = &outcome {
-        // It is kept already; at worst the old one stays next to it.
-        let _ = secrets.set_secret_key(&label, key);
-    }
-    Ok(outcome)
+    vault.adopt_pending(password, |key| secrets.add_secret_key(&label, key))
 }
 
 /// Takes over a change of the credentials made elsewhere, on a handle of its own of the open vault.
@@ -644,7 +645,7 @@ pub(crate) mod tests {
     use crate::vault_ui::tests::TempDir;
 
     pub(crate) const PW: &str = "correct horse battery staple";
-    const NEW_PW: &str = "a brand new password";
+    pub(crate) const NEW_PW: &str = "a brand new password";
     const SERVER: &str = "https://sync.example.net";
     /// A keychain that takes nothing.
     struct Broken;
@@ -661,7 +662,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn cheap() -> KdfParams {
+    pub(crate) fn cheap() -> KdfParams {
         KdfParams { m: 64, t: 1, p: 1, ..KdfParams::default() }
     }
 
@@ -879,8 +880,15 @@ pub(crate) mod tests {
         drop(vault2);
         assert!(unlock(&store2, NEW_PW, Some(&old), &Broken).unwrap().warning.is_some());
         assert_eq!(sk_id_of(store2.vault_row().unwrap()).as_deref(), Some(old.id()), "a key nothing keeps is not taken over");
+        // A copy from before the change, as a replaced vault leaves behind.
+        let copy = TempDir::new();
+        store2.snapshot_to(&copy.db()).unwrap();
         drop(unlock(&store2, NEW_PW, None, &secrets2).unwrap());
-        assert_eq!(kept(&secrets2, &label), [new.id()]);
+        assert_eq!(sk_id_of(store2.vault_row().unwrap()).as_deref(), Some(new.id()));
+        assert_eq!(kept(&secrets2, &label), [new.id(), old.id()]);
+        let copy = Store::open(&copy.db()).unwrap();
+        copy.discard_pending_vault().unwrap();
+        assert_eq!(hosts(&unlock(&copy, NEW_PW, None, &secrets2).unwrap().vault), ["web"]);
         assert_eq!(hosts(&unlock(&store2, NEW_PW, None, &secrets2).unwrap().vault), ["web"]);
     }
 

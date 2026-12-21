@@ -277,12 +277,9 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
                 v.set_password("".into());
                 v.set_confirm("".into());
                 v.set_error("".into());
-                v.set_busy(true);
                 create_local_over_existing(&ui, password, remember, |ui, result| {
-                    let v = ui.global::<VaultUi>();
-                    v.set_busy(false);
                     if let Err(e) = result {
-                        v.set_error(e.into());
+                        ui.global::<VaultUi>().set_error(e.into());
                     }
                 });
             });
@@ -574,6 +571,7 @@ pub(crate) fn refresh_device(ui: &App) {
     b.set_secret_key_found(found);
     b.set_unlock_needs_key(held.is_some() && !found);
     b.set_unlock_key_mismatch(mismatch);
+    b.set_unlock_key_changed(false);
     b.set_unlock_same_account(false);
     b.set_self_accounts(false);
     b.set_probe(ProbeKind::Idle);
@@ -1055,10 +1053,31 @@ pub(crate) fn cloud_unlock(ui: &App, password: Zeroizing<String>, remember: bool
     if password.is_empty() {
         return done(ui, Err("Enter your master password.".to_owned()));
     }
-    vault_ui::unlock_account(ui, password, None, remember, done);
+    unlock_account(ui, password, None, remember, done);
 }
 
-/// Unlocks the account vault this device holds with a Secret Key typed by the user, none kept here fitting it.
+/// [`vault_ui::unlock_account`]; once refused, the Secret Key can be entered too when another device changed it. The key
+/// kept here opens the vault only with the earlier password, so the current one would be refused for ever.
+fn unlock_account(
+    ui: &App,
+    password: Zeroizing<String>,
+    typed: Option<SecretKey>,
+    remember: bool,
+    done: impl FnOnce(&App, Result<(), String>) + 'static,
+) {
+    vault_ui::unlock_account(ui, password, typed, remember, |ui, result| {
+        let changed = || vault_ui::store().is_some_and(|s| account::key_changed_elsewhere(&s, vault_ui::device_secrets().as_ref()));
+        if result.is_err() && changed() {
+            let b = ui.global::<AuthBridge>();
+            b.set_unlock_needs_key(true);
+            b.set_unlock_key_changed(true);
+        }
+        done(ui, result);
+    });
+}
+
+/// Unlocks the account vault this device holds with a Secret Key typed by the user: none kept here fits it, or another
+/// device changed it. In that case the field may stay empty, for the earlier password goes with the key kept here.
 pub(crate) fn account_unlock_with_key(
     ui: &App,
     password: Zeroizing<String>,
@@ -1069,8 +1088,11 @@ pub(crate) fn account_unlock_with_key(
     if password.is_empty() {
         return done(ui, Err("Enter your master password.".to_owned()));
     }
+    if secret_key.trim().is_empty() && ui.global::<AuthBridge>().get_unlock_key_changed() {
+        return unlock_account(ui, password, None, remember, done);
+    }
     match read_secret_key(&secret_key) {
-        Ok(key) => vault_ui::unlock_account(ui, password, Some(key), remember, done),
+        Ok(key) => unlock_account(ui, password, Some(key), remember, done),
         Err(why) => done(ui, Err(why)),
     }
 }
@@ -1231,6 +1253,7 @@ fn sign_in_again(ui: &App, password: Zeroizing<String>, secret_key: Zeroizing<St
         Ok(key) => key,
         Err(why) => return b.set_again_status(status(false, &why)),
     };
+    let was_typed = typed.is_some();
     let code = Some(code).filter(|c| b.get_again_needs_code() && !c.is_empty());
     let Some((store, key)) = vault_ui::open_handle() else { return b.set_again_status(status(false, "The vault is locked.")) };
     b.set_again_status(status(true, ""));
@@ -1261,7 +1284,13 @@ fn sign_in_again(ui: &App, password: Zeroizing<String>, secret_key: Zeroizing<St
                 if matches!(e, AccountError::WrongSecretKey | AccountError::Vault(altor_shell_core::vault::VaultError::SecretKeyRequired)) {
                     b.set_again_needs_key(true);
                 }
-                b.set_again_status(status(false, &account::sign_in_error(&e, &server)));
+                let why = match e {
+                    AccountError::WrongSecretKey if !was_typed => {
+                        "The Secret Key saved on this device is no longer this account's. Enter the current one.".to_owned()
+                    }
+                    e => account::sign_in_error(&e, &server),
+                };
+                b.set_again_status(status(false, &why));
             }
             Err(SignInError::Failed(why)) => b.set_again_status(status(false, &why)),
         }
@@ -1392,9 +1421,17 @@ pub(crate) fn format_secret_key(raw: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::account::tests::Server;
+    #[cfg(windows)]
+    use crate::{
+        account::tests::{NEW_PW, PW, account_vault, cheap, label},
+        device_secrets::{DeviceSecrets, tests::{MemDeviceSecrets, ON_THIS_THREAD}},
+        vault_ui::tests::TempDir,
+    };
+    #[cfg(windows)]
+    use altor_shell_core::{store::Store, vault::Vault};
 
     #[test]
     fn first_run_has_no_vault_and_opens_on_local() {
@@ -1550,5 +1587,170 @@ mod tests {
         assert_eq!(password_score("Abcdefghijk1!"), 4);
         // An underscore is a word character, so it does not count as the symbol.
         assert_eq!(password_score("abcdefg_1"), 1);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The lock screen itself, driven through its bridge
+
+    /// Runs `test` on the thread every test that builds the window shares: winit allows one event loop per process.
+    #[cfg(windows)]
+    pub(crate) fn on_ui_thread(test: impl FnOnce() + Send + 'static) {
+        use std::sync::{OnceLock, mpsc};
+        type Job = Box<dyn FnOnce() + Send>;
+        static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+        let jobs = JOBS.get_or_init(|| {
+            let (send, receive) = mpsc::channel::<Job>();
+            std::thread::spawn(move || receive.into_iter().for_each(|job| job()));
+            send
+        });
+        let (done, result) = mpsc::channel();
+        let job = move || drop(done.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(test))));
+        jobs.send(Box::new(job)).unwrap();
+        if let Err(panic) = result.recv().unwrap() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn shared(vault: &vault_ui::VaultCell) -> crate::Shared {
+        crate::Shared {
+            tabs: Rc::new(RefCell::new(crate::Tabs::new(crate::text_raster::Fonts::load(None), false))),
+            ssh: Rc::new(RefCell::new(crate::SshSession::new(vault.clone()))),
+            focused: Rc::default(),
+            anchor: Rc::default(),
+            surface: Rc::default(),
+        }
+    }
+
+    /// The app started over the vault in `dir`.
+    #[cfg(windows)]
+    struct Launched {
+        ui: App,
+        vault: vault_ui::VaultCell,
+        _ctx: Rc<AppCtx>,
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    #[cfg(windows)]
+    impl Launched {
+        fn over(dir: &TempDir, secrets: MemDeviceSecrets) -> Launched {
+            ON_THIS_THREAD.set(Some(std::sync::Arc::new(secrets)));
+            let (ui, vault) = (vault_ui::tests::test_app(), vault_ui::VaultCell::default());
+            overlay::install(&ui);
+            let ctx = AppCtx::new(&ui, &shared(&vault), vault.clone());
+            install(&ctx);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let handle = runtime.handle().clone();
+            vault_ui::start(&ui, vault.clone(), Some(dir.path().join("settings.json")), move || Ok(handle.clone()), |_| {});
+            refresh_device(&ui);
+            Launched { ui, vault, _ctx: ctx, _runtime: runtime }
+        }
+
+        fn is_open(&self) -> bool {
+            self.vault.borrow().is_some()
+        }
+
+        /// Runs the event loop until `idle` says that the work started is over.
+        fn wait(&self, idle: impl Fn(&App) -> bool + 'static) {
+            let (weak, deadline) = (self.ui.as_weak(), Instant::now() + Duration::from_secs(60));
+            let poll = Timer::default();
+            poll.start(TimerMode::Repeated, Duration::from_millis(10), move || {
+                if weak.upgrade().is_none_or(|ui| idle(&ui)) || Instant::now() > deadline {
+                    slint::quit_event_loop().unwrap();
+                }
+            });
+            slint::run_event_loop_until_quit().unwrap();
+            assert!(Instant::now() < deadline, "the work never ended");
+        }
+
+        /// Unlocks the account vault as its view does; the error shown.
+        fn unlock_account(&self, password: &str, secret_key: Option<&str>) -> String {
+            let b = self.ui.global::<AuthBridge>();
+            match secret_key {
+                Some(key) => b.invoke_account_unlock_with_key(password.into(), key.into(), false),
+                None => b.invoke_unlock(AuthMode::SelfHosted, password.into(), false),
+            }
+            self.wait(|ui| !ui.global::<AuthBridge>().get_cloud_unlock_status().busy);
+            b.get_cloud_unlock_status().error.to_string()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Launched {
+        fn drop(&mut self) {
+            self.vault.borrow_mut().take();
+            vault_ui::tests::drop_gate();
+            ON_THIS_THREAD.set(None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_vault_can_be_created_over_the_one_on_this_device() {
+        on_ui_thread(|| {
+            let dir = TempDir::new();
+            drop(Vault::create(Store::open(&dir.db()).unwrap(), PW, cheap()).unwrap());
+            let app = Launched::over(&dir, MemDeviceSecrets::default());
+
+            app.ui.global::<AuthBridge>().invoke_create_local(NEW_PW.into(), NEW_PW.into(), false);
+            assert_eq!(app.ui.global::<Ov>().get_modal(), "confirm", "the user is asked first");
+            assert!(!app.is_open());
+            app.ui.global::<Ov>().invoke_modal_accept();
+            app.wait(|ui| !ui.global::<VaultUi>().get_busy());
+
+            assert_eq!(app.ui.global::<VaultUi>().get_error(), "");
+            assert!(app.is_open());
+            drop(app);
+            Vault::unlock(Store::open(&dir.db()).unwrap(), NEW_PW).unwrap();
+            Vault::unlock(Store::open(&dir.path().join("altor.db.bak")).unwrap(), PW).unwrap();
+        });
+    }
+
+    /// The vault of `alice` at `db`, which this device opens with `old`; another device has since changed its password
+    /// to `NEW_PW` and its Secret Key to `new`.
+    #[cfg(windows)]
+    fn changed_elsewhere(db: &Path, old: &SecretKey, new: &SecretKey) {
+        let store = account_vault(db, old);
+        let vault = Vault::unlock_with_secret_key(store.clone(), PW, old).unwrap();
+        let change = vault.prepare_credentials(PW, Some(old), NEW_PW, new, cheap()).unwrap();
+        let current = store.vault_row().unwrap().unwrap();
+        assert!(store.set_pending_vault(&change.row, current.updated_at).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_vault_whose_password_and_secret_key_changed_elsewhere_opens_with_the_new_ones_or_the_earlier_ones() {
+        on_ui_thread(|| {
+            let (old, new) = (SecretKey::generate().unwrap(), SecretKey::generate().unwrap());
+            let new_text = new.display();
+            for (password, secret_key) in [(NEW_PW, new_text.as_str()), (PW, "")] {
+                let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+                changed_elsewhere(&dir.db(), &old, &new);
+                secrets.add_secret_key(&label(), &old).unwrap();
+                let app = Launched::over(&dir, secrets);
+                let b = app.ui.global::<AuthBridge>();
+                assert!(!b.get_unlock_needs_key(), "the password alone is asked for at first");
+
+                assert_ne!(app.unlock_account(NEW_PW, None), "");
+                assert!(!app.is_open());
+                assert!(b.get_unlock_needs_key(), "the new Secret Key can be entered");
+
+                assert_eq!(app.unlock_account(password, Some(secret_key)), "");
+                assert!(app.is_open());
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mistyped_password_does_not_ask_for_a_secret_key_that_nobody_changed() {
+        on_ui_thread(|| {
+            let (dir, secrets, key) = (TempDir::new(), MemDeviceSecrets::default(), SecretKey::generate().unwrap());
+            account_vault(&dir.db(), &key);
+            secrets.add_secret_key(&label(), &key).unwrap();
+            let app = Launched::over(&dir, secrets);
+            assert_ne!(app.unlock_account("mistyped", None), "");
+            assert!(!app.ui.global::<AuthBridge>().get_unlock_needs_key());
+        });
     }
 }

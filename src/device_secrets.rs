@@ -58,7 +58,8 @@ pub trait DeviceSecrets: Send + Sync {
         self.write(SECRET_KEY_SERVICE, account, &text)
     }
 
-    /// Keeps `key` for `account` in place of every one kept before.
+    /// Keeps `key` for `account` in place of every one kept before; the app itself never drops an earlier key.
+    #[cfg(test)]
     fn set_secret_key(&self, account: &str, key: &SecretKey) -> Result<(), String> {
         self.write(SECRET_KEY_SERVICE, account, &key.display())
     }
@@ -112,10 +113,16 @@ impl DeviceSecrets for OsDeviceSecrets {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    thread_local! {
+        /// What `vault_ui::device_secrets` hands out on a test's thread.
+        pub(crate) static ON_THIS_THREAD: RefCell<Option<Arc<dyn DeviceSecrets>>> = const { RefCell::new(None) };
+    }
 
     /// Keeps the entries in memory, so tests never reach the OS keychain.
     #[derive(Default)]
@@ -174,7 +181,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_new_secret_key_is_kept_next_to_the_earlier_one_until_it_replaces_it() {
+    fn a_new_secret_key_is_kept_next_to_the_earlier_one_until_the_account_is_forgotten() {
         let secrets = MemDeviceSecrets::default();
         let account = label("alice", "https://a.example");
         let (old, new) = (SecretKey::generate().unwrap(), SecretKey::generate().unwrap());
@@ -182,8 +189,8 @@ pub(crate) mod tests {
             secrets.add_secret_key(&account, key).unwrap();
         }
         assert_eq!(ids(&secrets, &account), [new.id(), old.id()]);
-        secrets.set_secret_key(&account, &new).unwrap();
-        assert_eq!(ids(&secrets, &account), [new.id()]);
+        secrets.delete_secret_key(&account).unwrap();
+        assert!(ids(&secrets, &account).is_empty());
     }
 
     #[test]

@@ -557,11 +557,13 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
 }
 
 /// The vault was opened: the settings it holds replace the ones shown and are applied to the running app. A vault
-/// without settings keeps the current ones. Returns what is in effect now.
+/// without settings keeps the current ones, except the sync server: that is the earlier vault's, and saving it here
+/// would hand this vault to it. Returns what is in effect now.
 pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
     let from_vault = store.vault.borrow().as_ref().and_then(settings::load_from_vault);
-    if let Some(s) = from_vault {
-        *store.settings.borrow_mut() = s;
+    match from_vault {
+        Some(s) => *store.settings.borrow_mut() = s,
+        None => store.settings.borrow_mut().sync = None,
     }
     let s = store.snapshot();
     show(ui, &s);
@@ -579,5 +581,42 @@ pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
 fn apply_look(shared: &Shared, s: &Settings) {
     if let Ok(mut tabs) = shared.tabs.try_borrow_mut() {
         tabs.set_look(Look::new(s.clamped_font_size(), terminal_theme(&s.terminal_theme)));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use altor_shell_core::vault::Vault;
+
+    use super::*;
+    use crate::account::tests::{PW, cheap};
+    use crate::auth_ui::tests::{on_ui_thread, shared};
+    use crate::vault_ui::tests::{TempDir, test_app};
+
+    #[test]
+    fn a_vault_without_settings_keeps_the_look_but_not_the_sync_server_of_the_one_before() {
+        on_ui_thread(|| {
+            let (first, second) = (TempDir::new(), TempDir::new());
+            let vault = |dir: &TempDir| Vault::create(altor_shell_core::store::Store::open(&dir.db()).unwrap(), PW, cheap()).unwrap();
+            let (ui, open) = (test_app(), VaultCell::default());
+            let (shared, store) = (shared(&open), Store::new(Settings::default(), None, open.clone()));
+            let _follow_os = install(&ui, &shared, store.clone());
+
+            let mut synced = vault(&first);
+            let sync = SyncConfig { url: "https://sync.example.net".into(), token: "token".into() };
+            settings::save_to_vault(&mut synced, &Settings { select_to_copy: false, sync: Some(sync), ..Settings::default() }).unwrap();
+            *open.borrow_mut() = Some(synced);
+            assert!(unlocked(&ui, &shared, &store).sync.is_some());
+
+            *open.borrow_mut() = Some(vault(&second));
+            unlocked(&ui, &shared, &store);
+            ui.global::<Prefs>().invoke_font_size_picked(15);
+
+            let saved = settings::load_from_vault(open.borrow().as_ref().unwrap()).unwrap();
+            assert_eq!(saved.font_size, 15.0);
+            assert!(!saved.select_to_copy);
+            assert!(saved.sync.is_none(), "the new vault would sync with the server of the earlier one");
+            open.borrow_mut().take();
+        });
     }
 }

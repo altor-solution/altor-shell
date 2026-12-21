@@ -543,7 +543,10 @@ component AuthTotp inherits AuthViewBody {
     AuthLinks {
         AuthBack {
             text: "Back";
+            // A sign-in under way cannot be taken back: it would still replace the vault after the user left.
+            opacity: root.busy ? 0.45 : 1;
             clicked => {
+                if root.busy { return; }
                 AuthBridge.totp-open = false;
                 AuthBridge.forget-sign-in();
             }
