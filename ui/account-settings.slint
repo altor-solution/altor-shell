@@ -89,9 +89,8 @@ export component AccountSecretKeyDialog inherits AuthPrompt {
                 padding-left: 17px;
                 padding-right: 13px;
                 spacing: 10px;
-                TextInput {
-                    read-only: true;
-                    single-line: true;
+                // Not selectable: a copy by hand would stay on the clipboard and in its history.
+                Text {
                     horizontal-stretch: 1;
                     text: AccountUi.secret-key;
                     color: Theme.text;
@@ -100,8 +99,6 @@ export component AccountSecretKeyDialog inherits AuthPrompt {
                     font-weight: 600;
                     letter-spacing: 0.12px;
                     vertical-alignment: center;
-                    selection-background-color: Theme.selection;
-                    accessible-label: "Your Secret Key";
                 }
                 VerticalLayout {
                     alignment: center;
@@ -135,19 +132,16 @@ component CodeValue inherits FieldLabel {
         background: Theme.inset;
         border-width: 1px;
         border-color: Theme.line;
-        TextInput {
+        Text {
             x: 13px;
             width: parent.width - 26px;
             height: parent.height;
-            read-only: true;
-            single-line: true;
             text: root.value;
             color: Theme.text-body;
             font-family: Theme.mono;
             font-size: root.size;
             vertical-alignment: center;
-            selection-background-color: Theme.selection;
-            accessible-label: root.text;
+            overflow: elide;
         }
     }
 }
