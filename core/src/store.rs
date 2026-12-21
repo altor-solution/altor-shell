@@ -17,6 +17,10 @@ pub const DB_FILE_NAME: &str = "altor.db";
 
 const META_LAST_PULLED_REV: &str = "last_pulled_rev";
 const META_PENDING_VAULT: &str = "pending_vault";
+/// `meta` key: this installation's id on the account server.
+pub const META_DEVICE_ID: &str = "device_id";
+/// `meta` key: the account this vault belongs to, readable while the vault is locked.
+pub const META_ACCOUNT: &str = "account";
 
 /// Schema version written to `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 2;
@@ -453,6 +457,51 @@ impl Store {
         Ok(())
     }
 
+    /// Turns a local vault into an account vault in one transaction: its new vault row, this device's id, the account it
+    /// belongs to, and every item marked for upload ([`Store::mark_all_for_upload`]), so a crash can never leave an
+    /// account vault whose items do not go up. A queued row no newer than `v` is dropped with the old one. Applies only while the vault row is still the one stamped
+    /// `expected_updated_at`; returns whether it was applied.
+    pub fn complete_account_setup(
+        &self,
+        expected_updated_at: i64,
+        v: &VaultRow,
+        device_id: &str,
+        account: &str,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let replaced = tx.execute(
+            "UPDATE vault SET vault_id = ?2, salt = ?3, kdf_params = ?4, wrapped_key = ?5, key_check = ?6, \
+             updated_at = ?7, dirty = ?8, mac = ?9 WHERE updated_at = ?1",
+            params![
+                expected_updated_at,
+                v.vault_id,
+                v.salt,
+                v.kdf_params,
+                v.wrapped_key,
+                v.key_check,
+                v.updated_at,
+                v.dirty as i64,
+                v.mac
+            ],
+        )?;
+        if replaced == 0 {
+            return Ok(false);
+        }
+        drop_retired_pending(&tx, v.updated_at)?;
+        for (key, value) in [(META_DEVICE_ID, device_id), (META_ACCOUNT, account)] {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.execute("UPDATE items SET dirty = 1, rev = 0", [])?;
+        tx.execute("DELETE FROM meta WHERE key = ?1", params![META_LAST_PULLED_REV])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Points a row at the server revision its next push must replace.
     pub fn set_base_rev(&self, id: &str, rev: i64) -> StoreResult<()> {
         self.conn().execute(
@@ -556,6 +605,19 @@ impl Store {
             .execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
         Ok(())
     }
+}
+
+/// Deletes the queued vault row unless it is newer than the vault row just stored, stamped `updated_at`: it can never be
+/// adopted any more, and it still wraps the vault key with credentials that were just retired.
+fn drop_retired_pending(conn: &Connection, updated_at: i64) -> rusqlite::Result<()> {
+    let queued: Option<VaultRow> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![META_PENDING_VAULT], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|json| serde_json::from_str(&json).ok());
+    if queued.is_some_and(|queued| queued.updated_at <= updated_at) {
+        conn.execute("DELETE FROM meta WHERE key = ?1", params![META_PENDING_VAULT])?;
+    }
+    Ok(())
 }
 
 /// Whether the vault row is still the one stamped `updated_at` (pushed or not) and older than a row

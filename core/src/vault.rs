@@ -1090,11 +1090,15 @@ impl UnlockedVault {
     }
 
     /// Re-wraps the vault key under a new password (new salt, same KDF params). Item rows are
-    /// untouched; only the vault row changes and is marked dirty.
+    /// untouched; only the vault row changes and is marked dirty. Refused while an account setup is unfinished: the
+    /// server may already hold the vault under the old password, and finishing the setup needs that one.
     pub fn change_password(&mut self, old: &str, new: &str) -> Result<(), VaultError> {
         let row = self.store.vault_row()?.ok_or(VaultError::NoVault)?;
         let params = KdfParams::parse_checked(&row.kdf_params, &row.salt)?;
         if params.kdf_version != KDF_PASSWORD_ONLY {
+            return Err(VaultError::AccountVault);
+        }
+        if !matches!(self.get(ACCOUNT_SECRET_ID), Ok(None)) {
             return Err(VaultError::AccountVault);
         }
         let old_kek = derive_kek(old, &row.salt, &params)?;

@@ -74,6 +74,30 @@ pub fn validate_url(url: &str) -> Result<reqwest::Url, SyncError> {
     if ok { Ok(parsed) } else { Err(invalid()) }
 }
 
+/// [`validate_url`] for an account server, which may also carry no user name or password: the address is shown in
+/// messages and kept as the vault's account label. The error never repeats an address that might hold one.
+pub(crate) fn validate_account_url(url: &str) -> Result<reqwest::Url, SyncError> {
+    let has_userinfo = match reqwest::Url::parse(url) {
+        Ok(parsed) => !parsed.username().is_empty() || parsed.password().is_some(),
+        Err(_) => url.contains('@'),
+    };
+    if has_userinfo {
+        return Err(SyncError::InvalidUrl("(the address must not contain a user name or password)".to_owned()));
+    }
+    validate_url(url)
+}
+
+/// The HTTP client for account servers. It follows no redirect: a repeated request would hand the sign-in key or the
+/// session to an address nobody checked.
+pub(crate) fn account_http() -> Result<reqwest::Client, SyncError> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SyncError::Offline(e.to_string()))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Errors and status
 
@@ -212,7 +236,7 @@ fn now_unix_ms() -> i64 {
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 with padding, as the server expects.
-fn b64_encode(data: &[u8]) -> String {
+pub(crate) fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
@@ -230,7 +254,7 @@ fn b64_encode(data: &[u8]) -> String {
 }
 
 /// Standard base64, padding optional. `None` on any other character.
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_end_matches('=');
     if text.len() % 4 == 1 {
         return None;
@@ -257,7 +281,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn doc_from_row(row: &VaultRow) -> VaultDoc {
+pub(crate) fn doc_from_row(row: &VaultRow) -> VaultDoc {
     VaultDoc {
         version: VAULT_DOC_VERSION,
         vault_id: row.vault_id.clone(),
@@ -272,7 +296,7 @@ fn doc_from_row(row: &VaultRow) -> VaultDoc {
 
 /// A server vault document as a clean local row; `None` when a binary field is not base64 or the
 /// document is of another format version (an earlier one carries no MAC).
-fn row_from_doc(doc: &VaultDoc) -> Option<VaultRow> {
+pub(crate) fn row_from_doc(doc: &VaultDoc) -> Option<VaultRow> {
     if doc.version != VAULT_DOC_VERSION {
         return None;
     }
@@ -335,7 +359,7 @@ fn batches(items: Vec<PushItem>) -> Vec<Vec<PushItem>> {
 }
 
 /// Runs store work (SQLite, AEAD checks) off the async executor.
-async fn blocking<T, F>(f: F) -> Result<T, SyncError>
+pub(crate) async fn blocking<T, F>(f: F) -> Result<T, SyncError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, SyncError> + Send + 'static,
@@ -385,6 +409,16 @@ impl SyncClient {
         })
     }
 
+    /// A client for an account server, signed in with a session token.
+    pub fn for_session(url: &str, token: &str) -> Result<SyncClient, SyncError> {
+        validate_account_url(url)?;
+        Ok(SyncClient {
+            http: account_http()?,
+            base: url.trim_end_matches('/').to_owned(),
+            token: Zeroizing::new(token.to_owned()),
+        })
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
@@ -425,7 +459,7 @@ impl SyncClient {
         })
     }
 
-    async fn get_vault(&self) -> Result<Option<VaultDoc>, SyncError> {
+    pub(crate) async fn get_vault(&self) -> Result<Option<VaultDoc>, SyncError> {
         let resp = self.send(self.http.get(self.url("/v1/vault"))).await?;
         match resp.status() {
             StatusCode::NOT_FOUND => Ok(None),
@@ -465,6 +499,12 @@ impl SyncClient {
             let text = resp.text().await.map_err(|e| SyncError::Offline(e.to_string()))?;
             if let Ok(current) = serde_json::from_str::<VaultDoc>(&text) {
                 return Ok(PutVault::Stale(current));
+            }
+            // An account server takes a vault document only together with the credentials it is wrapped under.
+            if let Ok(body) = serde_json::from_str::<ErrorBody>(&text)
+                && body.error == "use_change_credentials"
+            {
+                return Err(SyncError::Http { status: status.as_u16(), message: body.error });
             }
             return Err(SyncError::VaultMismatch);
         }
@@ -731,13 +771,22 @@ impl SyncEngine {
         store: Store,
         vault_key: Arc<Zeroizing<[u8; KEY_LEN]>>,
     ) -> Result<(SyncEngine, Receiver<SyncEvent>), SyncError> {
-        let client = SyncClient::new(cfg)?;
+        Ok(SyncEngine::start_client(runtime, SyncClient::new(cfg)?, store, vault_key))
+    }
+
+    /// [`SyncEngine::start`] over a client already built, e.g. by [`SyncClient::for_session`].
+    pub fn start_client(
+        runtime: &tokio::runtime::Handle,
+        client: SyncClient,
+        store: Store,
+        vault_key: Arc<Zeroizing<[u8; KEY_LEN]>>,
+    ) -> (SyncEngine, Receiver<SyncEvent>) {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = channel();
         let (stopped_tx, stopped_rx) = channel();
         let release = Release { store, _stopped: stopped_tx };
         let task = runtime.spawn(run_engine(client, release, vault_key, cmd_rx, event_tx));
-        Ok((SyncEngine { cmds: cmd_tx, task: Some(task), stopped: Some(stopped_rx) }, event_rx))
+        (SyncEngine { cmds: cmd_tx, task: Some(task), stopped: Some(stopped_rx) }, event_rx)
     }
 
     /// Stops the engine without cutting off local changes: when some are still waiting it first
@@ -870,7 +919,7 @@ pub fn bootstrap_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-fn remove_db_files(path: &Path) {
+pub(crate) fn remove_db_files(path: &Path) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -890,7 +939,7 @@ pub fn remove_stale_bootstrap(target: &Path) {
 /// failure deletes the temporary file, so no partial database ever exists at `target`. An
 /// existing `target` is refused: the caller moves it aside first.
 pub async fn bootstrap(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
-    let temp = build_from_server(cfg, password, target, false).await?;
+    let temp = build_from_server(&SyncClient::new(cfg)?, target, false, with_password(password)).await?;
     let renamed = if target.exists() {
         Err(SyncError::TargetExists(target.to_owned()))
     } else {
@@ -913,29 +962,39 @@ pub fn backup_path(target: &Path) -> PathBuf {
 /// leaves the current database where it was. Every handle on `target` must be closed first:
 /// Windows cannot rename an open file. Without a database at `target` this is [`bootstrap`].
 pub async fn bootstrap_replacing(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
-    let temp = build_from_server(cfg, password, target, true).await?;
+    let temp = build_from_server(&SyncClient::new(cfg)?, target, true, with_password(password)).await?;
     let swapped = swap_in(&temp, target);
     remove_db_files(&temp);
     swapped
 }
 
-/// Checks `password` against the server's vault, then builds the database at
+fn with_password(
+    password: &str,
+) -> impl FnOnce(&VaultRow) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> + Send + 'static + use<> {
+    let password = Zeroizing::new(password.to_owned());
+    move |row| open_vault_row(row, &password)
+}
+
+/// Opens the server's vault with `unlock`, then builds the database at
 /// [`bootstrap_path`]. Returns that path; on failure nothing is left there. An existing
 /// `target` is refused unless `replacing`.
-async fn build_from_server(cfg: &SyncConfig, password: &str, target: &Path, replacing: bool) -> Result<PathBuf, SyncError> {
-    let client = SyncClient::new(cfg)?;
+pub(crate) async fn build_from_server(
+    client: &SyncClient,
+    target: &Path,
+    replacing: bool,
+    unlock: impl FnOnce(&VaultRow) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> + Send + 'static,
+) -> Result<PathBuf, SyncError> {
     let doc = client.get_vault().await?.ok_or(SyncError::NoVaultOnServer)?;
     let row = row_from_doc(&doc)
         .ok_or_else(|| SyncError::Protocol("vault document is malformed or of an unsupported version".to_owned()))?;
-    let password = Zeroizing::new(password.to_owned());
     let unlock_row = row.clone();
-    let key = blocking(move || Ok(open_vault_row(&unlock_row, &password)?)).await?;
+    let key = blocking(move || Ok(unlock(&unlock_row)?)).await?;
     if !replacing && target.exists() {
         return Err(SyncError::TargetExists(target.to_owned()));
     }
     let temp = bootstrap_path(target);
     remove_db_files(&temp);
-    if let Err(e) = build_bootstrap_db(&client, &temp, row, key).await {
+    if let Err(e) = build_bootstrap_db(client, &temp, row, key).await {
         remove_db_files(&temp);
         return Err(e);
     }
@@ -944,7 +1003,7 @@ async fn build_from_server(cfg: &SyncConfig, password: &str, target: &Path, repl
 
 /// Puts the complete database at `temp` onto `target`, moving a database already there to
 /// [`backup_path`]. When the new one cannot be renamed in, the old one is moved back.
-fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
+pub(crate) fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
     if !target.exists() {
         return std::fs::rename(temp, target).map_err(SyncError::Io);
     }
