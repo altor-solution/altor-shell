@@ -578,7 +578,9 @@ async fn prepare(
 ///
 /// [`AccountError::InvalidSetupCode`] leaves the setup unfinished as well: repeat it with the right code. A code works
 /// once, so when an earlier request got through after all this is [`AccountError::AttachPending`] instead.
-/// [`AccountError::RateLimited`] for the first request of a Secret Key means that nothing was registered.
+/// Refused like that for a setup given up before, it is given up again.
+/// [`AccountError::RateLimited`] for the first request of a Secret Key means that most likely nothing was registered;
+/// the key is kept like one given up.
 ///
 /// `persist` is described at [the module](self).
 pub async fn register(
@@ -660,9 +662,18 @@ pub async fn register(
         if !matches!(refusal(resp).await, AccountError::InvalidSetupCode) {
             return Err(AccountError::AttachPending);
         }
-        // Without an earlier request the refusal just read is all there is to know.
-        let taken = prelogin(url, &link.login).await.map_or(sent_before.is_some(), |known| known.names(&sk));
-        return Err(if taken { AccountError::AttachPending } else { AccountError::InvalidSetupCode });
+        // Something in between may have sent the request twice: the first got through and the second was refused. Only
+        // the server can tell, and one that is asked too often did answer the first time.
+        let refused = match prelogin(url, &link.login).await {
+            Ok(known) if !known.names(&sk) => AccountError::InvalidSetupCode,
+            Err(e @ AccountError::RateLimited { .. }) if sent_before.is_none() => e,
+            _ => return Err(AccountError::AttachPending),
+        };
+        let given_up_before = unfinished.is_none() && sent_before.is_some();
+        if given_up_before || matches!(refused, AccountError::RateLimited { .. }) {
+            vault.park_pending_account()?;
+        }
+        return Err(refused);
     }
     let session: Session = Api::body(resp).await.map_err(|_| AccountError::AttachPending)?;
     let session = new_session(url, &link.login, session);

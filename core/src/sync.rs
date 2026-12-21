@@ -1035,7 +1035,10 @@ pub(crate) async fn build_from_server(
 /// vault. Files are only ever renamed, so an interruption loses none. When the new database cannot be renamed in, the
 /// old one is moved back. A write-ahead log at `target` without its database, left by such an interruption, moves to a
 /// free `<target>.bak.<n>` too: SQLite would replay it into the new database.
+///
+/// Nothing is moved while a log lies beside `temp`: [`recover_swap`] takes one for a database still being written.
 pub fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
+    drop_log(temp)?;
     let backup = backup_path(target);
     if !target.exists() {
         if db_files_exist(target) {
@@ -1052,6 +1055,25 @@ pub fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
         return Err(SyncError::Io(e));
     }
     Ok(())
+}
+
+/// Leaves the closed database at `path` without a log. SQLite removes it by itself, unless another program (a virus
+/// scanner, an indexer) looks at it just then. An error when that program does not let go of it.
+fn drop_log(path: &Path) -> Result<(), SyncError> {
+    let logs = DB_FILE_SUFFIXES[1..].iter().map(|suffix| with_suffix(path, suffix)).collect::<Vec<_>>();
+    if !logs.iter().any(|log| log.try_exists().unwrap_or(true)) {
+        return Ok(());
+    }
+    Store::merge_log(path).map_err(|e| std::io::Error::other(e.to_string()))?;
+    if std::fs::metadata(&logs[0]).is_ok_and(|log| log.len() > 0) {
+        return Err(SyncError::Io(std::io::Error::other("another program is using the new database")));
+    }
+    Ok(logs.iter().try_for_each(|log| remove_if_there(log))?)
+}
+
+/// Where one more backup of the database at `target` can be kept: a free `<target>.bak.<n>`.
+pub fn next_backup_path(target: &Path) -> PathBuf {
+    free_numbered(&backup_path(target)).1
 }
 
 /// Undoes a [`swap_in`]: the database at `target` is dropped and, when that swap `replaced` one, the earlier database
@@ -1071,7 +1093,10 @@ pub fn swap_back(target: &Path, replaced: bool) -> Result<(), SyncError> {
         return Err(SyncError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "the earlier database is gone")));
     }
     let temp = bootstrap_path(target);
-    remove_db_files(&temp);
+    // A log left here would hide an interruption from [`recover_swap`].
+    for suffix in &DB_FILE_SUFFIXES {
+        remove_if_there(&with_suffix(&temp, suffix))?;
+    }
     // Its log goes before it does, so that a log found without its database never belongs to this one.
     for suffix in &DB_FILE_SUFFIXES[1..] {
         remove_if_there(&with_suffix(target, suffix))?;
@@ -1343,6 +1368,50 @@ mod tests {
             remove_stale_bootstrap(&db);
             assert_eq!(files(dir.path()), whole, "{its_log}");
         }
+    }
+
+    /// A database whose log outlived it, because another program held it open or the app was killed.
+    #[test]
+    fn a_new_vault_takes_the_place_of_the_old_one_with_everything_in_it_and_no_log_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, db) = (dir.path().join("source.db"), dir.path().join("altor.db"));
+        put(dir.path(), &[("altor.db", "current")]);
+        let store = Store::open(&source).unwrap();
+        store.set_meta("written", "last").unwrap();
+        let temp = bootstrap_path(&db);
+        for suffix in ["", "-wal"] {
+            std::fs::copy(with_suffix(&source, suffix), with_suffix(&temp, suffix)).unwrap();
+        }
+        swap_in(&temp, &db).unwrap();
+        assert!(!db_files_exist(&temp));
+        assert_eq!(Store::open(&db).unwrap().meta("written").unwrap().as_deref(), Some("last"));
+        assert_eq!(std::fs::read_to_string(backup_path(&db)).unwrap(), "current");
+    }
+
+    /// Killed between two moves, the next launch would take the log for a vault that was never finished and leave the
+    /// user's own one aside.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_moved_while_another_program_holds_the_log_of_the_new_vault() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("altor.db");
+        put(dir.path(), &[("altor.db", "current"), ("altor.db.bak", "earlier")]);
+        let temp = bootstrap_path(&db);
+        let store = Store::open(&temp).unwrap();
+        store.set_meta("written", "last").unwrap();
+        // Shared for reading and writing, not for deleting.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(with_suffix(&temp, "-wal")).unwrap();
+        drop(store);
+        assert!(with_suffix(&temp, "-wal").exists());
+
+        assert!(swap_in(&temp, &db).is_err());
+        assert_eq!(std::fs::read_to_string(&db).unwrap(), "current");
+        assert_eq!(std::fs::read_to_string(backup_path(&db)).unwrap(), "earlier");
+        drop(held);
+        swap_in(&temp, &db).unwrap();
+        assert!(!db_files_exist(&temp));
+        assert_eq!(Store::open(&db).unwrap().meta("written").unwrap().as_deref(), Some("last"));
     }
 
     /// The app was killed while it wrote the first vault of a device that has only an old backup.
