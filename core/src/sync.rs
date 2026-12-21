@@ -22,7 +22,9 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::store::{ApplyOutcome, RawRow, Store, StoreError, VaultRow};
-use crate::vault::{KEY_LEN, VaultError, open_vault_row, verify_row, verify_vault_row};
+use crate::vault::{
+    ACCOUNT_SECRET_ID, KEY_LEN, VaultError, open_vault_row, remote_account_item_wins, verify_row, verify_vault_row,
+};
 
 /// Interval between background cycles.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(60);
@@ -72,6 +74,31 @@ pub fn validate_url(url: &str) -> Result<reqwest::Url, SyncError> {
         _ => false,
     };
     if ok { Ok(parsed) } else { Err(invalid()) }
+}
+
+/// [`validate_url`] for an account server, which may also carry no user name or password: the address is shown in
+/// messages and kept as the vault's account label. The error never repeats the address: a setup or add-device link
+/// pasted in its place holds a setup code or the Secret Key.
+pub(crate) fn validate_account_url(url: &str) -> Result<reqwest::Url, SyncError> {
+    let has_userinfo = match reqwest::Url::parse(url) {
+        Ok(parsed) => !parsed.username().is_empty() || parsed.password().is_some(),
+        Err(_) => url.contains('@'),
+    };
+    if has_userinfo {
+        return Err(SyncError::InvalidUrl("(the address must not contain a user name or password)".to_owned()));
+    }
+    validate_url(url).map_err(|_| SyncError::InvalidUrl("(the address entered is not shown)".to_owned()))
+}
+
+/// The HTTP client for account servers. It follows no redirect: a repeated request would hand the sign-in key or the
+/// session to an address nobody checked.
+pub(crate) fn account_http() -> Result<reqwest::Client, SyncError> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| SyncError::Offline(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -172,6 +199,9 @@ pub enum SyncEvent {
     /// A newer vault document (password changed on another device) is queued; the next
     /// password unlock adopts it.
     VaultPending,
+    /// The account session has ended (revoked, expired, or the account was disabled). The engine makes no further
+    /// request; local edits stay queued for an engine started with a new session (`account::login`).
+    SignedOut,
 }
 
 /// Outcome of one completed cycle.
@@ -212,7 +242,7 @@ fn now_unix_ms() -> i64 {
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 with padding, as the server expects.
-fn b64_encode(data: &[u8]) -> String {
+pub(crate) fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
@@ -230,7 +260,7 @@ fn b64_encode(data: &[u8]) -> String {
 }
 
 /// Standard base64, padding optional. `None` on any other character.
-fn b64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_end_matches('=');
     if text.len() % 4 == 1 {
         return None;
@@ -257,7 +287,7 @@ fn b64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn doc_from_row(row: &VaultRow) -> VaultDoc {
+pub(crate) fn doc_from_row(row: &VaultRow) -> VaultDoc {
     VaultDoc {
         version: VAULT_DOC_VERSION,
         vault_id: row.vault_id.clone(),
@@ -272,7 +302,7 @@ fn doc_from_row(row: &VaultRow) -> VaultDoc {
 
 /// A server vault document as a clean local row; `None` when a binary field is not base64 or the
 /// document is of another format version (an earlier one carries no MAC).
-fn row_from_doc(doc: &VaultDoc) -> Option<VaultRow> {
+pub(crate) fn row_from_doc(doc: &VaultDoc) -> Option<VaultRow> {
     if doc.version != VAULT_DOC_VERSION {
         return None;
     }
@@ -335,7 +365,7 @@ fn batches(items: Vec<PushItem>) -> Vec<Vec<PushItem>> {
 }
 
 /// Runs store work (SQLite, AEAD checks) off the async executor.
-async fn blocking<T, F>(f: F) -> Result<T, SyncError>
+pub(crate) async fn blocking<T, F>(f: F) -> Result<T, SyncError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, SyncError> + Send + 'static,
@@ -359,6 +389,8 @@ pub struct SyncClient {
     http: reqwest::Client,
     base: String,
     token: Zeroizing<String>,
+    /// The token is an account session, which can end.
+    account_mode: bool,
 }
 
 impl fmt::Debug for SyncClient {
@@ -382,6 +414,18 @@ impl SyncClient {
             http,
             base: cfg.url.trim_end_matches('/').to_owned(),
             token: Zeroizing::new(cfg.token.clone()),
+            account_mode: false,
+        })
+    }
+
+    /// A client for an account server, signed in with a session token.
+    pub fn for_session(url: &str, token: &str) -> Result<SyncClient, SyncError> {
+        validate_account_url(url)?;
+        Ok(SyncClient {
+            http: account_http()?,
+            base: url.trim_end_matches('/').to_owned(),
+            token: Zeroizing::new(token.to_owned()),
+            account_mode: true,
         })
     }
 
@@ -396,9 +440,9 @@ impl SyncClient {
             .map_err(|e| SyncError::Offline(e.to_string()))
     }
 
-    async fn error_for(resp: Response) -> SyncError {
+    async fn error_for(&self, resp: Response) -> SyncError {
         let status = resp.status();
-        if status == StatusCode::UNAUTHORIZED {
+        if status == StatusCode::UNAUTHORIZED && !self.account_mode {
             return SyncError::Unauthorized;
         }
         let message = resp
@@ -406,6 +450,10 @@ impl SyncClient {
             .await
             .map(|b| b.error)
             .unwrap_or_default();
+        // Only the account server itself can end a session, not a proxy or a login page in between.
+        if status == StatusCode::UNAUTHORIZED && message == "unauthorized" {
+            return SyncError::Unauthorized;
+        }
         if status == StatusCode::CONFLICT && message == "vault_mismatch" {
             return SyncError::VaultMismatch;
         }
@@ -425,12 +473,12 @@ impl SyncClient {
         })
     }
 
-    async fn get_vault(&self) -> Result<Option<VaultDoc>, SyncError> {
+    pub(crate) async fn get_vault(&self) -> Result<Option<VaultDoc>, SyncError> {
         let resp = self.send(self.http.get(self.url("/v1/vault"))).await?;
         match resp.status() {
             StatusCode::NOT_FOUND => Ok(None),
             s if s.is_success() => Ok(Some(Self::body(resp).await?)),
-            _ => Err(Self::error_for(resp).await),
+            _ => Err(self.error_for(resp).await),
         }
     }
 
@@ -445,7 +493,7 @@ impl SyncClient {
         if resp.status().is_success() {
             Ok(())
         } else {
-            Err(Self::error_for(resp).await)
+            Err(self.error_for(resp).await)
         }
     }
 
@@ -466,9 +514,15 @@ impl SyncClient {
             if let Ok(current) = serde_json::from_str::<VaultDoc>(&text) {
                 return Ok(PutVault::Stale(current));
             }
+            // An account server takes a vault document only together with the credentials it is wrapped under.
+            if let Ok(body) = serde_json::from_str::<ErrorBody>(&text)
+                && body.error == "use_change_credentials"
+            {
+                return Err(SyncError::Http { status: status.as_u16(), message: body.error });
+            }
             return Err(SyncError::VaultMismatch);
         }
-        Err(Self::error_for(resp).await)
+        Err(self.error_for(resp).await)
     }
 
     async fn get_items(&self, vault_id: &str, since: i64) -> Result<ItemsPage, SyncError> {
@@ -478,7 +532,7 @@ impl SyncClient {
             .header(VAULT_ID_HEADER, vault_id);
         let resp = self.send(req).await?;
         if !resp.status().is_success() {
-            return Err(Self::error_for(resp).await);
+            return Err(self.error_for(resp).await);
         }
         Self::body(resp).await
     }
@@ -491,7 +545,7 @@ impl SyncClient {
             .json(items);
         let resp = self.send(req).await?;
         if !resp.status().is_success() {
-            return Err(Self::error_for(resp).await);
+            return Err(self.error_for(resp).await);
         }
         Self::body(resp).await
     }
@@ -601,7 +655,7 @@ impl SyncClient {
             for rec in &page.items {
                 latest = latest.max(rec.rev);
                 match row_from_record(rec) {
-                    Some(row) if verify_row(&key, &row).is_ok() => match s.apply_remote(&row)? {
+                    Some(row) if verify_row(&key, &row).is_ok() => match apply_verified(&s, &key, &row)? {
                         ApplyOutcome::Applied => changed.push(row.id),
                         ApplyOutcome::Replay => rejected += 1,
                         ApplyOutcome::Unchanged | ApplyOutcome::KeptLocal => {}
@@ -661,6 +715,15 @@ impl SyncClient {
     }
 }
 
+/// The later version of a row wins, except that the account item holding the later Secret Key does whatever its date.
+fn apply_verified(store: &Store, key: &[u8; KEY_LEN], row: &RawRow) -> Result<ApplyOutcome, StoreError> {
+    if row.id == ACCOUNT_SECRET_ID {
+        store.apply_remote_unless(row, |local| remote_account_item_wins(key, row, local))
+    } else {
+        store.apply_remote(row)
+    }
+}
+
 #[derive(Default)]
 struct ConflictOutcome {
     changed: Vec<String>,
@@ -685,7 +748,7 @@ fn resolve_conflicts(
         }
         match row_from_record(rec) {
             Some(row) if verify_row(key, &row).is_ok() => {
-                if store.apply_remote(&row)? == ApplyOutcome::Applied {
+                if apply_verified(store, key, &row)? == ApplyOutcome::Applied {
                     out.changed.push(row.id);
                 }
             }
@@ -709,7 +772,8 @@ enum Cmd {
 
 /// Background sync: a cycle on start, [`CHANGE_DEBOUNCE`] after the last local change, every
 /// [`SYNC_INTERVAL`], and on [`SyncEngine::sync_now`]. Failed cycles retry with exponential
-/// backoff capped at [`MAX_RETRY_DELAY`]. Holds a copy of the vault key until dropped.
+/// backoff capped at [`MAX_RETRY_DELAY`], except that an ended account session stops all requests
+/// ([`SyncEvent::SignedOut`]). Holds a copy of the vault key until dropped.
 pub struct SyncEngine {
     cmds: tokio_mpsc::UnboundedSender<Cmd>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -731,13 +795,22 @@ impl SyncEngine {
         store: Store,
         vault_key: Arc<Zeroizing<[u8; KEY_LEN]>>,
     ) -> Result<(SyncEngine, Receiver<SyncEvent>), SyncError> {
-        let client = SyncClient::new(cfg)?;
+        Ok(SyncEngine::start_client(runtime, SyncClient::new(cfg)?, store, vault_key))
+    }
+
+    /// [`SyncEngine::start`] over a client already built, e.g. by [`SyncClient::for_session`].
+    pub fn start_client(
+        runtime: &tokio::runtime::Handle,
+        client: SyncClient,
+        store: Store,
+        vault_key: Arc<Zeroizing<[u8; KEY_LEN]>>,
+    ) -> (SyncEngine, Receiver<SyncEvent>) {
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = channel();
         let (stopped_tx, stopped_rx) = channel();
         let release = Release { store, _stopped: stopped_tx };
         let task = runtime.spawn(run_engine(client, release, vault_key, cmd_rx, event_tx));
-        Ok((SyncEngine { cmds: cmd_tx, task: Some(task), stopped: Some(stopped_rx) }, event_rx))
+        (SyncEngine { cmds: cmd_tx, task: Some(task), stopped: Some(stopped_rx) }, event_rx)
     }
 
     /// Stops the engine without cutting off local changes: when some are still waiting it first
@@ -809,6 +882,7 @@ async fn run_engine(
     let mut next_cycle = Instant::now();
     let mut change_due: Option<Instant> = None;
     let mut failures = 0u32;
+    let mut signed_out = false;
     let store = &release.store;
     loop {
         let due = change_due.map_or(next_cycle, |c| c.min(next_cycle));
@@ -818,14 +892,14 @@ async fn run_engine(
                 Some(Cmd::SyncNow) => next_cycle = Instant::now(),
                 Some(Cmd::Changed) => change_due = Some(Instant::now() + CHANGE_DEBOUNCE),
                 Some(Cmd::Stop) => {
-                    if has_local_changes(store).await {
+                    if !signed_out && has_local_changes(store).await {
                         // Best effort: whatever does not make it stays dirty for the next start.
                         let _ = tokio::time::timeout(FINAL_PUSH_TIMEOUT, client.sync(store, &key)).await;
                     }
                     return;
                 }
             },
-            _ = tokio::time::sleep_until(due) => {
+            _ = tokio::time::sleep_until(due), if !signed_out => {
                 change_due = None;
                 if events.send(SyncEvent::Status(SyncStatus::Syncing)).is_err() {
                     return;
@@ -843,6 +917,10 @@ async fn run_engine(
                             out.push(SyncEvent::ItemsChanged(report.changed));
                         }
                         out.push(SyncEvent::Status(status));
+                    }
+                    Err(SyncError::Unauthorized) if client.account_mode => {
+                        signed_out = true;
+                        out.push(SyncEvent::SignedOut);
                     }
                     Err(e) => {
                         failures = failures.saturating_add(1);
@@ -870,7 +948,7 @@ pub fn bootstrap_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
-fn remove_db_files(path: &Path) {
+pub(crate) fn remove_db_files(path: &Path) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -890,11 +968,11 @@ pub fn remove_stale_bootstrap(target: &Path) {
 /// failure deletes the temporary file, so no partial database ever exists at `target`. An
 /// existing `target` is refused: the caller moves it aside first.
 pub async fn bootstrap(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
-    let temp = build_from_server(cfg, password, target, false).await?;
+    let temp = build_from_server(&SyncClient::new(cfg)?, target, false, with_password(password)).await?;
     let renamed = if target.exists() {
         Err(SyncError::TargetExists(target.to_owned()))
     } else {
-        std::fs::rename(&temp, target).map_err(SyncError::Io)
+        swap_in(&temp, target)
     };
     remove_db_files(&temp);
     renamed
@@ -909,33 +987,43 @@ pub fn backup_path(target: &Path) -> PathBuf {
 
 /// Replaces this device's vault with the one on the server. Same checks as [`bootstrap`]; the
 /// current database is not touched until the new one is complete, then it is kept at
-/// [`backup_path`] (replacing an older backup) and the new one takes its place. Any failure
+/// [`backup_path`] (an older backup moves on to a numbered name) and the new one takes its place. Any failure
 /// leaves the current database where it was. Every handle on `target` must be closed first:
 /// Windows cannot rename an open file. Without a database at `target` this is [`bootstrap`].
 pub async fn bootstrap_replacing(cfg: &SyncConfig, password: &str, target: &Path) -> Result<(), SyncError> {
-    let temp = build_from_server(cfg, password, target, true).await?;
+    let temp = build_from_server(&SyncClient::new(cfg)?, target, true, with_password(password)).await?;
     let swapped = swap_in(&temp, target);
     remove_db_files(&temp);
     swapped
 }
 
-/// Checks `password` against the server's vault, then builds the database at
+fn with_password(
+    password: &str,
+) -> impl FnOnce(&VaultRow) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> + Send + 'static + use<> {
+    let password = Zeroizing::new(password.to_owned());
+    move |row| open_vault_row(row, &password)
+}
+
+/// Opens the server's vault with `unlock`, then builds the database at
 /// [`bootstrap_path`]. Returns that path; on failure nothing is left there. An existing
 /// `target` is refused unless `replacing`.
-async fn build_from_server(cfg: &SyncConfig, password: &str, target: &Path, replacing: bool) -> Result<PathBuf, SyncError> {
-    let client = SyncClient::new(cfg)?;
+pub(crate) async fn build_from_server(
+    client: &SyncClient,
+    target: &Path,
+    replacing: bool,
+    unlock: impl FnOnce(&VaultRow) -> Result<Zeroizing<[u8; KEY_LEN]>, VaultError> + Send + 'static,
+) -> Result<PathBuf, SyncError> {
     let doc = client.get_vault().await?.ok_or(SyncError::NoVaultOnServer)?;
     let row = row_from_doc(&doc)
         .ok_or_else(|| SyncError::Protocol("vault document is malformed or of an unsupported version".to_owned()))?;
-    let password = Zeroizing::new(password.to_owned());
     let unlock_row = row.clone();
-    let key = blocking(move || Ok(open_vault_row(&unlock_row, &password)?)).await?;
+    let key = blocking(move || Ok(unlock(&unlock_row)?)).await?;
     if !replacing && target.exists() {
         return Err(SyncError::TargetExists(target.to_owned()));
     }
     let temp = bootstrap_path(target);
     remove_db_files(&temp);
-    if let Err(e) = build_bootstrap_db(&client, &temp, row, key).await {
+    if let Err(e) = build_bootstrap_db(client, &temp, row, key).await {
         remove_db_files(&temp);
         return Err(e);
     }
@@ -943,19 +1031,42 @@ async fn build_from_server(cfg: &SyncConfig, password: &str, target: &Path, repl
 }
 
 /// Puts the complete database at `temp` onto `target`, moving a database already there to
-/// [`backup_path`]. When the new one cannot be renamed in, the old one is moved back.
-fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
+/// [`backup_path`], and an earlier backup from there to a free `<target>.bak.<n>`: it may be the only copy of a
+/// vault. Files are only ever renamed, so an interruption loses none. When the new database cannot be renamed in, the
+/// old one is moved back. A write-ahead log at `target` without its database, left by such an interruption, moves to a
+/// free `<target>.bak.<n>` too: SQLite would replay it into the new database.
+pub(crate) fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
+    let backup = backup_path(target);
+    let numbered = |n: u32| {
+        let mut name = backup.as_os_str().to_owned();
+        name.push(format!(".{n}"));
+        PathBuf::from(name)
+    };
+    let free = || (1..).map(numbered).find(|path| !db_files_exist(path)).expect("some number is free");
     if !target.exists() {
+        if db_files_exist(target) {
+            move_db(target, &free())?;
+        }
         return std::fs::rename(temp, target).map_err(SyncError::Io);
     }
-    let backup = backup_path(target);
-    remove_db_files(&backup);
+    if db_files_exist(&backup) {
+        move_db(&backup, &free())?;
+    }
     move_db(target, &backup)?;
     if let Err(e) = std::fs::rename(temp, target) {
         let _ = move_db(&backup, target);
         return Err(SyncError::Io(e));
     }
     Ok(())
+}
+
+/// Whether any file of a database at `path` is there. One that cannot be looked at counts as there.
+fn db_files_exist(path: &Path) -> bool {
+    ["", "-wal", "-shm"].iter().any(|suffix| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name).try_exists().unwrap_or(true)
+    })
 }
 
 /// Moves a closed database together with any WAL / shared-memory file it left. Either all of
@@ -968,7 +1079,7 @@ fn move_db(from: &Path, to: &Path) -> std::io::Result<()> {
         src.push(suffix);
         dst.push(suffix);
         let (src, dst) = (PathBuf::from(src), PathBuf::from(dst));
-        if !suffix.is_empty() && !src.exists() {
+        if !src.exists() {
             continue;
         }
         if let Err(e) = std::fs::rename(&src, &dst) {
@@ -1040,6 +1151,25 @@ mod tests {
         assert_eq!(b64_decode(&b64_encode(&all)), Some(all));
         assert_eq!(b64_decode("Zm9v!"), None);
         assert_eq!(b64_decode("Z"), None);
+    }
+
+    /// Moving a database aside takes one rename per file. After a crash between them its write-ahead log is still there,
+    /// and SQLite would replay it into whatever database is put in its place.
+    #[test]
+    fn a_log_left_by_an_interrupted_move_is_kept_but_not_beside_the_new_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        std::fs::write(file("altor.db.bak"), "moved in time").unwrap();
+        std::fs::write(file("altor.db-wal"), "left behind").unwrap();
+        std::fs::write(file("altor.db.bootstrap"), "new").unwrap();
+        swap_in(&file("altor.db.bootstrap"), &file("altor.db")).unwrap();
+
+        let read = |name: &str| std::fs::read_to_string(file(name)).ok();
+        assert_eq!(read("altor.db").as_deref(), Some("new"));
+        assert_eq!(read("altor.db-wal"), None);
+        assert_eq!(read("altor.db.bak").as_deref(), Some("moved in time"));
+        assert_eq!(read("altor.db.bak-wal"), None, "nothing says that it belongs to that backup");
+        assert_eq!(read("altor.db.bak.1-wal").as_deref(), Some("left behind"));
     }
 
     #[test]

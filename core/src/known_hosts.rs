@@ -148,7 +148,7 @@ fn is_hashed_name(name: &str) -> bool {
 }
 
 /// Standard base64, padding optional; `None` for any other character.
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in text.trim_end_matches('=').bytes() {
