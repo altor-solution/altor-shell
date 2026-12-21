@@ -579,14 +579,16 @@ component DeviceSkeleton inherits Rectangle {
     Rectangle { x: 72px; y: 36px; width: 260px; height: 8px; border-radius: 4px; background: Theme.input; opacity: root.breath; }
 }
 
-// The devices signed in to the account. Asked for when the page shows, and again once the server can be reached.
+// The devices signed in to the account. Asked for when the page shows, and once sync works again if they are missing.
 component AccountDevices inherits SetSection {
     in property <bool> offline;
+    // Not the end of `offline`: that comes with every new try, before the server has answered.
+    property <bool> synced: Prefs.sync-label == "Synced";
     step: 2;
     title: "Devices";
     hint: "Revoking signs a device out at once. It can't wipe data already on that device; if it's lost, also change your master password and Secret Key.";
     init => { if !root.offline { AccountUi.load-devices(); } }
-    changed offline => { if !root.offline { AccountUi.load-devices(); } }
+    changed synced => { if root.synced && AccountUi.devices-state != DevicesState.shown { AccountUi.load-devices(); } }
     if root.offline: SetRow {
         label: "Devices need a connection";
         tip: "Reconnect to see your devices and revoke one.";

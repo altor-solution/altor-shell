@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use altor_shell_core::account::{self as core_account, AccountError, AccountSession, DeviceInfo, META_ACCOUNT, META_DEVICE_ID, ServerMode, SetupLink};
 use altor_shell_core::secret_key::SecretKey;
-use altor_shell_core::store::{Store, VaultRow};
+use altor_shell_core::store::{Store, StoreError, VaultRow};
 use altor_shell_core::sync::{self, SyncClient, SyncError};
 use altor_shell_core::vault::{
     ACCOUNT_SECRET_ID, AccountSecret, AdoptOutcome, Item, ItemData, KDF_PASSWORD_ONLY, KDF_WITH_SECRET_KEY, KEY_LEN, KdfParams, UnlockedVault,
@@ -26,6 +26,8 @@ const LOGIN_MAX: usize = 254;
 pub const LOGIN_RULE: &str = "A login can only use a–z, 0–9 and . _ @ + -, up to 254 characters.";
 /// Said when the keychain did not take a Secret Key; the vault is open all the same.
 const KEY_NOT_KEPT: &str = "Couldn't save to the keychain, you'll be asked for the Secret Key next time.";
+/// In the vault's file: "1" once this device signed out of its account, until it signs in again.
+const META_SIGNED_OUT: &str = "signed_out";
 const WRONG_PASSWORD: &str = "That password doesn't open this vault.";
 const SESSION_NOT_KEPT: &str = "Couldn't save the session to the keychain, you'll be asked to sign in again after a restart.";
 
@@ -167,7 +169,7 @@ pub fn engine_of(
     let account = vault_account(store);
     // An unreadable pending setup counts as one: the vault must not go to a token server by mistake.
     let has_secret = !matches!(vault.pending_account(), Ok(None)) || !matches!(vault.get(ACCOUNT_SECRET_ID), Ok(None));
-    let token = account.as_ref().and_then(|a| token_of(a, secrets, session));
+    let token = account.as_ref().and_then(|a| token_of(store, a, secrets, session));
     let version = if account.is_some() { KDF_WITH_SECRET_KEY } else { kdf_version(store).unwrap_or(KDF_PASSWORD_ONLY) };
     let kind = engine_kind(version, has_secret, settings_sync_set, token.is_some());
     let client = match (kind, account, token) {
@@ -177,17 +179,36 @@ pub fn engine_of(
     Ok((kind, client))
 }
 
-/// The token `account` is signed in with: `session`'s when it is that account's, else the one the keychain holds.
-fn token_of(account: &VaultAccount, secrets: &dyn DeviceSecrets, session: Option<&(String, Zeroizing<String>)>) -> Option<Zeroizing<String>> {
+/// The token `account` is signed in with: `session`'s when it is that account's, else the one the keychain holds,
+/// unless this device signed out and the keychain did not let go of it.
+fn token_of(store: &Store, account: &VaultAccount, secrets: &dyn DeviceSecrets, session: Option<&(String, Zeroizing<String>)>) -> Option<Zeroizing<String>> {
     let held = session.filter(|(label, _)| *label == account.label).map(|(_, token)| token.clone());
-    held.or_else(|| secrets.session(&account.label).ok().flatten())
+    let signed_out = || store.meta(META_SIGNED_OUT).ok().flatten().as_deref() == Some("1");
+    held.or_else(|| if signed_out() { None } else { secrets.session(&account.label).ok().flatten() })
+}
+
+/// Notes in the vault's file whether the user is signed out on this device.
+pub fn set_signed_out(store: &Store, out: bool) -> Result<(), StoreError> {
+    store.set_meta(META_SIGNED_OUT, if out { "1" } else { "0" })
+}
+
+/// Ends the session of the vault in `store` on this device, for good even when the keychain keeps the token. Returns
+/// what the user has to know.
+pub fn forget_session(store: &Store, secrets: &dyn DeviceSecrets) -> Option<String> {
+    let account = vault_account(store)?;
+    let noted = set_signed_out(store, true);
+    let why = secrets.delete_session(&account.label).err()?;
+    Some(match noted {
+        Ok(()) => format!("Signed out, but the ended session could not be removed from the keychain: {why}"),
+        Err(_) => format!("Signed out only until the next unlock: the session could not be removed from the keychain ({why})."),
+    })
 }
 
 /// The session this device has for the account of the open vault, picked as [`engine_of`] picks it. When it expires is
 /// not kept on this device.
 pub fn session_of(store: &Store, vault: &UnlockedVault, secrets: &dyn DeviceSecrets, session: Option<&(String, Zeroizing<String>)>) -> Option<AccountSession> {
     let account = vault_account(store)?;
-    let token = token_of(&account, secrets, session)?;
+    let token = token_of(store, &account, secrets, session)?;
     Some(AccountSession { url: server_url(vault, &account), login: account.login, token, expires_at: 0 })
 }
 
@@ -771,7 +792,7 @@ pub(crate) mod tests {
         account_label("alice", SERVER).unwrap()
     }
 
-    fn host(name: &str) -> Item {
+    pub(crate) fn host(name: &str) -> Item {
         Item::new(ItemData::Host(Host { label: name.into(), address: format!("{name}.example"), ..Host::default() }))
     }
 

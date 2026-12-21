@@ -315,11 +315,13 @@ pub(crate) fn change_notifier() -> Option<ChangeListener> {
 pub(crate) fn reload_items(ui: &App, ids: &[String]) -> Result<(), String> {
     let reloaded = with_open_vault(|vault| vault.reload(ids)).ok_or("the vault is locked")?;
     reloaded.map_err(|e| e.to_string())?;
-    let hooks: Vec<ItemsChanged> = ITEMS_CHANGED.with(|h| h.borrow().clone());
-    for hook in hooks {
-        hook(ui, ids);
-    }
+    tell_pages(ui, ids);
     Ok(())
+}
+
+fn tell_pages(ui: &App, ids: &[String]) {
+    let hooks: Vec<ItemsChanged> = ITEMS_CHANGED.with(|h| h.borrow().clone());
+    hooks.iter().for_each(|hook| hook(ui, ids));
 }
 
 pub(crate) fn unlock_error(e: &VaultError) -> String {
@@ -379,8 +381,8 @@ struct SyncSlot {
     status: Option<SyncStatus>,
     /// The last failure and when it happened (Unix ms).
     last_error: Option<(String, i64)>,
-    /// Items a pull changed that the open vault has not re-read yet.
-    reload: Vec<String>,
+    /// [`Store::remote_changes`] the open vault has read; `None`: not known yet.
+    read_up_to: Option<u64>,
     timer: Timer,
     /// The screenshot harness's synced vault: shown as synced with its server, no engine and no connection.
     display_only: bool,
@@ -815,6 +817,7 @@ pub(crate) fn ask_again(ui: &App) {
 pub(crate) fn session_started(ui: &App, label: String, token: Zeroizing<String>) {
     let Some(gate) = gate() else { return };
     *gate.session.borrow_mut() = Some((label, token));
+    let _ = gate.store.borrow().as_ref().map(|store| account::set_signed_out(store, false));
     credentials_taken_over(ui);
     restart_sync(ui);
 }
@@ -883,6 +886,7 @@ fn lock(ui: &App) {
     // A backup opened for a restore is a decrypted copy of items: it goes with the vault.
     backup_ui::vault_locked(ui);
     account_settings::vault_locked(ui);
+    gate.sync.borrow().timer.stop();
     // Dropping the vault zeroizes its key and decrypted secrets.
     drop(gate.vault.borrow_mut().take());
     gate.prompt.set(None);
@@ -1106,6 +1110,7 @@ pub fn restart_sync(ui: &App) {
 pub fn stop_sync(ui: &App) {
     let Some(gate) = gate() else { return };
     stop_engine(&gate, true);
+    reread(ui, &gate);
     show_sync(ui, &gate);
 }
 
@@ -1118,10 +1123,8 @@ fn stop_engine(gate: &Gate, final_push: bool) {
         vault.set_change_listener(None);
     }
     let mut slot = gate.sync.borrow_mut();
-    slot.timer.stop();
     slot.status = None;
     slot.display_only = false;
-    slot.reload.clear();
     let engine = slot.engine.take();
     let events = slot.events.take();
     if let (true, Some(engine), Some(events)) = (final_push, engine, events) {
@@ -1195,16 +1198,19 @@ fn start_engine(ui: &App, gate: &Gate) {
                 slot.engine = Some(engine);
                 slot.events = Some(events);
                 slot.status = Some(SyncStatus::Idle);
-                let weak = ui.as_weak();
-                slot.timer.start(TimerMode::Repeated, SYNC_TICK, move || {
-                    if let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) {
-                        drain_sync(&ui, &gate);
-                    }
-                });
             }
             Err(e) => gate.sync.borrow_mut().last_error = Some((e, now_ms())),
         }
     }
+    // Also without an engine: a write of the one before may still land.
+    let weak = ui.as_weak();
+    gate.sync.borrow().timer.start(TimerMode::Repeated, SYNC_TICK, move || {
+        if let (Some(ui), Some(gate)) = (weak.upgrade(), self::gate()) {
+            drain_sync(&ui, &gate);
+        }
+    });
+    gate.sync.borrow_mut().read_up_to = None;
+    reread(ui, gate);
     show_sync(ui, gate);
 }
 
@@ -1229,15 +1235,31 @@ fn show_account(ui: &App, gate: &Gate) {
     b.set_again_status(crate::AuthStatus::default());
 }
 
-/// Applies what the engine reported: the status, items a pull changed (re-read by the open vault, then handed to
-/// the pages), credentials changed on another device, and the end of the account's session.
+/// The open vault re-reads what sync wrote behind it, and the pages show it. Told by the store, not by the engine's
+/// report: one that is cut off never sends it. Returns the ids.
+fn reread(ui: &App, gate: &Gate) -> Vec<String> {
+    let now = gate.store.borrow().as_ref().map(Store::remote_changes);
+    if now.is_none() || gate.sync.borrow().read_up_to == now {
+        return Vec::new();
+    }
+    // A callback holding the vault right now: the next tick reads it.
+    let read = gate.vault.try_borrow_mut().ok().and_then(|mut vault| vault.as_mut().map(UnlockedVault::reload_outdated));
+    let Some(read) = read else { return Vec::new() };
+    gate.sync.borrow_mut().read_up_to = now;
+    let changed = read.inspect_err(|e| overlay::toast_error(&format!("Could not read the synced items: {e}"))).unwrap_or_default();
+    if !changed.is_empty() {
+        tell_pages(ui, &changed);
+    }
+    changed
+}
+
+/// Applies what the engine reported: the status, credentials changed on another device, and the end of the account's
+/// session; and what it wrote.
 fn drain_sync(ui: &App, gate: &Gate) {
-    let events: Vec<SyncEvent> = match &gate.sync.borrow().events {
-        Some(events) => events.try_iter().collect(),
-        None => return,
-    };
+    let events: Option<Vec<SyncEvent>> = gate.sync.borrow().events.as_ref().map(|events| events.try_iter().collect());
+    let changed = reread(ui, gate);
+    let Some(events) = events else { return };
     let (mut vault_pending, mut look_for_change, mut signed_out) = (false, false, false);
-    let mut changed = Vec::new();
     {
         let mut slot = gate.sync.borrow_mut();
         for event in events {
@@ -1252,33 +1274,15 @@ fn drain_sync(ui: &App, gate: &Gate) {
                     }
                     slot.status = Some(status);
                 }
-                SyncEvent::ItemsChanged(ids) => slot.reload.extend(ids),
+                SyncEvent::ItemsChanged(_) => {} // `reread` finds them itself.
                 SyncEvent::VaultPending => vault_pending = true,
                 SyncEvent::SignedOut => signed_out = true,
-            }
-        }
-        // A callback holding the vault right now: the ids wait for the next tick.
-        if !slot.reload.is_empty()
-            && let Ok(mut vault) = gate.vault.try_borrow_mut()
-            && let Some(vault) = vault.as_mut()
-        {
-            changed = std::mem::take(&mut slot.reload);
-            changed.sort();
-            changed.dedup();
-            if let Err(e) = vault.reload(&changed) {
-                overlay::toast_error(&format!("Could not read the synced items: {e}"));
             }
         }
     }
     let of_account = is_account_vault();
     if vault_pending && !of_account {
         overlay::toast("The master password was changed on another device. Use the new one next time you unlock.", None);
-    }
-    if !changed.is_empty() {
-        let hooks: Vec<ItemsChanged> = ITEMS_CHANGED.with(|h| h.borrow().clone());
-        for hook in hooks {
-            hook(ui, &changed);
-        }
     }
     // A new Secret Key comes with the account item, after or before the vault row that needs it.
     if of_account && (vault_pending || look_for_change || changed.iter().any(|id| id == ACCOUNT_SECRET_ID)) {
@@ -1299,21 +1303,19 @@ pub(crate) fn account_session() -> Option<AccountSession> {
     account::session_of(store.as_ref()?, vault.as_ref()?, gate.secrets.as_ref(), session.as_ref())
 }
 
-/// Signs this device out, while the vault and its Secret Keys stay. Edits wait for the next sign-in.
-pub(crate) fn sign_out(ui: &App) {
-    let Some(gate) = &gate() else { return };
+/// Signs this device out, while the vault and its Secret Keys stay. Edits wait for the next sign-in. `false` when the
+/// user was told of a session the keychain kept.
+pub(crate) fn sign_out(ui: &App) -> bool {
+    let Some(gate) = &gate() else { return false };
     stop_engine(gate, false);
-    let account = gate.store.borrow().as_ref().and_then(account::vault_account);
     *gate.session.borrow_mut() = None;
-    if let Some(account) = account
-        && let Err(e) = gate.secrets.delete_session(&account.label)
-    {
-        overlay::toast_error(&format!("Could not remove the ended session from the keychain: {e}"));
-    }
-    // With the session gone this only notes that the vault is signed out, also when the keychain kept it.
+    let kept = gate.store.borrow().as_ref().and_then(|store| account::forget_session(store, gate.secrets.as_ref())).map(|why| overlay::toast_error(&why));
     gate.sync.borrow_mut().kind = Some(EngineKind::SignedOut);
+    account_settings::forget_devices(ui);
+    reread(ui, gate);
     show_account(ui, gate);
     show_sync(ui, gate);
+    kept.is_none()
 }
 
 /// The server ended this device's session: it is forgotten here too.

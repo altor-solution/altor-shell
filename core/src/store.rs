@@ -473,7 +473,7 @@ impl Store {
     }
 
     /// Equal numbers: no clone of this handle applied a row from the sync server in between.
-    pub(crate) fn remote_changes(&self) -> u64 {
+    pub fn remote_changes(&self) -> u64 {
         self.remote_changes.load(Ordering::SeqCst)
     }
 

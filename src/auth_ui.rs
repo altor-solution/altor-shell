@@ -1656,7 +1656,7 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     impl Launched {
-        pub(crate) fn over(dir: &TempDir, secrets: MemDeviceSecrets) -> Launched {
+        pub(crate) fn over(dir: &TempDir, secrets: impl DeviceSecrets + 'static) -> Launched {
             ON_THIS_THREAD.set(Some(std::sync::Arc::new(secrets)));
             let (ui, vault) = (vault_ui::tests::test_app(), vault_ui::VaultCell::default());
             overlay::install(&ui);
