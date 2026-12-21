@@ -1035,7 +1035,7 @@ pub(crate) async fn build_from_server(
 /// vault. Files are only ever renamed, so an interruption loses none. When the new database cannot be renamed in, the
 /// old one is moved back. A write-ahead log at `target` without its database, left by such an interruption, moves to a
 /// free `<target>.bak.<n>` too: SQLite would replay it into the new database.
-pub(crate) fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
+pub fn swap_in(temp: &Path, target: &Path) -> Result<(), SyncError> {
     let backup = backup_path(target);
     let numbered = |n: u32| {
         let mut name = backup.as_os_str().to_owned();
