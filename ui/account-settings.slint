@@ -1,0 +1,204 @@
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "primitives.slint";
+import { Btn, Field, DialogFooter } from "controls.slint";
+import { FieldLabel } from "vault-unlock.slint";
+import { Ov } from "state.slint";
+import { AuthStatus, AuthCallout, AuthError } from "auth-parts.slint";
+import { AuthNote, AuthPrompt, AuthPromptBody } from "auth-account.slint";
+
+// Settings → Account of a vault that is signed in: what its devices and Secret Key sections show, and their dialogs.
+
+// A device of the account; `detail` is its platform, when it was last seen and from where.
+export struct AccountDevice { id: string, name: string, detail: string, current: bool, revoking: bool }
+export enum DevicesState { loading, shown, failed }
+// What the master password is asked for.
+export enum AccountReveal { view-key, download-kit, add-device }
+
+export global AccountUi {
+    in property <[AccountDevice]> devices;
+    in property <DevicesState> devices-state;
+    // The dialog that asks for the master password.
+    in-out property <AccountReveal> reveal;
+    in-out property <AuthStatus> reveal-status;
+    // What the password opened, for as long as its dialog is open; written and cleared by src/account_settings.rs.
+    in property <string> secret-key;
+    in property <string> server;
+    in property <string> login;
+    in property <image> qr;
+
+    callback load-devices();
+    callback revoke(string, string);
+    callback ask-password(AccountReveal);
+    callback submit-password(string);
+    callback copy-secret-key();
+    callback copy-link();
+    callback sign-out();
+    // Another dialog is open now, or none.
+    callback dialog-changed();
+}
+
+// The master password, asked for again before anything that holds the Secret Key is shown or saved.
+export component AccountRevealDialog inherits AuthPrompt {
+    property <AccountReveal> what: AccountUi.reveal;
+    function submit() {
+        if !self.busy { AccountUi.submit-password(field.text); }
+    }
+    title: root.what == AccountReveal.view-key ? "View Secret Key" : root.what == AccountReveal.download-kit ? "Download Emergency Kit" : "Add a device";
+    text: root.what == AccountReveal.view-key ? "Enter your master password to show it."
+        : root.what == AccountReveal.download-kit ? "Enter your master password to make the PDF."
+        : "Enter your master password to show the code.";
+    AuthPromptBody {
+        FieldLabel {
+            text: "Master password";
+            field := Field {
+                placeholder: "Master password";
+                password: true;
+                revealable: true;
+                enabled: !AccountUi.reveal-status.busy;
+                invalid: AccountUi.reveal-status.error != "";
+                hint: "Checked on this device, so it works offline.";
+                edited => { AccountUi.reveal-status = { busy: false, error: "" }; }
+                accepted => { root.submit(); }
+                init => { self.focus-input(); }
+            }
+        }
+        if AccountUi.reveal-status.error != "": AuthError { text: AccountUi.reveal-status.error; }
+    }
+    DialogFooter {
+        Btn { label: "Cancel"; kind: 4; clicked => { Ov.modal = ""; } }
+        Btn {
+            label: root.what == AccountReveal.view-key ? "View" : "Continue";
+            kind: 1;
+            busy: AccountUi.reveal-status.busy;
+            clicked => { root.submit(); }
+        }
+    }
+}
+
+// The Secret Key, until the user hides it.
+export component AccountSecretKeyDialog inherits AuthPrompt {
+    title: "Your Secret Key";
+    AuthPromptBody {
+        Rectangle {
+            height: 58px;
+            border-radius: 7px;
+            background: Theme.inset;
+            border-width: 1px;
+            border-color: Theme.line;
+            HorizontalLayout {
+                padding-left: 17px;
+                padding-right: 13px;
+                spacing: 10px;
+                TextInput {
+                    read-only: true;
+                    single-line: true;
+                    horizontal-stretch: 1;
+                    text: AccountUi.secret-key;
+                    color: Theme.text;
+                    font-family: Theme.mono;
+                    font-size: 12px;
+                    font-weight: 600;
+                    letter-spacing: 0.12px;
+                    vertical-alignment: center;
+                    selection-background-color: Theme.selection;
+                    accessible-label: "Your Secret Key";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Btn { small: true; label: "Copy"; icon: Icons.copy; clicked => { AccountUi.copy-secret-key(); } }
+                }
+            }
+        }
+        AuthCallout {
+            AuthNote { text: "Anyone with this key and your master password can open your vault. Don't paste it into chat or email."; }
+        }
+        Text {
+            text: "Copying clears the clipboard after 60 s, if you haven't copied anything else.";
+            color: Theme.faint;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+    }
+    DialogFooter {
+        hide := Btn { label: "Hide"; kind: 1; clicked => { Ov.modal = ""; } }
+    }
+    init => { hide.grab-focus(); }
+}
+
+// One value of the add-device code, as text.
+component CodeValue inherits FieldLabel {
+    in property <string> value;
+    in property <length> size: 12px;
+    Rectangle {
+        height: 36px;
+        border-radius: 7px;
+        background: Theme.inset;
+        border-width: 1px;
+        border-color: Theme.line;
+        TextInput {
+            x: 13px;
+            width: parent.width - 26px;
+            height: parent.height;
+            read-only: true;
+            single-line: true;
+            text: root.value;
+            color: Theme.text-body;
+            font-family: Theme.mono;
+            font-size: root.size;
+            vertical-alignment: center;
+            selection-background-color: Theme.selection;
+            accessible-label: root.text;
+        }
+    }
+}
+
+// The code a new device scans, and what is in it.
+export component AccountAddDeviceDialog inherits AuthPrompt {
+    title: "Add a device";
+    text: "Scan this from the new device, or paste the link into its sign-in screen.";
+    AuthPromptBody {
+        HorizontalLayout {
+            spacing: 20px;
+            VerticalLayout {
+                alignment: start;
+                // White whatever the theme, like the border the code itself needs to be read.
+                Rectangle {
+                    width: code.width + 8px;
+                    height: code.height + 8px;
+                    border-radius: 8px;
+                    background: white;
+                    // Three pixels for each module of the code, which is drawn four wide.
+                    code := Image {
+                        source: AccountUi.qr;
+                        width: self.source.width * 0.75px;
+                        height: self.source.height * 0.75px;
+                        image-rendering: pixelated;
+                        accessible-role: image;
+                        accessible-label: "Add-device QR code";
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+                spacing: 12px;
+                CodeValue { text: "Server"; value: AccountUi.server; }
+                CodeValue { text: "Login"; value: AccountUi.login; }
+                CodeValue { text: "Secret Key"; value: AccountUi.secret-key; size: 11.5px; }
+            }
+        }
+        AuthCallout {
+            info: true;
+            AuthNote { text: "Never contains your master password. Anyone with this code and your password can open your vault."; color: Theme.text-secondary; }
+        }
+    }
+    DialogFooter {
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            Btn { label: "Copy link"; kind: 4; icon: Icons.copy; icon-size: 14px; clicked => { AccountUi.copy-link(); } }
+        }
+        done := Btn { label: "Done"; kind: 1; clicked => { Ov.modal = ""; } }
+    }
+    init => { done.grab-focus(); }
+}

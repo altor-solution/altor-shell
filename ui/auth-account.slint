@@ -624,7 +624,7 @@ export component AuthKit inherits AuthViewBody {
 
 // A prompt's card: title, what it is about, then the children, over the footer the dialog adds. Escape closes it
 // unless its work is running.
-component AuthPrompt inherits FocusScope {
+export component AuthPrompt inherits FocusScope {
     in property <string> title;
     in property <string> text;
     in property <bool> busy;
@@ -651,7 +651,7 @@ component AuthPrompt inherits FocusScope {
 }
 
 // The rows between a prompt's text and its footer.
-component AuthPromptBody inherits VerticalLayout {
+export component AuthPromptBody inherits VerticalLayout {
     padding-left: 25px;
     padding-right: 25px;
     padding-top: 16px;

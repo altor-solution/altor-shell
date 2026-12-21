@@ -22,8 +22,8 @@ use crate::app_ctx::AppCtx;
 use crate::backup_ui::{NOT_BUILT, file_name_of};
 use crate::vault_ui::{Prompt, Swapped};
 use crate::{
-    App, AuthBridge, AuthMode, AuthStatus, AuthView, Ov, Prefs, ProbeKind, SetupText, Theme, VaultUi, account, account_kit, backup_ui, files,
-    overlay, vault_ui,
+    AccountReveal, App, AuthBridge, AuthMode, AuthStatus, AuthView, Ov, Prefs, ProbeKind, SetupText, Theme, VaultUi, account, account_kit,
+    account_settings, backup_ui, files, overlay, vault_ui,
 };
 
 /// How long after a tab or view slid in its first field takes the focus (the slide has settled by then).
@@ -408,7 +408,7 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
             }
         }
     });
-    b.on_copy_secret_key(on(|ui| overlay::copy_text(&ui.global::<AuthBridge>().get_kit_secret_key(), "Secret Key copied")));
+    b.on_copy_secret_key(on(|ui| overlay::copy_secret(&ui.global::<AuthBridge>().get_kit_secret_key(), "Secret Key copied")));
     b.on_save_kit(on(save_kit));
     b.on_kit_saved(on(kit_saved));
     b.on_kit_later(on(|ui| {
@@ -967,20 +967,30 @@ fn kit_file_name(login: &str) -> String {
     format!("Altor-Emergency-Kit-{login}.pdf")
 }
 
-/// Asks where to save the Emergency Kit of the open vault and writes it: in the step after a setup, or from Settings →
-/// Account.
+/// Saves the Emergency Kit of the open vault: at once in the step after a setup, where its Secret Key is on screen
+/// anyway; from Settings → Account the master password is asked for first.
 fn save_kit(ui: &App) {
-    let Some((server, login, key)) = open_kit() else { return overlay::toast_error("Could not read the Secret Key of this account.") };
+    if !ui.global::<AuthBridge>().get_kit_open() {
+        return account_settings::ask_password(ui, AccountReveal::DownloadKit);
+    }
+    match open_kit() {
+        Some((server, login, key)) => write_kit(ui, &server, &login, &key),
+        None => overlay::toast_error("Could not read the Secret Key of this account."),
+    }
+}
+
+/// Asks where to save the Emergency Kit made of these and writes it.
+pub(crate) fn write_kit(ui: &App, server: &str, login: &str, key: &SecretKey) {
     // The native dialog runs its own loop: nothing is borrowed while it is open.
     let picked = rfd::FileDialog::new()
         .set_title("Save your Emergency Kit")
         .add_filter("PDF", &["pdf"])
-        .set_file_name(kit_file_name(&login))
+        .set_file_name(kit_file_name(login))
         .save_file();
     let Some(path) = picked else { return };
     let days = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| (d.as_secs() / 86_400) as i64);
     let (year, month, day) = files::civil(days);
-    let kit = account_kit::emergency_kit_pdf(&server, &login, &key, &format!("{year}-{month:02}-{day:02}"));
+    let kit = account_kit::emergency_kit_pdf(server, login, key, &format!("{year}-{month:02}-{day:02}"));
     let b = ui.global::<AuthBridge>();
     let saved = std::fs::write(&path, &*kit).is_ok();
     let file = file_name_of(&path);
@@ -1627,7 +1637,7 @@ pub(crate) mod tests {
     pub(crate) struct Launched {
         pub(crate) ui: App,
         pub(crate) vault: vault_ui::VaultCell,
-        _ctx: Rc<AppCtx>,
+        pub(crate) ctx: Rc<AppCtx>,
         _runtime: tokio::runtime::Runtime,
     }
 
@@ -1643,10 +1653,10 @@ pub(crate) mod tests {
             let handle = runtime.handle().clone();
             vault_ui::start(&ui, vault.clone(), Some(dir.path().join("settings.json")), move || Ok(handle.clone()), |_| {});
             refresh_device(&ui);
-            Launched { ui, vault, _ctx: ctx, _runtime: runtime }
+            Launched { ui, vault, ctx, _runtime: runtime }
         }
 
-        fn is_open(&self) -> bool {
+        pub(crate) fn is_open(&self) -> bool {
             self.vault.borrow().is_some()
         }
 
@@ -1664,7 +1674,7 @@ pub(crate) mod tests {
         }
 
         /// Unlocks the account vault as its view does; the error shown.
-        fn unlock_account(&self, password: &str, secret_key: Option<&str>) -> String {
+        pub(crate) fn unlock_account(&self, password: &str, secret_key: Option<&str>) -> String {
             let b = self.ui.global::<AuthBridge>();
             match secret_key {
                 Some(key) => b.invoke_account_unlock_with_key(password.into(), key.into(), false),

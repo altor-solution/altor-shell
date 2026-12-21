@@ -159,7 +159,6 @@ fn draw_qr(page: &mut Content, code: &Modules, x: f32, top: f32) {
 }
 
 /// `text` as a QR code to show on screen, black on white whatever the theme; empty when it is too long for one.
-#[allow(dead_code, reason = "for the dialogs that show a code to scan")]
 pub fn qr_image(text: &str) -> SharedPixelBuffer<Rgb8Pixel> {
     let Some(code) = qr_modules(text) else { return SharedPixelBuffer::new(0, 0) };
     let side = (code.width + 2 * QUIET_ZONE) * SCREEN_MODULE;

@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use altor_shell_core::account::AccountSession;
 use altor_shell_core::secret_key::SecretKey;
 use altor_shell_core::settings as core_settings;
 use altor_shell_core::store::{self, Store};
@@ -34,7 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::account::{self, EngineKind};
 use crate::device_secrets::{DeviceSecrets, OsDeviceSecrets};
-use crate::{AccountState, App, AuthBridge, Nav, Ov, Prefs, Tone, VaultUi, auth_ui, backup_ui, overlay};
+use crate::{AccountState, App, AuthBridge, Nav, Ov, Prefs, Tone, VaultUi, account_settings, auth_ui, backup_ui, overlay};
 
 /// The open vault, `None` while locked. Shared with the screens that read and write items.
 pub type VaultCell = Rc<RefCell<Option<UnlockedVault>>>;
@@ -881,6 +882,7 @@ fn lock(ui: &App) {
     stop_engine(&gate, true);
     // A backup opened for a restore is a decrypted copy of items: it goes with the vault.
     backup_ui::vault_locked(ui);
+    account_settings::vault_locked(ui);
     // Dropping the vault zeroizes its key and decrypted secrets.
     drop(gate.vault.borrow_mut().take());
     gate.prompt.set(None);
@@ -984,12 +986,12 @@ pub fn set_remember(ui: &App, on: bool) {
 // ---------------------------------------------------------------------------------------------
 // Sync
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// "just now", "1 minute ago", "5 minutes ago", "3 h ago", "2 days ago".
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let mins = ms.max(0) / 60_000;
     match mins {
         0 => "just now".to_owned(),
@@ -1284,15 +1286,22 @@ fn drain_sync(ui: &App, gate: &Gate) {
     }
     show_prompt(ui, gate);
     if signed_out {
-        end_session(ui, gate);
+        end_session(ui);
         return;
     }
     show_sync(ui, gate);
 }
 
-/// The server ended this device's session: it is forgotten here too, while the vault and its Secret Key stay. Edits
-/// wait for the next sign-in.
-fn end_session(ui: &App, gate: &Gate) {
+/// The session this device has for the account of the open vault.
+pub(crate) fn account_session() -> Option<AccountSession> {
+    let gate = gate()?;
+    let (store, vault, session) = (gate.store.borrow(), gate.vault.try_borrow().ok()?, gate.session.borrow());
+    account::session_of(store.as_ref()?, vault.as_ref()?, gate.secrets.as_ref(), session.as_ref())
+}
+
+/// Signs this device out, while the vault and its Secret Keys stay. Edits wait for the next sign-in.
+pub(crate) fn sign_out(ui: &App) {
+    let Some(gate) = &gate() else { return };
     stop_engine(gate, false);
     let account = gate.store.borrow().as_ref().and_then(account::vault_account);
     *gate.session.borrow_mut() = None;
@@ -1305,6 +1314,11 @@ fn end_session(ui: &App, gate: &Gate) {
     gate.sync.borrow_mut().kind = Some(EngineKind::SignedOut);
     show_account(ui, gate);
     show_sync(ui, gate);
+}
+
+/// The server ended this device's session: it is forgotten here too.
+fn end_session(ui: &App) {
+    sign_out(ui);
     overlay::toast(
         "You're signed out on this device. Your changes sync after you sign in again.",
         Some(("Sign in", Box::new({

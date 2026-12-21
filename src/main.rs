@@ -2,6 +2,7 @@
 
 mod account;
 mod account_kit;
+mod account_settings;
 mod app_ctx;
 mod auth_ui;
 mod backup_ui;
@@ -241,6 +242,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     known_hosts::install(&ctx);
     auth_ui::install(&ctx);
+    account_settings::install(&ctx);
     backup_ui::install(&ctx);
 
     // A sync pull changed items: every page re-reads them.
@@ -286,6 +288,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let result = ui.run();
     // What sync still has to send goes out before the process ends.
     vault_ui::shutdown();
+    overlay::clear_copied_secret();
     result
 }
 

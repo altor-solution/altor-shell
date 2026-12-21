@@ -48,7 +48,10 @@
 //!   account-finish-out; settings-sync-account (Settings → Sync of an account's vault); Settings → Account:
 //!   settings-account, settings-account-none (the demo vault, which has none), settings-account-offline,
 //!   settings-account-kit (the kit not saved yet), settings-account-unfinished, settings-signed-out,
-//!   settings-signed-out-key;
+//!   settings-signed-out-key, settings-account-loading and settings-account-failed (its devices on their way, or not
+//!   to be had), settings-account-revoke (the question first), settings-account-revoking; over it, the master password
+//!   asked for: account-reveal, account-reveal-wrong, account-reveal-kit, account-reveal-device; and then account-key,
+//!   account-add-device; account-sign-out;
 //! - setting an account up, first run: auth-setup (the form empty), auth-setup-link, auth-setup-code (a code alone, its
 //!   server and login typed), auth-setup-busy, auth-setup-finishing, auth-setup-offline, auth-setup-invalid, auth-kit
 //!   (the Emergency Kit), auth-kit-saved, auth-kit-failed, auth-kit-later (its dialog); over the locked demo vault:
@@ -101,7 +104,7 @@ use crate::device_secrets::DeviceSecrets;
 use crate::tabs::{Active, GroupId, ROW_DROP, ROW_TERM, Signin, Status, TabId, TabView};
 use crate::vault_ui::KeyStore;
 use crate::{
-    AccountState, App, AuthBridge, AuthMode, AuthStatus, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge, HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay, ssh_session, BackupStatus, RestoreMode,
+    AccountDevice, AccountReveal, AccountState, AccountUi, App, AuthBridge, DevicesState, AuthMode, AuthStatus, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge, HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay, ssh_session, BackupStatus, RestoreMode,
 };
 
 /// Master password of the demo vault.
@@ -711,6 +714,20 @@ fn account_settings(ui: &App, state: AccountState) {
     b.set_account_login("alex".into());
     b.set_account_server(SYNC_URL.into());
     b.set_account_host("sync.example.net".into());
+    let device = |id: &str, name: &str, detail: &str| AccountDevice {
+        id: id.into(),
+        name: name.into(),
+        detail: detail.into(),
+        current: id == "1",
+        revoking: id == "2" && page() == "settings-account-revoking",
+    };
+    let a = ui.global::<AccountUi>();
+    a.set_devices(ModelRc::new(VecModel::from(vec![
+        device("1", "DESKTOP-ALEX", "Windows · last seen just now · 203.0.113.7"),
+        device("2", "MacBook Pro", "macOS · last seen 2 days ago · 198.51.100.24"),
+        device("3", "iPhone", "iOS · last seen 9 days ago · 192.0.2.58"),
+    ])));
+    a.set_devices_state(DevicesState::Shown);
     if state == AccountState::SignedOut {
         p.set_sync_on(false);
         p.set_sync_label("Signed out".into());
@@ -1510,6 +1527,52 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
         }
         "settings-account-unfinished" => account_settings(ui, AccountState::Unfinished),
         "settings-signed-out" => account_settings(ui, AccountState::SignedOut),
+        "settings-account-loading" => {
+            account_settings(ui, AccountState::SignedIn);
+            ui.global::<AccountUi>().set_devices_state(DevicesState::Loading);
+        }
+        "settings-account-failed" => {
+            account_settings(ui, AccountState::SignedIn);
+            ui.global::<AccountUi>().set_devices_state(DevicesState::Failed);
+        }
+        "settings-account-revoking" => account_settings(ui, AccountState::SignedIn),
+        "settings-account-revoke" => {
+            account_settings(ui, AccountState::SignedIn);
+            later(ui, DIALOG_AFTER, |ui| ui.global::<AccountUi>().invoke_revoke("2".into(), "MacBook Pro".into()));
+        }
+        "account-sign-out" => {
+            account_settings(ui, AccountState::SignedIn);
+            later(ui, DIALOG_AFTER, |ui| ui.global::<AccountUi>().invoke_sign_out());
+        }
+        "account-reveal" | "account-reveal-wrong" | "account-reveal-kit" | "account-reveal-device" => {
+            account_settings(ui, AccountState::SignedIn);
+            later(ui, DIALOG_AFTER, |ui| {
+                let a = ui.global::<AccountUi>();
+                a.invoke_ask_password(match page().as_str() {
+                    "account-reveal-kit" => AccountReveal::DownloadKit,
+                    "account-reveal-device" => AccountReveal::AddDevice,
+                    _ => AccountReveal::ViewKey,
+                });
+                if page() == "account-reveal-wrong" {
+                    a.set_reveal_status(refused("That password doesn't open this vault."));
+                }
+            });
+        }
+        "account-key" | "account-add-device" => {
+            account_settings(ui, AccountState::SignedIn);
+            later(ui, DIALOG_AFTER, |ui| {
+                let a = ui.global::<AccountUi>();
+                a.set_secret_key(ACCOUNT_KEY.into());
+                if page() == "account-key" {
+                    return overlay::show_modal(ui, crate::account_settings::KEY_MODAL);
+                }
+                a.set_server(SYNC_URL.into());
+                a.set_login("alex".into());
+                let link = format!("altor://add-device?v=1&server=https%3A%2F%2Fsync.example.net&login=alex&sk={ACCOUNT_KEY}");
+                a.set_qr(slint::Image::from_rgb8(crate::account_kit::qr_image(&link)));
+                overlay::show_modal(ui, crate::account_settings::ADD_DEVICE_MODAL);
+            });
+        }
         "settings-signed-out-key" => {
             account_settings(ui, AccountState::SignedOut);
             let b = ui.global::<AuthBridge>();

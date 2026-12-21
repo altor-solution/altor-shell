@@ -690,8 +690,8 @@ export component ModalHost inherits OverlayFrame {
     open: Ov.modal != "";
     scrim: root.open ? 1.0 : 0.0;
     animate scrim { duration: root.open ? Theme.d-overlay : Theme.d-exit; easing: Ease.css; }
-    // Export and restore take the wide card.
-    card-w: root.shown == "backup-export" || root.shown == "backup-restore" ? 600px : 480px;
+    // Export, restore and the add-device code take the wide card.
+    card-w: root.shown == "backup-export" || root.shown == "backup-restore" || root.shown == "account-add-device" ? 600px : 480px;
     // A dialog that is working (an export or restore) stays until it has finished.
     dismiss => { if !Ov.modal-busy { Ov.modal = ""; } }
 }

@@ -8,6 +8,7 @@ import { Nav } from "vault.slint";
 import { BackupBridge, BackupSection } from "backup.slint";
 import { AccountState, AuthBridge, AuthCallout, AuthError } from "auth-parts.slint";
 import { AuthNote } from "auth-account.slint";
+import { AccountUi, AccountReveal, DevicesState } from "account-settings.slint";
 
 // A terminal theme the settings page offers: its name, its background (the swatch) and text colour, and the colours
 // its sample draws a prompt, a path, a script and a comment in.
@@ -226,6 +227,8 @@ export component SetRow inherits Rectangle {
     in property <image> tile;
     in property <Tone> tile-tone: Tone.accent;
     in property <string> number;
+    // A chip after the label.
+    in property <string> badge;
     height: max(Theme.settings-row-min, line.preferred-height);
     if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
     line := HorizontalLayout {
@@ -262,13 +265,19 @@ export component SetRow inherits Rectangle {
             padding-bottom: 0.5px;
             spacing: 1px;
             horizontal-stretch: 1;
-            Text {
-                text: root.label;
-                color: Theme.text;
-                font-size: root.mono ? Theme.font-md : Theme.font-base;
-                font-family: root.mono ? Theme.mono : Theme.sans;
+            HorizontalLayout {
                 height: root.mono ? 20.8px : 20.3px;
-                vertical-alignment: center;
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: root.label;
+                    color: Theme.text;
+                    font-size: root.mono ? Theme.font-md : Theme.font-base;
+                    font-family: root.mono ? Theme.mono : Theme.sans;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.badge != "": VerticalLayout { alignment: center; Badge { text: root.badge; } }
             }
             if root.tip != "": Text { min-height: 17.4px; text: root.tip; color: root.tip-color; font-size: Theme.font-sm; wrap: word-wrap; vertical-alignment: center; line-height-factor: 1.065; }
         }
@@ -354,7 +363,7 @@ export component SetSection inherits Rectangle {
             spacing: 6px;
             // On the pixel row the board's lands on: 3 px down its line, where its 17.39 px line rounds it.
             Rectangle { width: 13px; Icon { y: 3px; source: Icons.info; width: 13px; height: 13px; tint: Theme.dim; } }
-            Text { height: 17px; text: root.hint; color: Theme.dim; font-size: Theme.font-sm; vertical-alignment: center; horizontal-stretch: 1; }
+            Text { min-height: 17px; text: root.hint; color: Theme.dim; font-size: Theme.font-sm; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
         }
     }
 }
@@ -559,9 +568,60 @@ component KitReminder inherits Rectangle {
     }
 }
 
+// A device row while the list is on its way: its tile and two bars that breathe.
+component DeviceSkeleton inherits Rectangle {
+    in property <bool> rule;
+    property <float> breath: Theme.reduced-motion || Theme.still ? 1 : 0.7 + 0.3 * cos(mod(Theme.clock / 1ms, 1400) / 1400 * 360deg);
+    height: Theme.settings-row-min;
+    if root.rule: Rectangle { y: 0px; height: 1px; background: Theme.line-soft; }
+    Rectangle { x: 18px; width: 36px; height: 36px; border-radius: 8px; background: Theme.line; }
+    Rectangle { x: 72px; y: 18px; width: 160px; height: 10px; border-radius: 5px; background: Theme.input; opacity: root.breath; }
+    Rectangle { x: 72px; y: 36px; width: 260px; height: 8px; border-radius: 4px; background: Theme.input; opacity: root.breath; }
+}
+
+// The devices signed in to the account. Asked for when the page shows, and again once the server can be reached.
+component AccountDevices inherits SetSection {
+    in property <bool> offline;
+    step: 2;
+    title: "Devices";
+    hint: "Revoking signs a device out at once. It can't wipe data already on that device; if it's lost, also change your master password and Secret Key.";
+    init => { if !root.offline { AccountUi.load-devices(); } }
+    changed offline => { if !root.offline { AccountUi.load-devices(); } }
+    if root.offline: SetRow {
+        label: "Devices need a connection";
+        tip: "Reconnect to see your devices and revoke one.";
+        Btn { small: true; label: "Try again"; icon: Icons.retry; enabled: false; }
+    }
+    if !root.offline && AccountUi.devices-state == DevicesState.loading: DeviceSkeleton { }
+    if !root.offline && AccountUi.devices-state == DevicesState.loading: DeviceSkeleton { rule: true; }
+    if !root.offline && AccountUi.devices-state == DevicesState.failed: SetRow {
+        label: "Couldn't load your devices";
+        tip: "Check your connection and try again.";
+        Btn { small: true; label: "Try again"; icon: Icons.retry; clicked => { AccountUi.load-devices(); } }
+    }
+    for device[i] in !root.offline && AccountUi.devices-state == DevicesState.shown ? AccountUi.devices : []: SetRow {
+        rule: i > 0;
+        tile: Icons.monitor;
+        tile-tone: Tone.neutral;
+        label: device.name;
+        badge: device.current ? "This device" : "";
+        tip: device.detail;
+        Btn {
+            small: true;
+            kind: device.current || device.revoking ? 0 : 2;
+            label: device.revoking ? "Revoking…" : "Revoke";
+            busy: device.revoking;
+            // This device is signed out with Sign out.
+            enabled: !device.current;
+            clicked => { AccountUi.revoke(device.id, device.name); }
+        }
+    }
+}
+
 // Settings → Account: what an account is for and how to get one, or the account of the open vault and what it waits for.
 component AccountPage inherits VerticalLayout {
     property <AccountState> state: AuthBridge.account-state;
+    property <bool> connected: root.state == AccountState.signed-in || root.state == AccountState.new-password;
     property <bool> offline: Prefs.sync-label == "Offline";
     spacing: 26px;
     if root.state == AccountState.none: SetSection {
@@ -617,6 +677,38 @@ component AccountPage inherits VerticalLayout {
             label: "Your credentials were changed on another device";
             tip: "This device needs the master password to keep syncing";
             Btn { label: "Enter password…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
+        }
+    }
+    if root.connected: AccountDevices { offline: root.offline; }
+    if root.connected: SetSection {
+        step: 3;
+        title: "Secret Key and Emergency Kit";
+        SetRow {
+            label: "View Secret Key";
+            tip: "Asks for your master password";
+            Btn { label: "View…"; icon: Icons.eye; icon-size: 14px; clicked => { AccountUi.ask-password(AccountReveal.view-key); } }
+        }
+        SetRow {
+            rule: true;
+            label: "Emergency Kit";
+            tip: AuthBridge.kit-reminder ? "Not saved yet" : "Saved. Download it again any time.";
+            tip-color: AuthBridge.kit-reminder ? Theme.warn : Theme.muted;
+            Btn { label: "Download…"; icon: Icons.download; icon-size: 14px; clicked => { AccountUi.ask-password(AccountReveal.download-kit); } }
+        }
+        SetRow {
+            rule: true;
+            label: "Add a device";
+            tip: "Show a QR code the new device scans. It never holds your master password.";
+            Btn { label: "Add a device…"; icon: Icons.plus; icon-size: 14px; clicked => { AccountUi.ask-password(AccountReveal.add-device); } }
+        }
+    }
+    if root.connected: SetSection {
+        step: 4;
+        title: "Session";
+        SetRow {
+            label: "Sign out";
+            tip: "Syncing stops on this device. Your vault stays unlocked and your data is kept.";
+            Btn { label: "Sign out…"; clicked => { AccountUi.sign-out(); } }
         }
     }
     if root.state == AccountState.signed-out: AccountSignInAgain { }

@@ -11,7 +11,7 @@ use altor_shell_core::store::{Store, VaultRow};
 use altor_shell_core::sync::{self, SyncClient, SyncError};
 use altor_shell_core::vault::{
     ACCOUNT_SECRET_ID, AccountSecret, AdoptOutcome, Item, ItemData, KDF_PASSWORD_ONLY, KDF_WITH_SECRET_KEY, KEY_LEN, KdfParams, UnlockedVault,
-    Vault, VaultError,
+    Vault, VaultError, open_vault_row_v2,
 };
 use zeroize::Zeroizing;
 
@@ -26,6 +26,7 @@ const LOGIN_MAX: usize = 254;
 pub const LOGIN_RULE: &str = "A login can only use a–z, 0–9 and . _ @ + -, up to 254 characters.";
 /// Said when the keychain did not take a Secret Key; the vault is open all the same.
 const KEY_NOT_KEPT: &str = "Couldn't save to the keychain, you'll be asked for the Secret Key next time.";
+const WRONG_PASSWORD: &str = "That password doesn't open this vault.";
 const SESSION_NOT_KEPT: &str = "Couldn't save the session to the keychain, you'll be asked to sign in again after a restart.";
 
 // ---------------------------------------------------------------------------------------------
@@ -166,10 +167,7 @@ pub fn engine_of(
     let account = vault_account(store);
     // An unreadable pending setup counts as one: the vault must not go to a token server by mistake.
     let has_secret = !matches!(vault.pending_account(), Ok(None)) || !matches!(vault.get(ACCOUNT_SECRET_ID), Ok(None));
-    let token = account.as_ref().and_then(|a| {
-        let held = session.filter(|(label, _)| *label == a.label).map(|(_, token)| token.clone());
-        held.or_else(|| secrets.session(&a.label).ok().flatten())
-    });
+    let token = account.as_ref().and_then(|a| token_of(a, secrets, session));
     let version = if account.is_some() { KDF_WITH_SECRET_KEY } else { kdf_version(store).unwrap_or(KDF_PASSWORD_ONLY) };
     let kind = engine_kind(version, has_secret, settings_sync_set, token.is_some());
     let client = match (kind, account, token) {
@@ -177,6 +175,20 @@ pub fn engine_of(
         _ => None,
     };
     Ok((kind, client))
+}
+
+/// The token `account` is signed in with: `session`'s when it is that account's, else the one the keychain holds.
+fn token_of(account: &VaultAccount, secrets: &dyn DeviceSecrets, session: Option<&(String, Zeroizing<String>)>) -> Option<Zeroizing<String>> {
+    let held = session.filter(|(label, _)| *label == account.label).map(|(_, token)| token.clone());
+    held.or_else(|| secrets.session(&account.label).ok().flatten())
+}
+
+/// The session this device has for the account of the open vault, picked as [`engine_of`] picks it. When it expires is
+/// not kept on this device.
+pub fn session_of(store: &Store, vault: &UnlockedVault, secrets: &dyn DeviceSecrets, session: Option<&(String, Zeroizing<String>)>) -> Option<AccountSession> {
+    let account = vault_account(store)?;
+    let token = token_of(&account, secrets, session)?;
+    Some(AccountSession { url: server_url(vault, &account), login: account.login, token, expires_at: 0 })
 }
 
 /// The address the account's server was set up under, which may have a path; its origin when the vault does not tell.
@@ -499,6 +511,25 @@ pub fn kit_of(store: &Store, vault: &UnlockedVault, secrets: &dyn DeviceSecrets)
     Some((server_url(vault, &account), account.login, key))
 }
 
+/// What [`kit_of`] tells, once `password` has opened the vault in `store` again, whose key is `key`. A Secret Key
+/// changed on another device that this one has not taken over yet is the one a new device needs, so it goes before the
+/// one that still opens the vault here. An error never holds a key. Runs Argon2, sends nothing.
+pub fn reveal_secret_key(store: &Store, key: &[u8; KEY_LEN], password: &str, secrets: &dyn DeviceSecrets) -> Result<(String, String, SecretKey), String> {
+    let failed = |e: VaultError| format!("Could not check the password: {e}");
+    let vault = Vault::unlock_with_key(store.clone(), key).map_err(failed)?;
+    let row = store.vault_row().map_err(|e| failed(e.into()))?.ok_or_else(|| failed(VaultError::NoVault))?;
+    let (server, login, in_force) = kit_of(store, &vault, secrets).ok_or("Could not read the Secret Key of this account.")?;
+    match open_vault_row_v2(&row, password, &in_force) {
+        Ok(opened) if *opened == *key => {}
+        Ok(_) => return Err(failed(VaultError::CorruptVaultRow)),
+        Err(VaultError::WrongPassword) => return Err(WRONG_PASSWORD.to_owned()),
+        Err(e) => return Err(failed(e)),
+    }
+    let later = account_item(&vault).filter(|item| item.vault_updated_at > row.updated_at);
+    let later = later.and_then(|item| SecretKey::parse(&item.secret_key).ok());
+    Ok((server, login, later.unwrap_or(in_force)))
+}
+
 /// Finishes the account setup of the open vault, on a handle of its own. With a `code`, the setup is sent again under
 /// it: the first one was mistyped or has expired. Returns the account's label and session, and what the keychain
 /// refused.
@@ -611,7 +642,7 @@ pub fn finish_failure(e: &AccountError, server: &str) -> FinishFailure {
     let mut shown = FinishFailure::default();
     match e {
         AccountError::Offline => shown.offline = true,
-        AccountError::Vault(VaultError::WrongPassword) => shown.error = "That password doesn't open this vault.".to_owned(),
+        AccountError::Vault(VaultError::WrongPassword) => shown.error = WRONG_PASSWORD.to_owned(),
         AccountError::InvalidCredentials => shown.way_out = true,
         AccountError::AttachPending => shown.ask_code = true,
         AccountError::InvalidSetupCode => {
@@ -803,7 +834,7 @@ pub(crate) mod tests {
         }
 
         /// Invites `login`; the setup link the server prints.
-        fn invite(&self, login: &str) -> SetupLink {
+        pub(crate) fn invite(&self, login: &str) -> SetupLink {
             let out = Command::new(server_bin())
                 .args(["user", "add", login, "--public-url", &self.url, "--data"])
                 .arg(self.dir.path().join("data"))
@@ -832,7 +863,7 @@ pub(crate) mod tests {
     }
 
     /// A device whose local vault, holding the host "web", became the one of the account `link` invites.
-    async fn first_device(dir: &TempDir, link: &SetupLink, secrets: &dyn DeviceSecrets) -> (Store, UnlockedVault, AccountSession, SecretKey) {
+    pub(crate) async fn first_device(dir: &TempDir, link: &SetupLink, secrets: &dyn DeviceSecrets) -> (Store, UnlockedVault, AccountSession, SecretKey) {
         let label = account_label(&link.login, &link.server).unwrap();
         let store = Store::open(&dir.db()).unwrap();
         let mut vault = Vault::create(store.clone(), PW, KdfParams::default()).unwrap();
@@ -844,6 +875,12 @@ pub(crate) mod tests {
         (store, vault, session, key)
     }
 
+    /// Another device signs in to the account of `login`.
+    pub(crate) async fn second_device(dir: &TempDir, server: &Server, login: &str, key: &SecretKey, secrets: &dyn DeviceSecrets) {
+        let req = SignIn { login: login.into(), password: Zeroizing::new(PW.into()), secret_key: key.clone(), server: server.url.clone(), remember: false };
+        sign_in(&dir.db(), &req, None, false, secrets).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn credentials_changed_on_another_device_are_taken_over_here() {
         let server = Server::start(true).await;
@@ -852,8 +889,7 @@ pub(crate) mod tests {
         let (dir1, secrets1) = (TempDir::new(), MemDeviceSecrets::default());
         let (store1, mut vault1, session1, old) = first_device(&dir1, &link, &secrets1).await;
         let (dir2, secrets2) = (TempDir::new(), MemDeviceSecrets::default());
-        let req = SignIn { login: "alice".into(), password: Zeroizing::new(PW.into()), secret_key: old.clone(), server: server.url.clone(), remember: false };
-        sign_in(&dir2.db(), &req, None, false, &secrets2).await.unwrap();
+        second_device(&dir2, &server, "alice", &old, &secrets2).await;
         let store2 = Store::open(&dir2.db()).unwrap();
         let mut vault2 = unlock(&store2, PW, None, &secrets2).unwrap().vault;
         let keep = |_: &SecretKey| Ok(());
@@ -890,6 +926,41 @@ pub(crate) mod tests {
         copy.discard_pending_vault().unwrap();
         assert_eq!(hosts(&unlock(&copy, NEW_PW, None, &secrets2).unwrap().vault), ["web"]);
         assert_eq!(hosts(&unlock(&store2, NEW_PW, None, &secrets2).unwrap().vault), ["web"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_secret_key_is_shown_for_the_password_of_the_vault_only() {
+        let server = Server::start(true).await;
+        let (dir, secrets) = (TempDir::new(), MemDeviceSecrets::default());
+        let (store, vault, _, key) = first_device(&dir, &server.invite("alice"), &secrets).await;
+
+        // The vault holds its key itself, so a keychain that lost it does not matter.
+        let (url, login, shown) = reveal_secret_key(&store, &vault.export_key(), PW, &Broken).unwrap();
+        assert_eq!((url.as_str(), login.as_str(), shown.display()), (server.url.as_str(), "alice", key.display()));
+        for wrong in [NEW_PW, ""] {
+            let why = reveal_secret_key(&store, &vault.export_key(), wrong, &secrets).err().unwrap();
+            assert!(!why.contains(key.display().as_str()));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_key_changed_on_another_device_is_the_one_shown_before_this_device_took_it_over() {
+        let server = Server::start(true).await;
+        let (dir1, secrets1) = (TempDir::new(), MemDeviceSecrets::default());
+        let (store1, mut vault1, session1, old) = first_device(&dir1, &server.invite("alice"), &secrets1).await;
+        let (dir2, secrets2) = (TempDir::new(), MemDeviceSecrets::default());
+        second_device(&dir2, &server, "alice", &old, &secrets2).await;
+        let store2 = Store::open(&dir2.db()).unwrap();
+        let mut vault2 = unlock(&store2, PW, None, &secrets2).unwrap().vault;
+
+        let new = SecretKey::generate().unwrap();
+        core_account::change_credentials(&session1, &store1, &mut vault1, PW, &old, PW, Some(new.clone()), false, |_: &SecretKey| Ok(())).await.unwrap();
+        sync(&store1, &mut vault1, &secrets1).await.unwrap();
+        sync(&store2, &mut vault2, &secrets2).await.unwrap();
+
+        assert_eq!(sk_id_of(store2.vault_row().unwrap()).as_deref(), Some(old.id()));
+        let (_, _, shown) = reveal_secret_key(&store2, &vault2.export_key(), PW, &secrets2).unwrap();
+        assert_eq!(shown.display(), new.display());
     }
 
     #[tokio::test(flavor = "multi_thread")]

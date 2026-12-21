@@ -46,13 +46,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use slint::{ComponentHandle, Model, ModelRc, Timer, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+use zeroize::Zeroizing;
 
 use crate::{App, MenuPlace, MenuRow, Ov, Theme, ToastRow};
 
 /// How long a toast stays before it leaves on its own; longer with an action button, so there is time to press it.
 const TOAST_LIFETIME: Duration = Duration::from_millis(2800);
 const TOAST_LIFETIME_ACTION: Duration = Duration::from_millis(5000);
+/// How long a copied Secret Key stays on the clipboard.
+const SECRET_ON_CLIPBOARD: Duration = Duration::from_secs(60);
 /// Slide-out time of a leaving toast, matching the UI's leave animation.
 const TOAST_LEAVE: Duration = Duration::from_millis(200);
 /// Fade-out time of a closed menu, matching the UI's leave animation: its child menu stays drawn until then.
@@ -172,6 +175,9 @@ impl Item {
 }
 
 thread_local! {
+    /// The secret put on the clipboard last, until it is cleared from there.
+    static COPIED_SECRET: RefCell<Option<Zeroizing<String>>> = const { RefCell::new(None) };
+    static CLEAR_SECRET: Timer = Timer::default();
     /// What each select list (by its `sid`) does with a picked value, and with its search text.
     static SEL_PICK: RefCell<HashMap<String, SelHandler>> = RefCell::new(HashMap::new());
     static SEL_FILTER: RefCell<HashMap<String, SelHandler>> = RefCell::new(HashMap::new());
@@ -459,6 +465,34 @@ pub fn copy_text(text: &str, done: &str) {
     match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.to_owned())) {
         Ok(()) => toast(done, None),
         Err(_) => toast_error("Could not copy to the clipboard"),
+    }
+}
+
+/// [`copy_text`] for a text that holds a Secret Key: it stays out of the clipboard history and of the clipboard Windows
+/// shares between devices, and is cleared after [`SECRET_ON_CLIPBOARD`].
+pub fn copy_secret(text: &str, done: &str) {
+    let copied = arboard::Clipboard::new().and_then(|mut cb| {
+        let set = cb.set();
+        #[cfg(windows)]
+        let set = arboard::SetExtWindows::exclude_from_history(arboard::SetExtWindows::exclude_from_cloud(set));
+        set.text(text)
+    });
+    if copied.is_err() {
+        return toast_error("Could not copy to the clipboard");
+    }
+    COPIED_SECRET.with(|c| *c.borrow_mut() = Some(Zeroizing::new(text.to_owned())));
+    CLEAR_SECRET.with(|t| t.start(TimerMode::SingleShot, SECRET_ON_CLIPBOARD, clear_copied_secret));
+    toast(done, None);
+}
+
+/// Clears the secret copied last from the clipboard, unless something else was copied since. Also run when the app
+/// quits: nothing would clear it after that.
+pub fn clear_copied_secret() {
+    let Some(copied) = COPIED_SECRET.with(|c| c.borrow_mut().take()) else { return };
+    if let Ok(mut clipboard) = arboard::Clipboard::new()
+        && clipboard.get_text().map(Zeroizing::new).is_ok_and(|held| held == copied)
+    {
+        let _ = clipboard.clear();
     }
 }
 
