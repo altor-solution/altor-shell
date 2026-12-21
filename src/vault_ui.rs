@@ -143,6 +143,8 @@ fn boot(db: &Path, keys: &dyn KeyStore) -> Result<(Boot, Option<String>), String
         return Ok((Boot::Create(None), None));
     }
     let store = Store::open(db).map_err(|e| e.to_string())?;
+    // A replace cut short last time is settled before anything reads the database or moves it.
+    backup_ui::settle_at_start(&store, db);
     let Some(row) = store.vault_row().map_err(|e| e.to_string())? else {
         return Ok((Boot::Create(Some(store)), None));
     };

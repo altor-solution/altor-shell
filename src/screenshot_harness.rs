@@ -29,6 +29,9 @@
 //!   motion-view-swap (ovh-relay's terminal turns to its files and back);
 //! - settings and backup: settings-terminal, settings-sync, settings-security, settings-about, settings-backup (each
 //!   section of Settings), select (the Settings font list), change-password, export (the Export dialog over Backup),
+//!   export-master (the Export dialog with the master password asked), restore-review-replace /
+//!   restore-review-replace-sync / restore-review-notes / restore-review-changed / restore-error (the Restore dialog
+//!   with Replace picked, on a synced vault, with the merge notes, after the vault changed, after a refused password),
 //!   restore-file / restore-password / restore-review (the Restore dialog at each step, the boards' backup file
 //!   picked); motion: motion-restore-step (the Restore dialog takes a file), motion-scheme (Solarized Dark picked and
 //!   back);
@@ -63,6 +66,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use altor_shell_core::backup::BackupError;
 use altor_shell_core::keys::generate_ed25519_from_seed;
 use altor_shell_core::settings::{self as core_settings, Settings};
 use altor_shell_core::sftp::{EntryKind, FsEntry};
@@ -81,9 +85,9 @@ use crate::app_ctx::AppCtx;
 use crate::tabs::{Active, GroupId, ROW_DROP, ROW_TERM, Signin, Status, TabId, TabView};
 use crate::vault_ui::KeyStore;
 use crate::{
-    App, AuthBridge, AuthMode, AuthView, BackupBridge, BackupFile, BackupKindRow, FilesBridge, ForwardsBridge,
-    HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, SshUi, Terms, Theme, VaultUi, overlay,
-    ssh_session,
+    App, AuthBridge, AuthMode, AuthView, BackupBridge, BackupFile, BackupKindRow, BackupStatus, FilesBridge,
+    ForwardsBridge, HostsBridge, KeysBridge, MenuRow, Nav, Ov, Page, Prefs, ProbeKind, RestoreMode, SshUi, Terms, Theme,
+    VaultUi, overlay, ssh_session,
 };
 
 /// Master password of the demo vault.
@@ -158,6 +162,8 @@ const SECTION_SYNC: i32 = 2;
 const SECTION_SECURITY: i32 = 3;
 const SECTION_ABOUT: i32 = 4;
 const SECTION_BACKUP: i32 = 5;
+/// Where the Export dialog's "Use my master password" switch sits (window points).
+const EXPORT_SAME_SWITCH: (f32, f32) = (465.0, 464.0);
 /// When the demo vault's copy was left behind by a replace: Dec 8 2026, 12:00 UTC.
 const OLD_VAULT_REPLACED_AT: u64 = 1_796_731_200;
 /// Lock-screen pages: they show once the lock screen is up, the vault still locked. The first-run ones run without the
@@ -512,6 +518,12 @@ fn put_pointer(ui: &App, x: f32, y: f32, down: bool) {
     if down {
         ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
     }
+}
+
+/// A click at `x`, `y`: the pointer goes there, presses and lets go.
+fn click_at(ui: &App, x: f32, y: f32) {
+    put_pointer(ui, x, y, true);
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position: slint::LogicalPosition::new(x, y), button: PointerEventButton::Left });
 }
 
 /// A motion page with two legs: `enter` fires as `fire_motion` fires a transition, `exit` `LEG_GAP_MS` after the
@@ -1003,6 +1015,31 @@ fn restore_picked(ui: &App) {
     b.set_restore_step(1);
 }
 
+/// The review step as one of the restore pages draws it: `restore-review-replace` (Replace picked, the vault not
+/// synced), `restore-review-replace-sync` (the same on a synced vault), `restore-review-notes` (a merge with the notes
+/// under the table), `restore-review-changed` (the same after the vault changed under the review), `restore-error`
+/// (the password step after a refused password).
+fn restore_variant(ui: &App, page: &str) {
+    let b = ui.global::<BackupBridge>();
+    if page == "restore-error" {
+        restore_picked(ui);
+        b.set_restore_status(BackupStatus { busy: false, error: BackupError::WrongPassword.to_string().into() });
+        return;
+    }
+    restore_reviewed(ui);
+    let replace = page.starts_with("restore-review-replace");
+    b.set_restore_synced(page == "restore-review-replace-sync");
+    b.set_restore_mode(if replace { RestoreMode::Replace } else { RestoreMode::Merge });
+    if page == "restore-review-notes" || page == "restore-review-changed" {
+        let notes = ["1 known host is left out: it could conflict with one you already trust.", "2 port forwards are added with auto-start off: other forwards already start on those ports."];
+        b.set_restore_notes(ModelRc::new(VecModel::from(notes.map(SharedString::from).to_vec())));
+    }
+    if page == "restore-review-changed" {
+        let error = "The vault changed while you were reviewing. Check the updated list, then restore again.";
+        b.set_restore_status(BackupStatus { busy: false, error: error.into() });
+    }
+}
+
 /// The Restore dialog at its review step: the boards' backup compared with the vault.
 fn restore_reviewed(ui: &App) {
     restore_picked(ui);
@@ -1254,6 +1291,17 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
         "export" => {
             settings_page(ui, SECTION_BACKUP);
             later(ui, DIALOG_AFTER, |ui| ui.global::<BackupBridge>().invoke_open_export(false));
+        }
+        // The Export dialog with "Use my master password" switched on: it asks for the vault's master password.
+        "export-master" => {
+            settings_page(ui, SECTION_BACKUP);
+            later(ui, DIALOG_AFTER, |ui| ui.global::<BackupBridge>().invoke_open_export(false));
+            later(ui, DIALOG_AFTER + Duration::from_millis(400), |ui| click_at(ui, EXPORT_SAME_SWITCH.0, EXPORT_SAME_SWITCH.1));
+        }
+        "restore-review-replace" |"restore-review-replace-sync" | "restore-review-notes" | "restore-review-changed" | "restore-error" => {
+            restore_page(ui);
+            // Once the dialog is open.
+            later(ui, DIALOG_AFTER + Duration::from_millis(100), |ui| restore_variant(ui, &page()));
         }
         "restore-file" => restore_page(ui),
         "restore-password" | "restore-review" => {
