@@ -42,18 +42,13 @@ Download from the [Releases](https://github.com/altor-solution/altor-shell/relea
 | Sync server (Linux, static) | `altor-server-<tag>-x86_64-unknown-linux-musl.tar.gz` / `…-aarch64-…` |
 | Sync server (container) | `ghcr.io/altor-solution/altor-server:<version>` (amd64 + arm64) |
 
-### The app is not code-signed yet
+### First launch
 
-Version 1 ships unsigned, so the operating system warns on first launch:
-
-- **Windows (SmartScreen)** — on "Windows protected your PC", click **More info**, then **Run anyway**.
-- **macOS (Gatekeeper)** — open the `.dmg`, drag *altor-shell* to Applications, then right-click (or
-  Control-click) the app and choose **Open**, and **Open** again in the dialog. Or clear the quarantine
-  flag from Terminal:
-
-  ```bash
-  xattr -dr com.apple.quarantine /Applications/altor-shell.app
-  ```
+- **Windows (SmartScreen)** — Windows builds are not code-signed yet: on "Windows protected your PC", click **More info**, then **Run anyway**.
+- **macOS** — open the `.dmg`, drag *altor-shell* to Applications and launch it. From the first signed
+  release on, the `.dmg` and the app are signed with an Apple Developer ID and notarized by Apple; any
+  release published before that is unsigned and macOS blocks its first launch. Maintainers:
+  [docs/macos-signing.md](docs/macos-signing.md).
 
 ### Verify a download
 

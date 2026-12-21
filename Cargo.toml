@@ -44,6 +44,11 @@ icons = ["assets/icons/app-icon.png", "assets/icons/app-icon.ico", "assets/icons
 before-packaging-command = "cargo about generate about.hbs -o THIRD-PARTY-NOTICES.html"
 resources = ["THIRD-PARTY-NOTICES.html"]
 
+# Code signing is added by the release workflow in tag builds only (docs/macos-signing.md): with an identity
+# committed here, every dry run and local `cargo packager` without the certificate would fail.
+[package.metadata.packager.macos]
+minimum-system-version = "12.0"
+
 [workspace]
 members = [".", "core", "proto", "server"]
 resolver = "3"
