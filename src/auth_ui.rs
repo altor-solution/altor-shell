@@ -17,7 +17,7 @@ use altor_shell_core::vault::{KIND_HOST, KIND_KEY, KIND_SETTINGS, Vault};
 use slint::{ComponentHandle, Timer, TimerMode};
 use zeroize::Zeroizing;
 
-use crate::account::{Earlier, NewAccount, SetUp, SetUpError, SignIn, SignInError, VaultAccount};
+use crate::account::{AdoptError, Earlier, NewAccount, SetUp, SetUpError, SignIn, SignInError, VaultAccount};
 use crate::app_ctx::AppCtx;
 use crate::backup_ui::{NOT_BUILT, file_name_of};
 use crate::vault_ui::{Prompt, Swapped};
@@ -441,10 +441,10 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
     });
     b.on_submit_new_password({
         let ctx = ctx.clone();
-        move |password| {
+        move |password, secret_key| {
             let Some(ui) = ctx.app.upgrade() else { return };
             ui.global::<AuthBridge>().set_new_password_status(status(true, ""));
-            adopt_new_password(&ui, Zeroizing::new(password.to_string()), |ui, result| {
+            adopt_new_password(&ui, Zeroizing::new(password.to_string()), &Zeroizing::new(secret_key.to_string()), |ui, result| {
                 ui.global::<AuthBridge>().set_new_password_status(status_of(&result));
                 if result.is_ok() {
                     if ui.global::<Ov>().get_modal() == NEW_PASSWORD_MODAL {
@@ -1037,6 +1037,13 @@ pub(crate) fn write_kit(ui: &App, server: &str, login: &str, key: &SecretKey) {
     }
 }
 
+/// Asks for the Emergency Kit again when the one saved holds an earlier Secret Key.
+pub(crate) fn show_kit_reminder(ui: &App) {
+    if let Some(Ok(saved)) = vault_ui::with_open_vault(|vault| vault.kit_saved()) {
+        ui.global::<AuthBridge>().set_kit_reminder(!saved);
+    }
+}
+
 /// "I saved it": the reminder goes, and so does the step after a setup.
 fn kit_saved(ui: &App) {
     match vault_ui::with_open_vault(|vault| vault.set_kit_saved(true)) {
@@ -1140,25 +1147,44 @@ pub(crate) fn show_prompt(ui: &App, prompt: Prompt) {
     let b = ui.global::<AuthBridge>();
     match prompt {
         Prompt::NewPassword { new_key } => {
+            let here = vault_ui::store().is_some_and(|s| vault_ui::with_open_vault(|vault| account::changed_here(&s, vault)) == Some(true));
             b.set_new_password_key_changed(new_key);
+            b.set_new_password_changed_here(here);
+            b.set_new_password_needs_key(false);
             b.set_new_password_status(status(false, ""));
+            show_kit_reminder(ui);
             overlay::show_modal(ui, NEW_PASSWORD_MODAL);
         }
         Prompt::FinishSetup => show_finish(ui, account::FinishFailure::default()),
     }
 }
 
-/// Takes over credentials another device set, so this one goes on syncing.
-pub(crate) fn adopt_new_password(ui: &App, password: Zeroizing<String>, done: impl FnOnce(&App, Result<(), String>) + 'static) {
+/// Takes over credentials that were changed, so this device goes on syncing. `secret_key`: the new one, which is asked
+/// for once the keychain refused it.
+pub(crate) fn adopt_new_password(ui: &App, password: Zeroizing<String>, secret_key: &str, done: impl FnOnce(&App, Result<(), String>) + 'static) {
     if password.is_empty() {
         return done(ui, Err("Enter the new master password.".to_owned()));
     }
+    // Left empty, the keychain is tried again.
+    let typed = match Some(secret_key).filter(|key| !key.trim().is_empty()).map(read_secret_key).transpose() {
+        Ok(typed) => typed,
+        Err(why) => return done(ui, Err(why)),
+    };
     let Some((store, key)) = vault_ui::open_handle() else { return done(ui, Err("The vault is locked.".to_owned())) };
     let secrets = vault_ui::device_secrets();
     let weak = ui.as_weak();
-    let job = vault_ui::on_blocking_pool(move || account::adopt_change(store, &key, &password, secrets.as_ref()));
-    vault_ui::run_job(job, move |result: Result<(), String>| {
+    let job = vault_ui::on_blocking_pool(move || Ok(account::adopt_change(store, &key, &password, typed.as_ref(), secrets.as_ref())));
+    vault_ui::run_job(job, move |result: Result<Result<(), AdoptError>, String>| {
         let Some(ui) = weak.upgrade() else { return };
+        let result = result.and_then(|adopted| {
+            adopted.map_err(|e| match e {
+                AdoptError::TypeKey(why) => {
+                    ui.global::<AuthBridge>().set_new_password_needs_key(true);
+                    why
+                }
+                AdoptError::Failed(why) => why,
+            })
+        });
         if result.is_ok() {
             vault_ui::credentials_taken_over(&ui);
         }

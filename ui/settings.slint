@@ -679,7 +679,7 @@ component AccountPage inherits VerticalLayout {
         }
         if root.state == AccountState.new-password: SetRow {
             rule: true;
-            label: "Your credentials were changed on another device";
+            label: AuthBridge.new-password-changed-here ? "Your new Secret Key isn't in use on this device yet" : "Your credentials were changed on another device";
             tip: "This device needs the master password to keep syncing";
             Btn { label: "Enter password…"; kind: 1; clicked => { AuthBridge.account-attention(); } }
         }

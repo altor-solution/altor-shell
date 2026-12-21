@@ -528,19 +528,29 @@ impl UnlockedVault {
             .ok_or_else(|| VaultError::Integrity(IntegrityError { id: ACCOUNT_SECRET_ID.to_owned() }))
     }
 
-    /// Whether the user has the Emergency Kit of the Secret Key now in force, as far as this device knows. True from the
+    /// The id of the Secret Key a kit has to hold: the one in force, or one sent from here that the server has by now
+    /// while this vault still opens with the earlier one. `None` without an account.
+    pub fn kit_key_id(&self) -> Result<Option<String>, VaultError> {
+        if let Some(id) = self.store.pending_vault()?.as_ref().and_then(sk_id)
+            && self.made_here(&id)?
+        {
+            return Ok(Some(id));
+        }
+        Ok(self.store.vault_row()?.as_ref().and_then(sk_id))
+    }
+
+    /// Whether the user has the Emergency Kit of [`UnlockedVault::kit_key_id`], as far as this device knows. True from the
     /// start where the key was typed in or came from another device; false after a setup or a change of the key here.
     /// Kept on this device only.
     pub fn kit_saved(&self) -> Result<bool, VaultError> {
-        let in_force = self.store.vault_row()?.as_ref().and_then(sk_id);
-        Ok(in_force.is_some() && self.store.meta(META_KIT_SAVED)? == in_force)
+        let wanted = self.kit_key_id()?;
+        Ok(wanted.is_some() && self.store.meta(META_KIT_SAVED)? == wanted)
     }
 
-    /// Sets [`UnlockedVault::kit_saved`]. It is noted for the Secret Key in force, so a later one starts out unsaved.
+    /// Sets [`UnlockedVault::kit_saved`]. It is noted for that very Secret Key, so a later one starts out unsaved.
     /// Without an account there is nothing to note.
     pub fn set_kit_saved(&self, saved: bool) -> Result<(), VaultError> {
-        let in_force = self.store.vault_row()?.as_ref().and_then(sk_id);
-        let id = in_force.filter(|_| saved).unwrap_or_default();
+        let id = self.kit_key_id()?.filter(|_| saved).unwrap_or_default();
         Ok(self.store.set_meta(META_KIT_SAVED, &id)?)
     }
 }

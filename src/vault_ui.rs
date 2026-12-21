@@ -824,10 +824,9 @@ pub(crate) fn session_started(ui: &App, label: String, token: Zeroizing<String>)
 
 /// The open vault took over a change of its credentials through another handle.
 pub(crate) fn credentials_taken_over(ui: &App) {
-    if gate().is_some_and(|g| g.vault.borrow().is_some())
-        && let Err(e) = reload_items(ui, &[ACCOUNT_SECRET_ID.to_owned()])
-    {
-        overlay::toast_error(&format!("Could not read the account again: {e}"));
+    if gate().is_some_and(|g| g.vault.borrow().is_some()) {
+        let _ = reload_items(ui, &[ACCOUNT_SECRET_ID.to_owned()]).inspect_err(|e| overlay::toast_error(&format!("Could not read the account again: {e}")));
+        auth_ui::show_kit_reminder(ui);
     }
     sync_now();
     if let Some(gate) = gate() {

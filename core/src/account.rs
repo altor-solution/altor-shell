@@ -948,7 +948,14 @@ pub async fn change_credentials(
     }
     match new_sk.as_ref().zip(new_secret.as_ref()) {
         Some((sk, secret)) => {
-            persist(sk).map_err(AccountError::KeyNotSaved)?;
+            if let Err(why) = persist(sk) {
+                // The vault here goes on needing the old key. The new row waits as if sync had brought it, so the key
+                // that was sent counts as the server's from now on ([`UnlockedVault::adopt_pending`]).
+                if let Some(row) = row_from_doc(&stored) {
+                    let _ = store.set_pending_vault(&row, change.read_updated_at);
+                }
+                return Err(AccountError::KeyNotSaved(why));
+            }
             vault.commit_secret_key(&change, secret)
         }
         None => vault.commit_credentials(&change),

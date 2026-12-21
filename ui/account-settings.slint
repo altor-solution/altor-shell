@@ -31,6 +31,8 @@ export global AccountUi {
     // The dialog that changes how to sign in: its work, and whether the server may have taken a change it did not confirm.
     in-out property <AuthStatus> change-status;
     in property <bool> change-unsure;
+    // What the user has to know about the Secret Key shown ("" = nothing): not confirmed, or not kept on this device.
+    in property <string> key-note;
     // The key an authenticator app is set up with, in groups of four; its code is `qr`.
     in property <string> two-step-key;
     // What to do about a lost phone.
@@ -132,6 +134,7 @@ export component AccountSecretKeyDialog inherits AuthPrompt {
     title: "Your Secret Key";
     AuthPromptBody {
         SecretKeyBox { }
+        if AccountUi.key-note != "": AuthCallout { AuthNote { text: AccountUi.key-note; } }
         AuthCallout {
             AuthNote { text: "Anyone with this key and your master password can open your vault. Don't paste it into chat or email."; }
         }
@@ -207,6 +210,7 @@ export component AccountAddDeviceDialog inherits AuthPrompt {
                 CodeValue { text: "Secret Key"; value: AccountUi.secret-key; size: 11.5px; }
             }
         }
+        if AccountUi.key-note != "": AuthCallout { AuthNote { text: AccountUi.key-note; } }
         AuthCallout {
             info: true;
             AuthNote { text: "Never contains your master password. Anyone with this code and your password can open your vault."; color: Theme.text-secondary; }
@@ -354,10 +358,10 @@ component KeyChangeForm inherits VerticalLayout {
     }
     AuthPromptBody {
         AuthCallout {
-            AuthNote { text: "Your old Emergency Kit can no longer sign in. Other devices pick up the new key automatically. If someone may already have opened your vault with the old kit and your password, they keep what they downloaded and could read later syncs if they also obtain your server's data — changing keys stored in the vault is the only way to cut that off."; }
+            AuthNote { text: "Your old Emergency Kit can no longer sign in. Devices that stay signed in pick up the new key automatically. If someone may already have opened your vault with the old kit and your password, they keep what they downloaded and could read later syncs if they also obtain your server's data — changing keys stored in the vault is the only way to cut that off."; }
         }
         password := PasswordField { text: "Master password"; accepted => { root.submit(); } }
-        others := SignOutOthers { on: true; text: "Ends their sessions, so nobody goes on with an earlier sign-in."; }
+        others := SignOutOthers { on: true; text: "They need the new Secret Key to sign in again."; }
         if AccountUi.change-status.error != "": ChangeError { }
     }
     DialogFooter {
@@ -376,7 +380,7 @@ component NewKeyShown inherits VerticalLayout {
     AuthPromptBody {
         SecretKeyBox { }
         AuthCallout {
-            AuthNote { text: "Your old Emergency Kit can no longer sign in. Save the new one now: without it, a new device can't open this vault."; }
+            AuthNote { text: AccountUi.key-note != "" ? AccountUi.key-note : "Your old Emergency Kit can no longer sign in. Save the new one now: without it, a new device can't open this vault."; }
         }
         HorizontalLayout {
             alignment: start;

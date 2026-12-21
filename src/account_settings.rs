@@ -17,7 +17,7 @@ use altor_shell_core::vault::KEY_LEN;
 use slint::{ComponentHandle, Image, Model, ModelRc, Timer, VecModel};
 use zeroize::Zeroizing;
 
-use crate::account::{Change, SignInError, TwoStepWork};
+use crate::account::{Change, NewKit, Revealed, SignInError, TwoStepWork};
 use crate::app_ctx::AppCtx;
 use crate::device_secrets::DeviceSecrets;
 use crate::{AccountDevice, AccountReveal, AccountUi, App, AuthBridge, AuthStatus, DevicesState, Ov, TwoStep, account, account_kit, auth_ui, overlay, vault_ui};
@@ -34,6 +34,7 @@ const MODALS: [&str; 7] = [PASSWORD_MODAL, KEY_MODAL, ADD_DEVICE_MODAL, CHANGE_P
 /// The dialog that asked has faded out by then: the system's file dialog holds up everything drawn under it.
 const FILE_DIALOG_AFTER: Duration = Duration::from_millis(250);
 const REVOKE_WARNING: &str = "That device is signed out at once and stops syncing. This can't wipe data already on it. If it's lost, also change your master password and Secret Key.";
+pub(crate) const KEY_UNSURE: &str = "A new Secret Key was sent from this device, but your server hasn't confirmed it. This is the earlier key: if the change went through, it no longer signs in. Sync, then look again, or change the Secret Key once more.";
 const SIGN_OUT_WARNING: &str = "This device stops syncing. Your vault stays unlocked here, your data is kept, and your Secret Key stays saved on this device. Offline changes sync after you sign in again.";
 
 thread_local! {
@@ -43,8 +44,8 @@ thread_local! {
     static DEVICES: Cell<u64> = const { Cell::new(0) };
     /// The add-device link of the code shown.
     static LINK: RefCell<Option<Zeroizing<String>>> = const { RefCell::new(None) };
-    /// The server, login and Secret Key of the Emergency Kit a change of the key just made.
-    static NEW_KIT: RefCell<Option<(String, String, SecretKey)>> = const { RefCell::new(None) };
+    /// The Emergency Kit a change of the Secret Key just made.
+    static NEW_KIT: RefCell<Option<NewKit>> = const { RefCell::new(None) };
     /// The key an authenticator is being set up with, as it is copied.
     static TWO_STEP_KEY: RefCell<Option<Zeroizing<String>>> = const { RefCell::new(None) };
     /// A change of how to sign in is on its way. It outlives its dialog, so no second one starts beside it.
@@ -101,8 +102,9 @@ pub(crate) fn install(ctx: &Rc<AppCtx>) {
     a.on_set_up_two_step(on(open_two_step));
     a.on_turn_off_two_step(on(|ui| open(ui, TWO_STEP_OFF_MODAL)));
     a.on_save_new_kit(on(|ui| {
-        if let Some((server, login, key)) = NEW_KIT.with(|k| k.borrow().clone()) {
-            auth_ui::write_kit(ui, &server, &login, &key);
+        // Taken out: the file dialog runs its own loop, in which this may be forgotten.
+        if let Some(kit) = NEW_KIT.with(|k| k.borrow().clone()) {
+            auth_ui::write_kit(ui, &kit.server, &kit.login, &kit.key);
         }
     }));
     a.on_copy_two_step_key(|| {
@@ -175,6 +177,7 @@ fn forget(ui: &App) {
     a.set_reveal_status(AuthStatus::default());
     a.set_change_status(AuthStatus::default());
     a.set_change_unsure(false);
+    a.set_key_note("".into());
     a.set_two_step_key("".into());
     LINK.with(|l| l.borrow_mut().take());
     NEW_KIT.with(|k| k.borrow_mut().take());
@@ -207,23 +210,25 @@ fn submit_password(ui: &App, password: Zeroizing<String>) {
             return;
         }
         match result {
-            Ok((server, login, key)) => show(&ui, &server, &login, key),
+            Ok(revealed) => show(&ui, revealed),
             Err(why) => failed(&ui, &why),
         }
     });
 }
 
 /// Shows or saves what the master password was asked for.
-fn show(ui: &App, server: &str, login: &str, key: SecretKey) {
+fn show(ui: &App, revealed: Revealed) {
+    let Revealed { server, login, key, unsure } = revealed;
     let a = ui.global::<AccountUi>();
     a.set_reveal_status(AuthStatus::default());
+    a.set_key_note(if unsure { KEY_UNSURE } else { "" }.into());
     match a.get_reveal() {
         AccountReveal::ViewKey => {
             a.set_secret_key(key.display().as_str().into());
             overlay::show_modal(ui, KEY_MODAL);
         }
         AccountReveal::AddDevice => {
-            let link = core_account::add_device_uri(server, login, &key);
+            let link = core_account::add_device_uri(&server, &login, &key);
             a.set_qr(Image::from_rgb8(account_kit::qr_image(&link)));
             a.set_server(server.into());
             a.set_login(login.into());
@@ -231,17 +236,29 @@ fn show(ui: &App, server: &str, login: &str, key: SecretKey) {
             LINK.with(|l| *l.borrow_mut() = Some(link));
             overlay::show_modal(ui, ADD_DEVICE_MODAL);
         }
-        AccountReveal::DownloadKit => {
-            overlay::close_modal(ui);
-            let (weak, vault, server, login) = (ui.as_weak(), vault_ui::vault_id(), server.to_owned(), login.to_owned());
-            Timer::single_shot(FILE_DIALOG_AFTER, move || {
-                // Locked meanwhile, or another vault: this kit is not asked for any more.
-                if let Some(ui) = weak.upgrade().filter(|_| vault_ui::vault_id() == vault) {
-                    auth_ui::write_kit(&ui, &server, &login, &key);
+        AccountReveal::DownloadKit if unsure => {
+            let (weak, vault) = (ui.as_weak(), vault_ui::vault_id());
+            overlay::show_confirm(ui, "Your new Secret Key isn't confirmed", KEY_UNSURE, "Download anyway", "Cancel", false, move || {
+                if let Some(ui) = weak.upgrade() {
+                    save_kit_soon(&ui, vault.clone(), server.clone(), login.clone(), key.clone());
                 }
             });
         }
+        AccountReveal::DownloadKit => {
+            overlay::close_modal(ui);
+            save_kit_soon(ui, vault_ui::vault_id(), server, login, key);
+        }
     }
+}
+
+fn save_kit_soon(ui: &App, vault: Option<String>, server: String, login: String, key: SecretKey) {
+    let weak = ui.as_weak();
+    Timer::single_shot(FILE_DIALOG_AFTER, move || {
+        // Locked meanwhile, or another vault: this kit is not asked for any more.
+        if let Some(ui) = weak.upgrade().filter(|_| vault_ui::vault_id() == vault) {
+            auth_ui::write_kit(&ui, &server, &login, &key);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -474,18 +491,15 @@ fn send_change(ui: &App, change: Change) {
             ui.global::<AccountUi>().set_change_unsure(failure.unsure);
             refuse(ui, &failure.text);
         } else {
-            overlay::toast_error(&failure.text);
+            overlay::toast_error(&failure.brief);
         }
     });
 }
 
 /// The server and this device have the change. The new Secret Key of `kit` is shown only by the dialog that asked for it.
-fn changed(ui: &App, asker: Asker, kit: Option<(String, String, SecretKey)>, others: bool) {
+fn changed(ui: &App, asker: Asker, kit: Option<NewKit>, others: bool) {
     if vault_ui::vault_id().is_some() {
         vault_ui::credentials_taken_over(ui);
-        // Noted for each Secret Key: the kit of the one before does not count for this one.
-        let unsaved = matches!(vault_ui::with_open_vault(|vault| vault.kit_saved()), Some(Ok(false)));
-        ui.global::<AuthBridge>().set_kit_reminder(unsaved);
         if others {
             load_devices(ui);
         }
@@ -503,11 +517,18 @@ fn changed(ui: &App, asker: Asker, kit: Option<(String, String, SecretKey)>, oth
             overlay::toast(&format!("Password changed. {rest}"), None);
         }
         Some(kit) if asker == Asker::Dialog => {
-            ui.global::<AccountUi>().set_secret_key(kit.2.display().as_str().into());
+            let a = ui.global::<AccountUi>();
+            a.set_key_note(kit.not_kept.as_deref().map(key_not_kept).unwrap_or_default().into());
+            a.set_secret_key(kit.key.display().as_str().into());
             NEW_KIT.with(|k| *k.borrow_mut() = Some(kit));
         }
+        Some(NewKit { not_kept: Some(_), .. }) => overlay::toast_error("Secret Key changed, but not saved here. Save the new kit in Settings → Account."),
         Some(_) => overlay::toast("Secret Key changed. Save the new Emergency Kit in Settings → Account.", None),
     }
+}
+
+pub(crate) fn key_not_kept(why: &str) -> String {
+    format!("Your server has this key now, but this device couldn't save it to its keychain ({why}). Save the new Emergency Kit before you close this: this device may ask you for the key after the next unlock.")
 }
 
 fn start_two_step(ui: &App, password: Zeroizing<String>) {
@@ -896,7 +917,10 @@ mod tests {
 
     /// The open vault of `alice`, signed in to a server of its own.
     fn on_server(dir: &TempDir, runtime: &tokio::runtime::Runtime) -> (Launched, Server, String, SecretKey) {
-        let secrets = MemDeviceSecrets::default();
+        on_server_with(dir, runtime, MemDeviceSecrets::default())
+    }
+
+    fn on_server_with(dir: &TempDir, runtime: &tokio::runtime::Runtime, secrets: impl DeviceSecrets + 'static) -> (Launched, Server, String, SecretKey) {
         let (server, key) = runtime.block_on(async {
             let server = Server::start(true).await;
             let (_, vault, _, key) = first_device(dir, &server.invite("alice"), &secrets).await;
@@ -945,6 +969,151 @@ mod tests {
                 }
                 assert!(b.get_kit_reminder(), "the kit saved before holds the old key: {gone}");
             }
+        });
+    }
+
+    /// A keychain that can always be read, and that stops taking anything new, or anything at all, when it is told to.
+    #[derive(Default)]
+    struct Stubborn {
+        kept: MemDeviceSecrets,
+        refuses: std::sync::Arc<std::sync::Mutex<Refuses>>,
+    }
+
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum Refuses {
+        #[default]
+        Nothing,
+        AnythingNew,
+        Everything,
+    }
+
+    impl DeviceSecrets for Stubborn {
+        fn read(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>, String> {
+            self.kept.read(service, account)
+        }
+        fn write(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+            let known = self.kept.read(service, account)?.is_some_and(|held| held.as_str() == value);
+            match *self.refuses.lock().unwrap() {
+                Refuses::Nothing => self.kept.write(service, account, value),
+                Refuses::AnythingNew if known => Ok(()),
+                _ => Err("keychain is read-only".into()),
+            }
+        }
+        fn remove(&self, service: &str, account: &str) -> Result<(), String> {
+            self.kept.remove(service, account)
+        }
+    }
+
+    /// Whether a new device can sign in to `alice`'s account with `key`.
+    fn signs_in(runtime: &tokio::runtime::Runtime, server: &Server, key: &str) -> bool {
+        let secret_key = SecretKey::parse(key).unwrap();
+        let req = account::SignIn { login: "alice".into(), password: Zeroizing::new(PW.into()), secret_key, server: server.url.clone(), remember: false };
+        runtime.block_on(account::sign_in(&TempDir::new().db(), &req, None, false, &MemDeviceSecrets::default())).is_ok()
+    }
+
+    #[test]
+    fn a_secret_key_is_not_changed_when_the_keychain_takes_nothing() {
+        on_ui_thread(|| {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (dir, secrets) = (TempDir::new(), Stubborn::default());
+            let refuses = secrets.refuses.clone();
+            let (app, server, _, old) = on_server_with(&dir, &runtime, secrets);
+            let a = app.ui.global::<AccountUi>();
+            *refuses.lock().unwrap() = Refuses::Everything;
+            a.invoke_change_secret_key();
+            a.invoke_submit_new_key(PW.into(), true);
+            app.wait(|_| !CHANGING.get());
+
+            assert!(signs_in(&runtime, &server, &old.display()), "the server still has the old key");
+            assert_eq!((a.get_secret_key().as_str(), a.get_change_unsure()), ("", false));
+            assert!(a.get_change_status().error.contains("Nothing was changed"), "{}", a.get_change_status().error);
+        });
+    }
+
+    /// Changes the Secret Key of the open vault while the keychain does not take the new one; the key the dialog shows.
+    fn change_a_key_nothing_keeps(app: &Launched, refuses: &std::sync::Mutex<Refuses>) -> String {
+        let a = app.ui.global::<AccountUi>();
+        *refuses.lock().unwrap() = Refuses::AnythingNew;
+        a.invoke_change_secret_key();
+        a.invoke_submit_new_key(PW.into(), true);
+        app.wait(|_| !CHANGING.get());
+        a.get_secret_key().into()
+    }
+
+    #[test]
+    fn a_new_secret_key_the_keychain_did_not_take_is_shown_and_handed_out_from_then_on() {
+        on_ui_thread(|| {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (dir, secrets) = (TempDir::new(), Stubborn::default());
+            let refuses = secrets.refuses.clone();
+            let (app, server, _, old) = on_server_with(&dir, &runtime, secrets);
+            let (a, b, ov) = (app.ui.global::<AccountUi>(), app.ui.global::<AuthBridge>(), app.ui.global::<Ov>());
+            let shown = change_a_key_nothing_keeps(&app, &refuses);
+            assert_eq!(ov.get_modal(), CHANGE_KEY_MODAL);
+            assert_ne!(shown, "");
+            assert!(signs_in(&runtime, &server, &shown) && !signs_in(&runtime, &server, &old.display()));
+            assert!(b.get_kit_reminder(), "the kit saved before holds the old key");
+            // Signing in again on this very device uses it too, although the keychain has only the old one.
+            let (store, key) = vault_ui::open_handle().unwrap();
+            runtime.block_on(account::sign_in_again(store, key, PW, None, None, vault_ui::device_secrets().as_ref())).unwrap();
+
+            a.invoke_ask_password(AccountReveal::ViewKey);
+            a.invoke_submit_password(PW.into());
+            app.wait(|ui| !ui.global::<AccountUi>().get_reveal_status().busy);
+            assert_eq!(a.get_secret_key().as_str(), shown);
+        });
+    }
+
+    #[test]
+    fn a_change_finished_in_the_prompt_after_unlocking_brings_the_kit_reminder_back() {
+        on_ui_thread(|| {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (dir, secrets) = (TempDir::new(), Stubborn::default());
+            let refuses = secrets.refuses.clone();
+            let (app, _server, label, old) = on_server_with(&dir, &runtime, secrets);
+            change_a_key_nothing_keeps(&app, &refuses);
+            app.wait(|_| vault_ui::store().unwrap().pending_vault().unwrap().is_some());
+            app.ui.invoke_lock_vault();
+            assert_eq!(app.unlock_account(PW, None), "", "the old key still opens this device");
+            app.wait(|ui| ui.global::<Ov>().get_modal() == "account-new-password");
+
+            *refuses.lock().unwrap() = Refuses::Nothing;
+            app.ui.global::<AuthBridge>().invoke_submit_new_password(PW.into(), "".into());
+            app.wait(|ui| ui.global::<Ov>().get_modal() == "");
+            assert_ne!(vault_ui::device_secrets().secret_keys(&label).unwrap()[0].id(), old.id());
+            assert!(app.ui.global::<AuthBridge>().get_kit_reminder());
+        });
+    }
+
+    #[test]
+    fn typing_the_new_secret_key_gets_the_user_through_while_the_keychain_takes_nothing() {
+        on_ui_thread(|| {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let (dir, secrets) = (TempDir::new(), Stubborn::default());
+            let refuses = secrets.refuses.clone();
+            let (app, _server, _, old) = on_server_with(&dir, &runtime, secrets);
+            let (b, ov) = (app.ui.global::<AuthBridge>(), app.ui.global::<Ov>());
+            let new = change_a_key_nothing_keeps(&app, &refuses);
+            app.ui.invoke_lock_vault();
+            assert_eq!(app.unlock_account(PW, None), "");
+            app.wait(|ui| ui.global::<Ov>().get_modal() == "account-new-password");
+            let submit = |key: &str| {
+                b.invoke_submit_new_password(PW.into(), key.into());
+                app.wait(|ui| !ui.global::<AuthBridge>().get_new_password_status().busy);
+            };
+            submit("");
+            assert!(b.get_new_password_needs_key());
+            submit(&old.display());
+            assert_eq!(ov.get_modal(), "account-new-password", "the earlier key does not finish it");
+            submit(&new);
+            assert_eq!(ov.get_modal(), "");
+
+            // The change is finished: from now on the vault opens with the new key only, which the user types.
+            app.ui.invoke_lock_vault();
+            assert_ne!(app.unlock_account(PW, None), "");
+            assert_eq!(app.unlock_account(PW, Some(&new)), "");
+            app.wait(|ui| !ui.get_locked());
+            assert!(!b.get_kit_reminder(), "the user has it written down");
         });
     }
 

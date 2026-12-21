@@ -325,8 +325,7 @@ pub fn unlock(store: &Store, password: &str, typed: Option<&SecretKey>, secrets:
     let mut vault = Vault::unlock_with_secret_key(store.clone(), password, &key)?;
     let mut warning = None;
     if typed.is_some() {
-        // Typed in, so the user has it written down.
-        let _ = vault.set_kit_saved(true);
+        has_written_down(&vault, &key);
     }
     let kept = secrets.secret_keys(&label).is_ok_and(|keys| keys.iter().any(|k| k.id() == key.id()));
     if !kept && secrets.add_secret_key(&label, &key).is_err() {
@@ -340,6 +339,14 @@ pub fn unlock(store: &Store, password: &str, typed: Option<&SecretKey>, secrets:
     };
     Ok(Opened { vault, warning: warning.or(late) })
 }
+
+/// The user typed `key`, so has it written down. That does not count for a later one that takes its place.
+fn has_written_down(vault: &UnlockedVault, key: &SecretKey) {
+    if vault.kit_key_id().is_ok_and(|id| id.as_deref() == Some(key.id())) {
+        let _ = vault.set_kit_saved(true);
+    }
+}
+
 /// Opens the vault in `store` to read it, whichever kind it is; an account's with a Secret Key kept on this device.
 pub fn open_to_read(store: Store, password: &str, secrets: &dyn DeviceSecrets) -> Result<UnlockedVault, VaultError> {
     if vault_account(&store).is_none() {
@@ -350,7 +357,7 @@ pub fn open_to_read(store: Store, password: &str, secrets: &dyn DeviceSecrets) -
 }
 
 fn new_key_not_kept(why: &str) -> String {
-    format!("The Secret Key was changed on another device, but the new one couldn't be saved to the keychain ({why}). This device keeps the old one for now.")
+    format!("Your new Secret Key couldn't be saved to the keychain ({why}). This device keeps the old one for now.")
 }
 
 /// [`UnlockedVault::adopt_pending`]: a new Secret Key is in the keychain, next to the old one, before the vault needs
@@ -360,17 +367,57 @@ fn adopt(store: &Store, vault: &mut UnlockedVault, password: &str, secrets: &dyn
     vault.adopt_pending(password, |key| secrets.add_secret_key(&label, key))
 }
 
-/// Takes over a change of the credentials made elsewhere, on a handle of its own of the open vault.
-pub fn adopt_change(store: Store, key: &[u8; KEY_LEN], password: &str, secrets: &dyn DeviceSecrets) -> Result<(), String> {
-    let failed = |e: VaultError| format!("Could not take over the change: {e}");
+/// The change of the credentials that waits for the open vault was sent from this device, whose server's answer or
+/// keychain failed: nobody else made it.
+pub fn changed_here(store: &Store, vault: &UnlockedVault) -> bool {
+    sent_key(store, vault).is_some()
+}
+
+/// A Secret Key sent from this device that the server has by now, while the vault here still opens with the earlier one.
+fn sent_key(store: &Store, vault: &UnlockedVault) -> Option<AccountSecret> {
+    let id = sk_id_of(store.pending_vault().ok().flatten())?;
+    vault.accounts_sent().ok()?.into_iter().find(|sent| sent.sk_id == id)
+}
+
+/// Why a change of the credentials was not taken over.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdoptError {
+    /// The keychain does not take the new Secret Key: only a user who can type it gets on.
+    TypeKey(String),
+    Failed(String),
+}
+
+pub(crate) fn type_new_key(why: &str) -> String {
+    format!("The keychain doesn't take your new Secret Key ({why}). Enter it to go on; this device then asks for it at every unlock.")
+}
+
+/// Takes over a change of the credentials, made elsewhere or cut off here, on a handle of its own of the open vault.
+/// With the new Secret Key `typed`, also when the keychain does not take it: the user can then enter it at each unlock.
+pub fn adopt_change(store: Store, key: &[u8; KEY_LEN], password: &str, typed: Option<&SecretKey>, secrets: &dyn DeviceSecrets) -> Result<(), AdoptError> {
+    let failed = |e: VaultError| AdoptError::Failed(format!("Could not take over the change: {e}"));
+    let wrong_password = || AdoptError::Failed("That isn't the new master password.".to_owned());
+    if let Some(typed) = typed {
+        if sk_id_of(store.pending_vault().ok().flatten()).as_deref() != Some(typed.id()) {
+            return Err(AdoptError::Failed("That isn't the new Secret Key.".to_owned()));
+        }
+        let vault = Vault::unlock_with_secret_key(store.clone(), password, typed).map_err(|e| match e {
+            VaultError::WrongPassword => wrong_password(),
+            e => failed(e),
+        })?;
+        has_written_down(&vault, typed);
+        if let Some(account) = vault_account(&store) {
+            let _ = secrets.add_secret_key(&account.label, typed);
+        }
+        return Ok(());
+    }
     let mut vault = Vault::unlock_with_key(store.clone(), key).map_err(failed)?;
     match adopt(&store, &mut vault, password, secrets).map_err(failed)? {
         AdoptOutcome::Adopted { .. } => Ok(()),
-        AdoptOutcome::NeedsNewPassword => Err("That isn't the new master password.".to_owned()),
-        AdoptOutcome::KeyNotSaved(why) => Err(new_key_not_kept(&why)),
+        AdoptOutcome::NeedsNewPassword => Err(wrong_password()),
+        AdoptOutcome::KeyNotSaved(why) => Err(AdoptError::TypeKey(type_new_key(&why))),
         // Taken over by an unlock in the meantime, or its key is still on the way.
         AdoptOutcome::NothingPending if store.pending_vault().ok().flatten().is_none() => Ok(()),
-        AdoptOutcome::NothingPending => Err("The change hasn't fully arrived yet. Sync, then try again.".to_owned()),
+        AdoptOutcome::NothingPending => Err(AdoptError::Failed("The change hasn't fully arrived yet. Sync, then try again.".to_owned())),
     }
 }
 
@@ -628,10 +675,19 @@ pub fn kit_of(store: &Store, vault: &UnlockedVault, secrets: &dyn DeviceSecrets)
     Some((server_url(vault, &account), account.login, key))
 }
 
-/// What [`kit_of`] tells, once `password` has opened the vault in `store` again, whose key is `key`. A Secret Key
-/// changed on another device that this one has not taken over yet is the one a new device needs, so it goes before the
-/// one that still opens the vault here. An error never holds a key. Runs Argon2, sends nothing.
-pub fn reveal_secret_key(store: &Store, key: &[u8; KEY_LEN], password: &str, secrets: &dyn DeviceSecrets) -> Result<(String, String, SecretKey), String> {
+/// What the master password shows of an account.
+pub struct Revealed {
+    pub server: String,
+    pub login: String,
+    pub key: SecretKey,
+    /// Another key was sent from here and nothing tells whether the server took it: `key` may no longer sign in.
+    pub unsure: bool,
+}
+
+/// What [`kit_of`] tells, once `password` has opened the vault in `store` again, whose key is `key`. A Secret Key that
+/// was changed but not taken over by this device yet is the one a new device needs, so it goes before the one that still
+/// opens the vault here. An error never holds a key. Runs Argon2, sends nothing.
+pub fn reveal_secret_key(store: &Store, key: &[u8; KEY_LEN], password: &str, secrets: &dyn DeviceSecrets) -> Result<Revealed, String> {
     let failed = |e: VaultError| format!("Could not check the password: {e}");
     let vault = Vault::unlock_with_key(store.clone(), key).map_err(failed)?;
     let row = store.vault_row().map_err(|e| failed(e.into()))?.ok_or_else(|| failed(VaultError::NoVault))?;
@@ -642,9 +698,11 @@ pub fn reveal_secret_key(store: &Store, key: &[u8; KEY_LEN], password: &str, sec
         Err(VaultError::WrongPassword) => return Err(WRONG_PASSWORD.to_owned()),
         Err(e) => return Err(failed(e)),
     }
-    let later = account_item(&vault).filter(|item| item.vault_updated_at > row.updated_at);
+    let later = sent_key(store, &vault).or_else(|| account_item(&vault).filter(|item| item.vault_updated_at > row.updated_at));
     let later = later.and_then(|item| SecretKey::parse(&item.secret_key).ok());
-    Ok((server, login, later.unwrap_or(in_force)))
+    // One that cannot be read counts as sent.
+    let unsure = later.is_none() && !matches!(vault.pending_account(), Ok(None));
+    Ok(Revealed { server, login, key: later.unwrap_or(in_force), unsure })
 }
 
 /// Finishes the account setup of the open vault, on a handle of its own. With a `code`, the setup is sent again under
@@ -700,16 +758,27 @@ pub async fn sign_in_again(
     let account = vault_account(&store).ok_or(VaultError::NoVault)?;
     let vault = Vault::unlock_with_key(store.clone(), &key)?;
     let was_typed = typed.is_some();
-    let secret_key = typed.or_else(|| stored_key(&store, secrets).key).ok_or(VaultError::SecretKeyRequired)?;
+    let mut secret_key = typed.or_else(|| stored_key(&store, secrets).key).ok_or(VaultError::SecretKeyRequired)?;
     let device = this_device(store.meta(META_DEVICE_ID).ok().flatten());
-    let session = core_account::login(&server_url(&vault, &account), &account.login, password, &secret_key, totp, &device, &vault).await?;
+    let server = server_url(&vault, &account);
+    let mut signed_in = core_account::login(&server, &account.login, password, &secret_key, totp, &device, &vault).await;
+    if !was_typed {
+        // The server may have a key this device sent, although it could not take it over itself.
+        for sent in vault.accounts_sent().unwrap_or_default() {
+            if !matches!(signed_in, Err(AccountError::WrongSecretKey)) {
+                break;
+            }
+            let Ok(key) = SecretKey::parse(&sent.secret_key) else { continue };
+            secret_key = key;
+            signed_in = core_account::login(&server, &account.login, password, &secret_key, totp, &device, &vault).await;
+        }
+    }
+    let session = signed_in?;
     let mut warning = None;
     if was_typed {
         // Next to the ones kept: a key changed elsewhere is not the one the vault here needs yet.
         warning = secrets.add_secret_key(&account.label, &secret_key).is_err().then(|| KEY_NOT_KEPT.to_owned());
-        if sk_id_of(store.vault_row().ok().flatten()).as_deref() == Some(secret_key.id()) {
-            let _ = vault.set_kit_saved(true);
-        }
+        has_written_down(&vault, &secret_key);
     }
     Ok((account.label.clone(), session.clone(), warning.or(keep_session(&account.label, &session, secrets))))
 }
@@ -809,21 +878,42 @@ fn account_handle(store: &Store, key: &[u8; KEY_LEN], held: &HeldSession, secret
     Ok(AccountHandle { vault, session, server, login, secret_key })
 }
 
+/// The Emergency Kit of a Secret Key the server just took.
+#[derive(Clone)]
+pub struct NewKit {
+    pub server: String,
+    pub login: String,
+    pub key: SecretKey,
+    /// Why this device could not keep the key: it stays with the earlier one until that works, or until the user types it.
+    pub not_kept: Option<String>,
+}
+
 /// Changes the credentials of the open vault on its server and here, on a handle of its own: the change is stored also
-/// when the vault is locked meanwhile. Returns the server, the login and the new Secret Key when that changed.
+/// when the vault is locked meanwhile. Returns the kit of the new Secret Key when that changed.
+/// [`AccountError::KeyNotSaved`]: the keychain takes nothing, so nothing was sent.
 pub async fn change_credentials(
     store: Store,
     key: Zeroizing<[u8; KEY_LEN]>,
     held: HeldSession,
     change: Change,
     secrets: &dyn DeviceSecrets,
-) -> Result<Option<(String, String, SecretKey)>, AccountError> {
+) -> Result<Option<NewKit>, AccountError> {
     let label = vault_account(&store).ok_or(AccountError::AttachPending)?.label;
     let mut open = account_handle(&store, &key, &held, secrets)?;
-    let new_key = if change.new_password.is_none() { Some(SecretKey::generate()?) } else { None };
+    let new_key = if change.new_password.is_none() {
+        // Tried before the server is asked: with a key that cannot be kept, this device would stay behind the others.
+        secrets.add_secret_key(&label, &open.secret_key).map_err(AccountError::KeyNotSaved)?;
+        Some(SecretKey::generate()?)
+    } else {
+        None
+    };
     let new_password = change.new_password.as_ref().unwrap_or(&change.password);
     // The earlier keys stay: a copy of the vault from before the change opens with nothing else.
-    let keep = |key: &SecretKey| secrets.add_secret_key(&label, key);
+    let mut taken = None;
+    let keep = |key: &SecretKey| {
+        taken = Some(key.clone());
+        secrets.add_secret_key(&label, key)
+    };
     let changed = core_account::change_credentials(
         &open.session,
         &store,
@@ -835,25 +925,38 @@ pub async fn change_credentials(
         change.sign_out_others,
         keep,
     )
-    .await?;
-    Ok(changed.map(|key| (open.server, open.login, key)))
+    .await;
+    let (key, not_kept) = match changed {
+        Ok(key) => (key, None),
+        // The server has it, so the user has to get it.
+        Err(AccountError::KeyNotSaved(why)) => (taken, Some(why)),
+        Err(e) => return Err(e),
+    };
+    Ok(key.map(|key| NewKit { server: open.server, login: open.login, key, not_kept }))
 }
 
 /// Why a change of the credentials did not go through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangeFailure {
     pub text: String,
+    /// `text` as short as a toast has to be, for when the dialog is gone.
+    pub brief: String,
     /// The server may have taken it, or did: nothing may offer to send it again, and no Secret Key is shown for it.
     pub unsure: bool,
 }
 
 /// What a change that did not go through says; `new_key`: of the Secret Key.
 pub fn change_failure(e: &SignInError, new_key: bool) -> ChangeFailure {
-    let sure = |text: String| ChangeFailure { text, unsure: false };
+    let sure = |text: String| ChangeFailure { brief: text.clone(), text, unsure: false };
     let unconfirmed = || {
-        let rest = if new_key { "your new Secret Key is kept in your vault until then." } else { "keep both passwords until then." };
+        let (rest, keep) = if new_key {
+            ("your new Secret Key is kept in your vault until then.", "your old Emergency Kit")
+        } else {
+            ("keep both passwords until then.", "both passwords")
+        };
         ChangeFailure {
             text: format!("Couldn't confirm the change with your server. If it went through, Altor Shell finishes it the next time you unlock this device — {rest}"),
+            brief: format!("Change not confirmed. Keep {keep} until you unlock again."),
             unsure: true,
         }
     };
@@ -861,10 +964,7 @@ pub fn change_failure(e: &SignInError, new_key: bool) -> ChangeFailure {
         // The work stopped, perhaps after the request had left.
         SignInError::Failed(_) | SignInError::Refused(AccountError::Unconfirmed) => unconfirmed(),
         SignInError::Refused(e) => match e {
-            AccountError::KeyNotSaved(why) => ChangeFailure {
-                text: format!("Your server took the new Secret Key, but it couldn't be saved to the keychain ({why}). It is kept in your vault, and Altor Shell finishes the change the next time you unlock this device."),
-                unsure: true,
-            },
+            AccountError::KeyNotSaved(why) => sure(format!("This device's keychain can't save a new Secret Key ({why}). Nothing was changed.")),
             AccountError::Vault(VaultError::EmptyPassword) => sure("The new password can't be only spaces.".to_owned()),
             AccountError::VaultMismatch => sure("Your server holds a different vault for this account. Nothing was changed.".to_owned()),
             AccountError::AttachPending => sure("This vault isn't connected to its account yet. Finish connecting first.".to_owned()),
@@ -1210,9 +1310,9 @@ pub(crate) mod tests {
         drop(vault2);
         let mut vault2 = unlock(&store2, PW, None, &secrets2).unwrap().vault;
         assert!(queued_change(&store2, &vault2).is_some_and(|q| !q.new_key));
-        assert!(adopt_change(store2.clone(), &vault_key, PW, &secrets2).is_err(), "the old password is not the new one");
+        assert!(adopt_change(store2.clone(), &vault_key, PW, None, &secrets2).is_err(), "the old password is not the new one");
         assert!(queued_change(&store2, &vault2).is_some());
-        adopt_change(store2.clone(), &vault_key, NEW_PW, &secrets2).unwrap();
+        adopt_change(store2.clone(), &vault_key, NEW_PW, None, &secrets2).unwrap();
         assert_eq!(queued_change(&store2, &vault2), None);
         assert!(matches!(unlock(&store2, PW, None, &secrets2), Err(VaultError::WrongPassword)));
 
@@ -1255,7 +1355,7 @@ pub(crate) mod tests {
         assert_eq!(kept(&secrets, &label), [old.id()]);
 
         let changed = change_credentials(store.clone(), vault.export_key(), None, change(PW, None, true), &secrets).await.unwrap();
-        let (_, _, new) = changed.unwrap();
+        let new = changed.unwrap().key;
         assert_ne!(new.id(), old.id());
         assert_eq!(kept(&secrets, &label), [new.id(), old.id()]);
         sync(&store, &mut vault, &secrets).await.expect("this device's session goes on");
@@ -1287,7 +1387,13 @@ pub(crate) mod tests {
             assert!(failure.unsure, "{failure:?}");
             assert_eq!(kept(&secrets, &label), [old.id()], "a key nothing confirmed is not kept as this vault's");
 
+            let before = reveal_secret_key(&store, &vault.export_key(), PW, &secrets).unwrap();
+            assert_eq!((before.key.id(), before.unsure), (old.id(), new_password.is_none()), "the old key is not told as final");
             sync(&store, &mut vault, &secrets).await.unwrap();
+            let Revealed { key: shown, unsure, .. } = reveal_secret_key(&store, &vault.export_key(), PW, &secrets).unwrap();
+            assert!(!unsure);
+            assert_eq!(shown.id() == old.id(), new_password.is_some(), "the key the server has by now");
+            assert_eq!(vault.kit_saved().unwrap(), new_password.is_some(), "the kit saved before holds the old key");
             drop(vault);
             let password = new_password.unwrap_or(PW);
             let vault = unlock(&store, password, None, &secrets).unwrap().vault;
@@ -1306,7 +1412,7 @@ pub(crate) mod tests {
         let (store, vault, _, key) = first_device(&dir, &server.invite("alice"), &secrets).await;
 
         // The vault holds its key itself, so a keychain that lost it does not matter.
-        let (url, login, shown) = reveal_secret_key(&store, &vault.export_key(), PW, &Broken).unwrap();
+        let Revealed { server: url, login, key: shown, .. } = reveal_secret_key(&store, &vault.export_key(), PW, &Broken).unwrap();
         assert_eq!((url.as_str(), login.as_str(), shown.display()), (server.url.as_str(), "alice", key.display()));
         for wrong in [NEW_PW, ""] {
             let why = reveal_secret_key(&store, &vault.export_key(), wrong, &secrets).err().unwrap();
@@ -1330,7 +1436,7 @@ pub(crate) mod tests {
         sync(&store2, &mut vault2, &secrets2).await.unwrap();
 
         assert_eq!(sk_id_of(store2.vault_row().unwrap()).as_deref(), Some(old.id()));
-        let (_, _, shown) = reveal_secret_key(&store2, &vault2.export_key(), PW, &secrets2).unwrap();
+        let shown = reveal_secret_key(&store2, &vault2.export_key(), PW, &secrets2).unwrap().key;
         assert_eq!(shown.display(), new.display());
     }
 
