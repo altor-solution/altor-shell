@@ -21,6 +21,8 @@ export global Prefs {
     in-out property <string> font-family: "JetBrains Mono (bundled)";
     in-out property <int> font-size: 13;
     in-out property <int> sftp-parallel: 3;
+    // Index into the scrollback choices (1,000 / 5,000 / 10,000 / 50,000 lines).
+    in-out property <int> scrollback-choice: 2;
     in-out property <string> terminal-theme;
     in property <[ThemeChip]> themes;
     // The colours of `terminal-theme`, which the preview draws in.
@@ -38,6 +40,7 @@ export global Prefs {
     callback font-open();
     callback font-size-picked(int);
     callback sftp-parallel-picked(int);
+    callback scrollback-picked(int);
     callback terminal-theme-picked(string);
     callback toggle-picked(string, bool);
     // Security: open the change-password dialog.
@@ -1063,6 +1066,16 @@ export component SettingsPage inherits Rectangle {
                         tip: "macOS only";
                         enabled: false;
                         on: false;
+                    }
+                    SetRow {
+                        rule: true;
+                        label: "Scrollback lines";
+                        tip: "History each terminal keeps; older lines are dropped";
+                        Seg {
+                            items: ["1,000", "5,000", "10,000", "50,000"];
+                            current <=> Prefs.scrollback-choice;
+                            selected(i) => { Prefs.scrollback-picked(i); }
+                        }
                     }
                 }
                 Rectangle { height: 26px; }

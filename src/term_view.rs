@@ -288,6 +288,8 @@ pub struct TermView {
     fonts: Rc<Fonts>,
     font: MonoFont,
     look: Look,
+    /// Lines of history the terminal keeps, applied when it starts or is attached.
+    scrollback: usize,
     scale: f32,
     /// Logical size of the surface.
     size: (f32, f32),
@@ -332,6 +334,7 @@ impl TermView {
             fonts,
             font,
             look,
+            scrollback: altor_shell_core::term::SCROLLBACK_DEFAULT,
             scale: 1.0,
             size: (0.0, 0.0),
             term: None,
@@ -445,13 +448,25 @@ impl TermView {
         (self.image_dirty && self.last_push.elapsed() >= Duration::from_millis(15)).then(|| self.image())
     }
 
+    /// Keeps at most `lines` of history; lowering it drops the oldest at once, and the scrollbar follows.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        self.scrollback = lines;
+        if let Some(term) = self.term.as_mut() {
+            term.set_scrollback(lines);
+            self.refresh();
+        }
+    }
+
     /// Opens the user's shell once the surface has a size.
     pub fn ensure_started(&mut self) {
         if self.term.is_some() || self.error.is_some() || self.size.0 < 10.0 {
             return;
         }
         match Terminal::spawn_local(self.cols as u16, self.rows as u16) {
-            Ok(t) => self.term = Some(t),
+            Ok(mut t) => {
+                t.set_scrollback(self.scrollback);
+                self.term = Some(t);
+            }
             Err(e) => self.error = Some(e.to_string()),
         }
         self.force = true;
@@ -460,6 +475,7 @@ impl TermView {
     /// Shows `term` (a remote shell) instead of starting a local one, fitted to the cells the surface holds now.
     pub fn attach(&mut self, mut term: Terminal) {
         term.resize(self.cols as u16, self.rows as u16);
+        term.set_scrollback(self.scrollback);
         self.term = Some(term);
         self.error = None;
         self.refresh();

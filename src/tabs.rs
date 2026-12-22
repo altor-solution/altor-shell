@@ -266,6 +266,8 @@ pub struct Tabs {
     fonts: Rc<Fonts>,
     /// Text size and colours every terminal opened here, and every one already open, shows.
     look: Look,
+    /// Lines of history each terminal keeps.
+    scrollback: usize,
     list: Vec<Tab>,
     views: HashMap<TabId, TermView>,
     active: Active,
@@ -312,6 +314,7 @@ impl Tabs {
         Tabs {
             fonts,
             look: Look::default(),
+            scrollback: altor_shell_core::term::SCROLLBACK_DEFAULT,
             list: Vec::new(),
             views: HashMap::new(),
             active: Active::Vault,
@@ -812,6 +815,14 @@ impl Tabs {
         }
     }
 
+    /// Sets how many lines of history every open terminal keeps, and the ones opened later.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        self.scrollback = lines;
+        for view in self.views.values_mut() {
+            view.set_scrollback(lines);
+        }
+    }
+
     /// Opens a tab on the user's shell and shows it. The shell starts on the next pump once the surface has a size.
     pub fn new_local(&mut self) -> TabId {
         let view = TermView::new(self.fonts.clone());
@@ -889,6 +900,7 @@ impl Tabs {
         let id = self.next_id;
         self.next_id += 1;
         view.set_look(self.look);
+        view.set_scrollback(self.scrollback);
         if let Some((w, h, scale)) = self.size {
             view.resize(w, h, scale);
         }

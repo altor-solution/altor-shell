@@ -16,6 +16,9 @@ pub const DEFAULT_TERMINAL_THEME: &str = "Altor Dark";
 pub const SFTP_PARALLEL_MIN: usize = 1;
 pub const SFTP_PARALLEL_MAX: usize = 8;
 pub const SFTP_PARALLEL_DEFAULT: usize = 3;
+/// Lines of history a terminal keeps, as offered in Settings; older lines are dropped.
+pub const SCROLLBACK_CHOICES: [usize; 4] = [1_000, 5_000, 10_000, 50_000];
+pub const SCROLLBACK_DEFAULT: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -63,6 +66,8 @@ pub struct Settings {
     pub sidebar_visible: bool,
     /// Files copied at once per connection in the Files view.
     pub sftp_parallel_transfers: usize,
+    /// Lines of history each terminal keeps above its screen; one of `SCROLLBACK_CHOICES`.
+    pub scrollback_lines: usize,
     /// Sync server; `None` keeps the vault local-only.
     #[serde(default)]
     pub sync: Option<SyncConfig>,
@@ -82,6 +87,7 @@ impl Default for Settings {
             autoreconnect: false,
             sidebar_visible: true,
             sftp_parallel_transfers: SFTP_PARALLEL_DEFAULT,
+            scrollback_lines: SCROLLBACK_DEFAULT,
             sync: None,
         }
     }
@@ -96,6 +102,11 @@ impl Settings {
     /// Parallel transfers held to the supported range.
     pub fn clamped_parallel_transfers(&self) -> usize {
         self.sftp_parallel_transfers.clamp(SFTP_PARALLEL_MIN, SFTP_PARALLEL_MAX)
+    }
+
+    /// Scrollback as one of the offered choices: the largest not above the stored value, the smallest below them all.
+    pub fn clamped_scrollback(&self) -> usize {
+        SCROLLBACK_CHOICES.iter().rev().copied().find(|&c| c <= self.scrollback_lines).unwrap_or(SCROLLBACK_CHOICES[0])
     }
 }
 
@@ -126,6 +137,7 @@ pub fn load(path: &Path) -> Settings {
         Ok(mut settings) => {
             settings.font_size = settings.clamped_font_size();
             settings.sftp_parallel_transfers = settings.clamped_parallel_transfers();
+            settings.scrollback_lines = settings.clamped_scrollback();
             settings
         }
         Err(_) => {
@@ -159,6 +171,7 @@ pub fn load_from_vault(vault: &UnlockedVault) -> Option<Settings> {
             let mut settings = s.clone();
             settings.font_size = settings.clamped_font_size();
             settings.sftp_parallel_transfers = settings.clamped_parallel_transfers();
+            settings.scrollback_lines = settings.clamped_scrollback();
             Some(settings)
         }
         _ => None,
@@ -237,6 +250,7 @@ mod tests {
             autoreconnect: true,
             sidebar_visible: false,
             sftp_parallel_transfers: 5,
+            scrollback_lines: 50_000,
             sync: None,
         };
         save(&path, &s).unwrap();
@@ -275,6 +289,16 @@ mod tests {
     fn an_old_settings_file_gets_three_parallel_transfers() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load(&file(&dir, r#"{"font_size": 14}"#)).sftp_parallel_transfers, 3);
+    }
+
+    #[test]
+    fn scrollback_is_ten_thousand_lines_unless_chosen_and_always_one_of_the_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(&file(&dir, r#"{"font_size": 14}"#)).scrollback_lines, 10_000, "a file from before the setting existed");
+        assert_eq!(load(&file(&dir, r#"{"scrollback_lines": 50000}"#)).scrollback_lines, 50_000);
+        assert_eq!(load(&file(&dir, r#"{"scrollback_lines": 7000}"#)).scrollback_lines, 5_000, "a hand-edited value rounds down");
+        assert_eq!(load(&file(&dir, r#"{"scrollback_lines": 0}"#)).scrollback_lines, 1_000);
+        assert_eq!(load(&file(&dir, r#"{"scrollback_lines": 9999999}"#)).scrollback_lines, 50_000, "never more than the largest");
     }
 
     #[test]

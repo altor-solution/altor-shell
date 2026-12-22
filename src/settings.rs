@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use altor_shell_core::settings::{self, AppTheme, FONT_SIZE_MAX, FONT_SIZE_MIN, SFTP_PARALLEL_MAX, SFTP_PARALLEL_MIN, Settings};
+use altor_shell_core::settings::{self, AppTheme, FONT_SIZE_MAX, FONT_SIZE_MIN, SCROLLBACK_CHOICES, SFTP_PARALLEL_MAX, SFTP_PARALLEL_MIN, Settings};
 use altor_shell_core::sync::{self, SyncClient, SyncConfig, SyncError};
 use altor_shell_core::theme::{TerminalTheme, ThemeMode, TERMINAL_THEMES, font, terminal_theme};
 use slint::{Color, ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
@@ -120,6 +120,7 @@ fn show(ui: &App, s: &Settings) {
     p.set_font_family(font_label(s.font_family.as_deref()).into());
     p.set_font_size(s.clamped_font_size().round() as i32);
     p.set_sftp_parallel(s.clamped_parallel_transfers() as i32);
+    p.set_scrollback_choice(SCROLLBACK_CHOICES.iter().position(|&c| c == s.clamped_scrollback()).unwrap_or(0) as i32);
     p.set_terminal_theme(terminal_theme(&s.terminal_theme).name.into());
     p.set_scheme(scheme_chip(terminal_theme(&s.terminal_theme)));
     p.set_select_to_copy(s.select_to_copy);
@@ -344,6 +345,16 @@ pub fn install(ui: &App, shared: &Shared, store: Store) -> Timer {
             store.update(|s| s.sftp_parallel_transfers = n);
             if let Ok(mut ssh) = shared.ssh.try_borrow_mut() {
                 ssh.set_parallel_transfers(n);
+            }
+        }
+    });
+    p.on_scrollback_picked({
+        let (store, shared) = (store.clone(), shared.clone());
+        move |i| {
+            let Some(&lines) = usize::try_from(i).ok().and_then(|i| SCROLLBACK_CHOICES.get(i)) else { return };
+            store.update(|s| s.scrollback_lines = lines);
+            if let Ok(mut tabs) = shared.tabs.try_borrow_mut() {
+                tabs.set_scrollback(lines);
             }
         }
     });
@@ -590,10 +601,11 @@ pub fn unlocked(ui: &App, shared: &Shared, store: &Store) -> Settings {
     s
 }
 
-/// Hands every terminal the font size and colours `s` asks for.
+/// Hands every terminal the font size, colours and scrollback `s` asks for.
 fn apply_look(shared: &Shared, s: &Settings) {
     if let Ok(mut tabs) = shared.tabs.try_borrow_mut() {
         tabs.set_look(Look::new(s.clamped_font_size(), terminal_theme(&s.terminal_theme)));
+        tabs.set_scrollback(s.clamped_scrollback());
     }
 }
 

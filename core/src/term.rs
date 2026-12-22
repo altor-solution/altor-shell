@@ -186,6 +186,15 @@ const PUMP_TIME: Duration = Duration::from_millis(8);
 /// Chunks are parsed in slices of this size so the budgets above are checked often enough.
 const PUMP_SLICE: usize = 16 * 1024;
 
+/// Lines of scrollback a terminal keeps until `set_scrollback` says otherwise: the engine's own default.
+pub const SCROLLBACK_DEFAULT: usize = 10_000;
+
+/// The engine's settings with `scrollback` lines of history. OSC 52 is refused by the engine itself, not merely left
+/// unanswered by the listener: letting a remote program read or set the local clipboard is a known attack vector.
+fn engine_config(scrollback: usize) -> Config {
+    Config { osc52: Osc52::Disabled, scrolling_history: scrollback, ..Config::default() }
+}
+
 /// Puts back every mode a dead session may have left set: the alternate screen (the primary screen and its
 /// scrollback come back), mouse and focus reporting, bracketed paste, application cursor keys and keypad, origin and
 /// insert modes, line wrap, alternate scroll, the scroll region (the cursor is saved around it because resetting the
@@ -203,6 +212,8 @@ pub struct Terminal {
     pending_at: usize,
     /// Time budget of one `pump`; a field only so a test can exhaust it up front.
     pump_time: Duration,
+    /// Lines of history the engine keeps.
+    scrollback: usize,
     exit: Option<Option<i32>>,
     lost: Option<String>,
     colors: TermColors,
@@ -221,10 +232,7 @@ impl Terminal {
     /// A terminal over any transport; `rx` carries what the transport's reader side receives.
     pub fn with_transport(transport: Box<dyn Transport>, rx: Receiver<PtyEvent>, cols: u16, rows: u16) -> Terminal {
         let replies = Replies::default();
-        // OSC 52 is refused by the engine itself, not merely left unanswered by the listener: letting a remote program
-        // read or set the local clipboard is a known attack vector.
-        let config = Config { osc52: Osc52::Disabled, ..Config::default() };
-        let term = Term::new(config, &Size::new(cols, rows), replies.clone());
+        let term = Term::new(engine_config(SCROLLBACK_DEFAULT), &Size::new(cols, rows), replies.clone());
         Terminal {
             term,
             parser: Processor::new(),
@@ -234,6 +242,7 @@ impl Terminal {
             pending: Vec::new(),
             pending_at: 0,
             pump_time: PUMP_TIME,
+            scrollback: SCROLLBACK_DEFAULT,
             exit: None,
             lost: None,
             colors: TermColors::default(),
@@ -368,6 +377,14 @@ impl Terminal {
     /// Scrolls the view `lines` up into the scrollback (negative: back down); `0` jumps to the live screen.
     pub fn scroll_display(&mut self, lines: i32) {
         self.term.scroll_display(if lines == 0 { Scroll::Bottom } else { Scroll::Delta(lines) });
+    }
+
+    /// Keeps at most `lines` above the live screen; lowering it drops the oldest lines at once.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        if self.scrollback != lines {
+            self.term.set_options(engine_config(lines));
+            self.scrollback = lines;
+        }
     }
 
     /// Lines kept above the live screen.
@@ -778,6 +795,25 @@ mod tests {
         let (tx, rx) = channel();
         let wire = Wire::default();
         (Terminal::with_transport(Box::new(wire.clone()), rx, cols, rows), wire, tx)
+    }
+
+    #[test]
+    fn scrollback_keeps_only_the_chosen_number_of_lines_and_a_lower_limit_drops_the_oldest() {
+        let (mut t, _wire, tx) = wired(40, 5);
+        let print = |from: usize, to: usize| (from..to).map(|i| format!("line-{i}\r\n")).collect::<String>().into_bytes();
+        tx.send(PtyEvent::Data(print(0, 300))).unwrap();
+        while t.pump() {}
+        assert!(t.history_size() > 250, "the default keeps everything printed so far");
+
+        t.set_scrollback(100);
+        assert_eq!(t.history_size(), 100, "lowering the limit drops the oldest lines at once");
+        t.scroll_display(t.history_size() as i32);
+        let top = t.snapshot().text();
+        assert!(top.contains("line-196") && !top.contains("line-195"), "the oldest 196 lines are gone:\n{top}");
+
+        tx.send(PtyEvent::Data(print(300, 600))).unwrap();
+        while t.pump() {}
+        assert_eq!(t.history_size(), 100, "new output never grows the history past the limit");
     }
 
     #[test]

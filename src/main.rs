@@ -264,6 +264,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut tabs = shared.tabs.borrow_mut();
                 *tabs = Tabs::new(text_raster::Fonts::load(s.font_family.as_deref()), apple);
                 tabs.set_look(Look::new(s.clamped_font_size(), terminal_theme(&s.terminal_theme)));
+                tabs.set_scrollback(s.clamped_scrollback());
                 if let Some((w, h, scale)) = shared.surface.get() {
                     tabs.resize(w, h, scale);
                 }
