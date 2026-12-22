@@ -36,7 +36,7 @@ export global HostsBridge {
     callback filter-edited(string);
     // The sort button's menu, opened with (x, y) as its top-right corner.
     callback sort-menu(length, length);
-    // Opens the host in the editor drawer (a click on its row, or its edit button).
+    // Opens the host in the editor drawer (a click on its row).
     callback select-host(string);
     // A dragged host row released: the host's id, then the id of the group-column row or list heading it was over
     // ("" for nothing).
@@ -726,7 +726,7 @@ component HostGroupHeading inherits Rectangle {
 }
 
 // One host row: grip, avatar with its status dot, name with its system, the SSH target, how it signs in, and at the
-// right when it was last used (or that it is connected), which hover swaps for Connect / Open, edit and the ⋯ menu.
+// right when it was last used (or that it is connected), which hover swaps for Connect / Open and the ⋯ menu.
 // A click opens the host in the drawer, a double click connects, and a press moved past a few pixels drags the host
 // onto a group (see HostsPage).
 component HostListItem inherits Rectangle {
@@ -980,16 +980,6 @@ component HostListItem inherits Rectangle {
                             VerticalLayout {
                                 alignment: center;
                                 IconButton {
-                                    icon: Icons.edit;
-                                    icon-size: 14px;
-                                    accessible-role: button;
-                                    accessible-label: "Edit";
-                                    clicked => { HostsBridge.select-host(root.item.id); }
-                                }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                IconButton {
                                     icon: Icons.more;
                                     icon-size: 16px;
                                     accessible-role: button;
@@ -1196,6 +1186,17 @@ export component HostsPage inherits Rectangle {
             min-width: 0px;
             fl := Flickable {
                 content-height: body.preferred-height;
+                // A click on the list's empty space (rows, buttons and fields above take their own) closes the drawer,
+                // unless it holds unsaved changes, which a stray click must not throw away.
+                TouchArea {
+                    width: fl.width;
+                    height: max(fl.height, body.preferred-height);
+                    clicked => {
+                        if HostsBridge.ed-open && !HostsBridge.ed-dirty {
+                            HostsBridge.ed-close();
+                        }
+                    }
+                }
                 body := VerticalLayout {
                     width: fl.width;
                     padding-top: 28px;
