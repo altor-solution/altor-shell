@@ -680,11 +680,6 @@ component HostGroupHeading inherits Rectangle {
     out property <length> pill-x: pill.absolute-position.x;
     out property <length> pill-y: pill.absolute-position.y;
     property <float> enter;
-    animate enter {
-        duration: HostsBridge.list-rise ? Theme.d-rise : 0ms;
-        delay: HostsBridge.list-rise ? Theme.d-host-heading-lead + root.item.index * Theme.d-host-step : 0ms;
-        easing: Ease.out;
-    }
     init => { root.enter = 1; }
     height: (root.first ? 0px : 16px) + pill.height + 4px;
     pill := Rectangle {
@@ -777,11 +772,6 @@ component HostListItem inherits Rectangle {
     animate grip-opacity { duration: Theme.d-row; easing: Ease.css; }
     // Rise into place when the row comes in.
     property <float> enter;
-    animate enter {
-        duration: HostsBridge.list-rise ? Theme.d-rise : 0ms;
-        delay: HostsBridge.list-rise ? Theme.d-host-lead + root.item.index * Theme.d-host-step : 0ms;
-        easing: Ease.out;
-    }
     // Fold away while the host is deleted.
     property <float> leave: root.item.leaving ? 1 : 0;
     animate leave { duration: Theme.d-row-out; easing: Ease.out; }

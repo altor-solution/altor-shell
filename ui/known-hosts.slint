@@ -58,7 +58,6 @@ component KnownListItem inherits Rectangle {
         triggered => { root.up = true; }
     }
     property <float> enter: root.up ? 1.0 : 0.0;
-    animate enter { duration: root.rise ? Theme.d-rise : 0ms; easing: Ease.out; delay: root.rise ? Theme.d-known-lead + Theme.d-known-step * root.stagger : 0ms; }
     property <float> leave: root.leaving ? 1.0 : 0.0;
     animate leave { duration: Theme.d-row-out; easing: Ease.out; }
     property <bool> hovered: ta.has-hover;
@@ -189,11 +188,8 @@ export component KnownHostsPage inherits Rectangle {
     }
     // The header, the filter and the table rise in one after the other.
     property <float> head-in: root.up ? 1.0 : 0.0;
-    animate head-in { duration: Theme.d-rise; easing: Ease.out; }
     property <float> bar-in: root.up ? 1.0 : 0.0;
-    animate bar-in { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-known-search; }
     property <float> table-in: root.up ? 1.0 : 0.0;
-    animate table-in { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-known-table; }
     fl := Flickable {
         content-height: body.preferred-height;
         body := VerticalLayout {

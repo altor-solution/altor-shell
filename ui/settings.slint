@@ -332,7 +332,6 @@ export component SetSection inherits Rectangle {
     in property <string> hint;
     in property <int> step: 1;
     property <float> enter;
-    animate enter { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-rise-step * root.step; }
     init => { root.enter = 1; }
     height: col.preferred-height;
     opacity: root.enter;
@@ -518,7 +517,6 @@ component SetHead inherits Rectangle {
     in property <string> title;
     in property <string> sub;
     property <float> enter;
-    animate enter { duration: Theme.d-rise; easing: Ease.out; }
     init => { root.enter = 1; }
     property <length> head: root.sub != "" ? 49px : 28px;
     height: root.head + 22px;

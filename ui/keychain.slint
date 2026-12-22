@@ -118,7 +118,6 @@ component KeyCard inherits Rectangle {
         triggered => { root.up = true; }
     }
     property <float> enter: root.up ? 1.0 : 0.0;
-    animate enter { duration: root.rise ? Theme.d-rise : 0ms; easing: Ease.out; delay: root.rise ? Theme.d-key-lead + Theme.d-key-step * root.stagger : 0ms; }
     property <float> leave: root.leaving ? 1.0 : 0.0;
     animate leave { duration: Theme.d-overlay; easing: Ease.css; }
     property <float> more-opacity: root.hovered ? 1.0 : 0.0;
@@ -250,7 +249,6 @@ component KeyDropZone inherits Rectangle {
         triggered => { root.up = true; }
     }
     property <float> enter: root.up ? 1.0 : 0.0;
-    animate enter { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-key-drop; }
     property <length> icon-y: root.over ? -3px : 0px;
     animate icon-y { duration: Theme.d-drawer; easing: Ease.out; }
     property <float> icon-scale: root.over ? 1.06 : 1.0;
@@ -546,7 +544,6 @@ export component KeychainPage inherits Rectangle {
                             triggered => { header.up = true; }
                         }
                         property <float> enter: header.up ? 1.0 : 0.0;
-                        animate enter { duration: Theme.d-rise; easing: Ease.out; }
                         PageHeader {
                             y: (1 - header.enter) * 8px;
                             width: parent.width;

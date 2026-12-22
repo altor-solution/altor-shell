@@ -363,8 +363,10 @@ export global Theme {
     out property <duration> d-row-in: reduced-motion ? 0ms : 300ms * motion-scale;
     // Sidebar width with the card's margin, the segmented-control thumb.
     out property <duration> d-sidebar: reduced-motion ? 0ms : 320ms * motion-scale;
-    // A page coming in, a toast coming in, the transfer queue.
+    // A toast coming in, the transfer queue.
     out property <duration> d-page: reduced-motion ? 0ms : 340ms * motion-scale;
+    // A page switched to in the content area: a short fade, no movement.
+    out property <duration> d-page-fade: reduced-motion ? 0ms : 120ms * motion-scale;
     out property <duration> d-conn: reduced-motion ? 0ms : 350ms * motion-scale;
     out property <duration> d-settings-slide: reduced-motion ? 0ms : 360ms * motion-scale;
     out property <duration> d-row-in-term: reduced-motion ? 0ms : 360ms * motion-scale;
@@ -377,21 +379,7 @@ export global Theme {
     out property <duration> d-glow: reduced-motion ? 0ms : 600ms * motion-scale;
     out property <duration> d-flash: reduced-motion ? 0ms : 1400ms * motion-scale;
     // Entry delays: a step per item of a list, and where each list starts.
-    out property <duration> d-rise-step: reduced-motion ? 0ms : 40ms * motion-scale;
-    out property <duration> d-host-step: reduced-motion ? 0ms : 28ms * motion-scale;
-    out property <duration> d-host-lead: reduced-motion ? 0ms : 60ms * motion-scale;
-    out property <duration> d-host-heading-lead: reduced-motion ? 0ms : 50ms * motion-scale;
     out property <duration> d-host-search: reduced-motion ? 0ms : 40ms * motion-scale;
-    out property <duration> d-key-step: reduced-motion ? 0ms : 40ms * motion-scale;
-    out property <duration> d-key-lead: reduced-motion ? 0ms : 50ms * motion-scale;
-    out property <duration> d-key-drop: reduced-motion ? 0ms : 180ms * motion-scale;
-    out property <duration> d-fwd-step: reduced-motion ? 0ms : 35ms * motion-scale;
-    out property <duration> d-fwd-lead: reduced-motion ? 0ms : 80ms * motion-scale;
-    out property <duration> d-fwd-table: reduced-motion ? 0ms : 60ms * motion-scale;
-    out property <duration> d-known-step: reduced-motion ? 0ms : 30ms * motion-scale;
-    out property <duration> d-known-lead: reduced-motion ? 0ms : 100ms * motion-scale;
-    out property <duration> d-known-search: reduced-motion ? 0ms : 40ms * motion-scale;
-    out property <duration> d-known-table: reduced-motion ? 0ms : 80ms * motion-scale;
     out property <duration> d-file-step: reduced-motion ? 0ms : 18ms * motion-scale;
     // The lock screen's aside: 40 per line up to the list, then 50 per list item, the foot at 280.
     out property <duration> d-sw-step: reduced-motion ? 0ms : 40ms * motion-scale;

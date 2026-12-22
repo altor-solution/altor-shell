@@ -171,7 +171,6 @@ component RuleListItem inherits Rectangle {
         triggered => { root.up = true; }
     }
     property <float> enter: root.up ? 1.0 : 0.0;
-    animate enter { duration: root.rise ? Theme.d-rise : 0ms; easing: Ease.out; delay: root.rise ? Theme.d-fwd-lead + Theme.d-fwd-step * root.stagger : 0ms; }
     property <float> leave: root.leaving ? 1.0 : 0.0;
     animate leave { duration: Theme.d-row-out; easing: Ease.out; }
     property <bool> hovered: ta.has-hover;
@@ -571,9 +570,7 @@ export component ForwardsPage inherits Rectangle {
     }
     // The header and then the table rise in.
     property <float> head-in: root.up ? 1.0 : 0.0;
-    animate head-in { duration: Theme.d-rise; easing: Ease.out; }
     property <float> table-in: root.up ? 1.0 : 0.0;
-    animate table-in { duration: Theme.d-rise; easing: Ease.out; delay: Theme.d-fwd-table; }
     // The page beside the drawer, which pushes it rather than covering it.
     page := Rectangle {
         x: 0px;

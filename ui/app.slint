@@ -100,8 +100,8 @@ export component App inherits Window {
     }
     // The Settings page fills the content area (the footer gear opens it, any tab or the Vault pill leaves it).
     in-out property <bool> settings-shown;
-    // The view the content area shows: Settings, a vault page, or the terminals. A switch fades the new view in from
-    // 8px below: the entry drops to 0 at once and eases back to 1 a frame later.
+    // The view the content area shows: Settings, a vault page, or the terminals. A switch fades the new view in, in
+    // place: the entry drops to 0 at once and fades back to 1 a frame later.
     property <int> view: root.settings-shown ? -2 : root.vault-shown ? (Nav.page == Page.hosts ? 0 : Nav.page == Page.keychain ? 1 : Nav.page == Page.forwards ? 2 : 3) : -1;
     property <bool> view-entering;
     changed view => { root.view-entering = true; }
@@ -111,7 +111,7 @@ export component App inherits Window {
         triggered => { root.view-entering = false; }
     }
     property <float> page-enter: root.view-entering ? 0.0 : 1.0;
-    animate page-enter { duration: root.view-entering ? 0ms : Theme.d-page; easing: Ease.out; }
+    animate page-enter { duration: root.view-entering ? 0ms : Theme.d-page-fade; easing: Ease.css; }
     property <float> view-p: Theme.reduced-motion ? 1.0 : root.page-enter;
     // A tab switching between its terminal and its files: the view going out fades and sinks 4px while the other
     // fades in and rises into place (0 terminal, 1 files).
@@ -300,9 +300,8 @@ export component App inherits Window {
                                 // with terminal ground beside it.
                                 clip: true;
                                 background: term.visible ? Theme.code-bg.with-alpha(1 - root.view-fade) : transparent;
-                                // The view: fades in from a little below when it is switched.
+                                // The view: fades in when it is switched.
                                 Rectangle {
-                                    y: (1 - root.view-p) * 8px;
                                     width: parent.width;
                                     height: parent.height;
                                     opacity: root.view-p;
