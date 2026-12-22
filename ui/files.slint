@@ -385,6 +385,7 @@ component FilterField inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
         input := TextInput {
             x: 27px;
             width: parent.width - 35px;
@@ -649,6 +650,8 @@ component FilesPane inherits Rectangle {
     callback drag-end();
     // The pane was used: it holds the keys from now on.
     callback focus-in();
+    // Its filter is typed in: the pane is the active one, but the filter holds the keys.
+    callback filter-focused();
     callback navigate(int);
     callback go-to(string);
     callback crumb-menu(int, length, length);
@@ -755,7 +758,7 @@ component FilesPane inherits Rectangle {
                 filter-field := FilterField {
                     y: (parent.height - self.height) / 2;
                     edited(text) => { root.filter-edited(text); }
-                    focused => { root.focus-in(); }
+                    focused => { root.filter-focused(); }
                 }
             }
         }
@@ -1161,6 +1164,7 @@ export component FilesView inherits Rectangle {
                     gen: FilesBridge.local-gen;
                     flash-name: FilesBridge.local-flash;
                     focus-in => { FilesBridge.active-side = 0; fs.focus(); }
+                    filter-focused => { FilesBridge.active-side = 0; }
                     drag-start => { FilesBridge.drag-begin(0); }
                     drag-move(x, y) => { root.drag-moved(0, x, y); }
                     drag-end => { root.drag-finished(0); }
@@ -1197,6 +1201,7 @@ export component FilesView inherits Rectangle {
                     gen: FilesBridge.server-gen;
                     flash-name: FilesBridge.server-flash;
                     focus-in => { FilesBridge.active-side = 1; fs.focus(); }
+                    filter-focused => { FilesBridge.active-side = 1; }
                     drag-start => { FilesBridge.drag-begin(1); }
                     drag-move(x, y) => { root.drag-moved(1, x, y); }
                     drag-end => { root.drag-finished(1); }
