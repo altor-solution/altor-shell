@@ -134,15 +134,11 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 
-# Key derivation and RSA key handling are unusably slow unoptimised; keep them fast in debug builds.
-[profile.dev.package.argon2]
-opt-level = 3
+# Debug builds are optimised too. Unoptimised, key derivation and RSA are unusably slow, and a full terminal repaint
+# (switching tabs) takes ~0.6 s instead of ~20 ms. The workspace's own crates get the light level, which keeps them
+# debuggable; dependencies get the full one, as they compile once.
+[profile.dev]
+opt-level = 1
 
-[profile.dev.package.blake2]
-opt-level = 3
-
-[profile.dev.package.rsa]
-opt-level = 3
-
-[profile.dev.package.crypto-bigint]
+[profile.dev.package."*"]
 opt-level = 3
