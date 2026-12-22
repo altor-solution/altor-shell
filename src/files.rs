@@ -25,6 +25,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::app_ctx::AppCtx;
 use crate::files_address::{FolderRow, LOADING, NEW_FOLDER, NO_FOLDERS, cant_find, folder_rows, foot_text, unique_folder_name};
+use crate::files_editor;
 use crate::overlay::{self, Anchor, Item};
 use crate::tabs::{Status, TabId, TabView, Tabs};
 use crate::{App, DropGeo, FileRow, FilesBridge, Icons, Ov, TermLink, XferRow};
@@ -42,6 +43,9 @@ const ROW_NAMING: i32 = 3;
 
 /// The modal id of the Files dialogs in `ui/files.slint`.
 const MODAL: &str = "files";
+
+/// `FilesBridge.dlg-kind` of the dialog that picks a program for a server file.
+const EDIT_WITH: &str = "edit-with";
 
 /// What a server folder being made is called in its notices.
 const MKDIR: &str = "Create folder";
@@ -549,6 +553,14 @@ pub struct Plan {
     pub items: Vec<(String, u64, u64)>,
 }
 
+/// A file of this device to open, with `program` or the system's choice.
+pub struct OpenFile {
+    path: PathBuf,
+    program: Option<PathBuf>,
+    /// The server file it is the local copy of.
+    origin: Option<(ConnKey, String)>,
+}
+
 /// Every tab's Files state.
 pub struct Hub {
     tabs: HashMap<TabId, FilesTab>,
@@ -560,8 +572,8 @@ pub struct Hub {
     pub xfers: Xfers,
     /// Server files the user opened, by path, for the edit sessions.
     edit_requests: Vec<String>,
-    /// Local copies ready to be opened with the program the system picks.
-    opens: Vec<PathBuf>,
+    /// Files of this device ready to be opened.
+    opens: Vec<OpenFile>,
     edit_asks: VecDeque<EditAsk>,
     /// Edits found at start-up that never reached the server.
     unsynced: Vec<PathBuf>,
@@ -728,8 +740,8 @@ impl Hub {
         std::mem::take(&mut self.edit_requests)
     }
 
-    /// The local copies the system should open.
-    pub fn take_opens(&mut self) -> Vec<PathBuf> {
+    /// The files of this device to open now.
+    pub fn take_opens(&mut self) -> Vec<OpenFile> {
         std::mem::take(&mut self.opens)
     }
 
@@ -757,11 +769,13 @@ impl Hub {
         let EditUpdate { session, key, remote_path, state } = update;
         let name = display_name(remote_name(&remote_path));
         match state {
-            EditState::Ready { local_path } => self.opens.push(local_path),
+            EditState::Ready { local_path, program } => {
+                self.opens.push(OpenFile { path: local_path, program, origin: Some((key, remote_path)) });
+            }
             EditState::Synced => self.notices.push(Notice::new(format!("Saved {name} to the server"), false)),
             EditState::Conflict => self.edit_asks.push_back(EditAsk { session, name }),
             EditState::Failed(error) if error.kind == FsErrorKind::UnsafeName => self.notices.push(Notice {
-                text: format!("{name} could run a program, so it is not opened from here. Download it instead"),
+                text: format!("{name} could run a program, so it only opens in an editor you pick with Edit with…, or once downloaded"),
                 error: false,
                 action: Some(NoticeAction::Download { key, remote_path }),
             }),
@@ -2051,6 +2065,7 @@ fn spawn_local(tx: Sender<LocalMsg>, request: LocalRequest) {
 enum Dialog {
     Rename { tab: TabId, from: String },
     Perms { tab: TabId, entries: Vec<FsEntry> },
+    EditWith { tab: TabId, remote_path: String },
 }
 
 /// The question the open dialog asks.
@@ -2459,9 +2474,9 @@ pub fn frame(ui: &App, tabs: &Tabs, events: Vec<SftpEvent>) -> Vec<Cmd> {
         for notice in g.hub.take_notices() {
             show_notice(&g.ctx, notice);
         }
-        for path in g.hub.take_opens() {
-            if let Err(e) = crate::open_with_default_app(&path) {
-                overlay::toast_error(&format!("Could not open the file: {e}"));
+        for file in g.hub.take_opens() {
+            if let Err(e) = files_editor::launch(file.program.as_deref(), &file.path) {
+                open_failed(&g.ctx, file, &format!("Could not open the file: {e}"));
             }
         }
         cmds.extend(ask_next(ui, g));
@@ -2520,14 +2535,51 @@ fn act(ctx: &Rc<AppCtx>, f: impl FnOnce(&mut Hub, TabId, &Conn) -> Vec<Cmd>) {
     let cmds = with_glue(|g| f(&mut g.hub, tab, &conn)).unwrap_or_default();
     send_cmds(ctx, cmds);
     for path in with_glue(|g| g.hub.take_edit_requests()).unwrap_or_default() {
-        edit_open(ctx, tab, path);
+        edit_default(ctx, tab, path);
     }
 }
 
-/// Starts an edit session for a server file of the tab's connection.
-fn edit_open(ctx: &Rc<AppCtx>, tab: TabId, remote_path: String) {
+/// Edits a server file with this device's default editor. One that is gone is said in the dialog that picks another.
+fn edit_default(ctx: &Rc<AppCtx>, tab: TabId, remote_path: String) {
+    let Some(program) = files_editor::saved() else { return edit_open(ctx, tab, remote_path, None) };
+    match files_editor::check(&program.to_string_lossy()) {
+        Ok(program) => edit_open(ctx, tab, remote_path, Some(program)),
+        Err(why) => open_edit_with(ctx, tab, remote_path, Some(program), &why),
+    }
+}
+
+/// The dialog that picks what a server file is edited with: `program`, or the system's choice, is marked.
+fn open_edit_with(ctx: &Rc<AppCtx>, tab: TabId, remote_path: String, program: Option<PathBuf>, error: &str) {
+    let Some(ui) = ctx.app.upgrade() else { return };
+    let bridge = ui.global::<FilesBridge>();
+    bridge.set_ew_external(program.is_some());
+    bridge.set_ew_always(false);
+    open_dialog(ctx, Dialog::EditWith { tab, remote_path });
+    bridge.set_dlg_name(program.map_or_else(files_editor::suggested, |p| p.to_string_lossy().into_owned()).into());
+    bridge.set_dlg_error(error.into());
+}
+
+/// A file did not open. When a program picked for a server file is to blame, the dialog comes back to pick another,
+/// unless its Files view is gone from the screen or another dialog is open.
+fn open_failed(ctx: &Weak<AppCtx>, file: OpenFile, why: &str) {
+    let (OpenFile { program: Some(program), origin: Some((key, remote_path)), .. }, Some(ctx)) = (file, ctx.upgrade()) else {
+        return overlay::toast_error(why);
+    };
+    let why = why.to_owned();
+    // The frame that calls this holds the panes' state, which the dialog needs.
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        let tab = files_tab(&ctx).filter(|&tab| with_glue(|g| g.hub.server_key(tab)).flatten().as_ref() == Some(&key));
+        match tab {
+            Some(tab) if os_drop_ready(&ctx) => open_edit_with(&ctx, tab, remote_path, Some(program), &why),
+            _ => overlay::toast_error(&why),
+        }
+    });
+}
+
+/// Starts an edit session for a server file of the tab's connection, to be opened with `program` or the system's choice.
+fn edit_open(ctx: &Rc<AppCtx>, tab: TabId, remote_path: String, program: Option<PathBuf>) {
     let outcome = match (ctx.tabs.try_borrow(), ctx.ssh.try_borrow_mut()) {
-        (Ok(tabs), Ok(mut ssh)) => ssh.edit_open(&tabs, tab, remote_path),
+        (Ok(tabs), Ok(mut ssh)) => ssh.edit_open(&tabs, tab, remote_path, program),
         _ => Err("Busy, try again.".to_owned()),
     };
     if let Err(why) = outcome {
@@ -2661,11 +2713,11 @@ fn open_up(hub: &mut Hub, tab: TabId, side: Side) -> Vec<Cmd> {
 
 fn open_entry(hub: &mut Hub, tab: TabId, side: Side, entry: &FsEntry) -> Vec<Cmd> {
     if !entry.is_dir_like() {
-        // A server file opens in the program the system picks, through an edit session that sends saves back.
+        // A server file opens in this device's default editor, through an edit session that sends saves back.
         match (side, hub.server_dir(tab), hub.local_loc(tab)) {
             (Side::Server, Some(dir), _) => hub.edit_requests.push(remote_join(&dir, &entry.name)),
             // A file of this device opens where the user keeps it, in the program the system picks.
-            (Side::Local, _, Some(LocalLoc::Dir(dir))) => hub.opens.push(dir.join(&entry.name)),
+            (Side::Local, _, Some(LocalLoc::Dir(dir))) => hub.opens.push(OpenFile { path: dir.join(&entry.name), program: None, origin: None }),
             _ => {}
         }
         return Vec::new();
@@ -2699,6 +2751,9 @@ fn open_dialog(ctx: &Rc<AppCtx>, dialog: Dialog) {
     let (kind, title, label, name, confirm) = match &dialog {
         Dialog::Rename { from, .. } => ("rename", "Rename".to_owned(), "New name", from.clone(), "Rename"),
         Dialog::Perms { entries, .. } => ("perms", format!("Permissions of {}", items_label(entries)), "", String::new(), "Apply"),
+        Dialog::EditWith { remote_path, .. } => {
+            (EDIT_WITH, format!("Edit {} with", display_name(remote_name(remote_path))), "", String::new(), "Open")
+        }
     };
     if let Dialog::Perms { entries, .. } = &dialog {
         let mode = entries.first().map_or(0, |e| e.mode);
@@ -2724,6 +2779,16 @@ fn submit_dialog(ctx: &Rc<AppCtx>, name: &str) {
         Dialog::Rename { tab, from } => with_glue(|g| g.hub.rename_server(*tab, from, name)).unwrap_or_else(|| Ok(Vec::new())),
         Dialog::Perms { tab, entries } => {
             Ok(with_glue(|g| g.hub.chmod_server(*tab, entries, perm_mode(&g.perm_bits))).unwrap_or_default())
+        }
+        Dialog::EditWith { tab, remote_path } => {
+            let program = if bridge.get_ew_external() { files_editor::check(name).map(Some) } else { Ok(None) };
+            program.and_then(|program| {
+                if bridge.get_ew_always() {
+                    files_editor::save(program.as_deref()).map_err(|e| format!("Could not keep the choice: {e}"))?;
+                }
+                edit_open(ctx, *tab, remote_path.clone(), program);
+                Ok(Vec::new())
+            })
         }
     };
     match outcome {
@@ -2994,6 +3059,12 @@ pub(crate) fn show_server_menu(ctx: &Rc<AppCtx>, ui: &App, tab: TabId, entries: 
     let icons = ui.global::<Icons>();
     let open = Item::new("open", "Open").icon(icons.get_file()).kbd("Enter");
     let open = if single { open } else { open.disabled("select one") };
+    let edit_with = Item::new("edit-with", "Edit with…").icon(icons.get_open());
+    let edit_with = match entries.as_slice() {
+        [one] if one.is_dir_like() => edit_with.disabled("not a file"),
+        [_] => edit_with,
+        _ => edit_with.disabled("select one"),
+    };
     let terminal = Item::new("terminal", "Open in terminal here").icon(icons.get_cmd());
     let terminal = if cd_command(&target).is_some() { terminal } else { terminal.disabled("name has control characters") };
     let rename = Item::new("rename", "Rename").icon(icons.get_edit()).kbd("F2");
@@ -3002,6 +3073,7 @@ pub(crate) fn show_server_menu(ctx: &Rc<AppCtx>, ui: &App, tab: TabId, entries: 
     let perms = if single { perms.kbd(&octal(entries[0].mode)) } else { perms };
     let items = vec![
         open,
+        edit_with,
         Item::new("download", "Download to this device").icon(icons.get_download()),
         terminal,
         Item::separator(),
@@ -3016,6 +3088,11 @@ pub(crate) fn show_server_menu(ctx: &Rc<AppCtx>, ui: &App, tab: TabId, entries: 
             if let [one] = entries.as_slice() {
                 let one = one.clone();
                 act(&ctx, move |hub, tab, _| open_entry(hub, tab, Side::Server, &one));
+            }
+        }
+        "edit-with" => {
+            if let [one] = entries.as_slice() {
+                open_edit_with(&ctx, tab, remote_join(&dir, &one.name), files_editor::saved(), "");
             }
         }
         "download" => transfer_selection(&ctx, Side::Server, -1),
@@ -3087,6 +3164,14 @@ pub(crate) fn crumb_menu_for_harness(ctx: &Rc<AppCtx>, side: i32, index: usize, 
 #[cfg(debug_assertions)]
 pub(crate) fn row_menu_for_harness(ctx: &Rc<AppCtx>, row: usize, x: f32, y: f32) {
     server_menu(ctx, &row.to_string(), x, y);
+}
+
+/// Screenshot harness only: the program picker for the server file `remote_path` of the shown Files tab.
+#[cfg(debug_assertions)]
+pub(crate) fn edit_with_for_harness(ctx: &Rc<AppCtx>, remote_path: &str) {
+    if let Some(tab) = files_tab(ctx) {
+        open_edit_with(ctx, tab, remote_path.to_owned(), Some(files_editor::suggested().into()), "");
+    }
 }
 
 /// True when the window may close now. With a transfer going or an edit the server has not got yet it asks first, and
@@ -3320,6 +3405,18 @@ pub fn install(ctx: &Rc<AppCtx>) {
     bridge.on_dlg_submit({
         let ctx = ctx.clone();
         move |name| submit_dialog(&ctx, &name)
+    });
+    bridge.on_ew_browse({
+        let weak = ui.as_weak();
+        move || {
+            // The native dialog runs its own loop: nothing is borrowed while it is open.
+            let (Some(program), Some(ui)) = (files_editor::browse(), weak.upgrade()) else { return };
+            let bridge = ui.global::<FilesBridge>();
+            if bridge.get_dlg_kind() == EDIT_WITH {
+                bridge.set_dlg_name(program.to_string_lossy().as_ref().into());
+                bridge.set_dlg_error("".into());
+            }
+        }
     });
     // The ghost under the pointer names what is being dragged: the selection of the pane the drag began in.
     bridge.on_drag_begin({

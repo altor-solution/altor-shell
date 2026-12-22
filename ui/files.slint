@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Ease } from "theme.slint";
 import { Icon, IconSlot, IconButton, Icons } from "primitives.slint";
-import { Btn, DialogFooter } from "controls.slint";
+import { Btn, DialogFooter, RadioCard, CheckRow } from "controls.slint";
 import { Ov } from "state.slint";
 import { DialogInput } from "ssh-dialogs.slint";
 
@@ -158,6 +158,11 @@ export global FilesBridge {
     in property <string> dlg-octal;
     callback dlg-toggle(int);
     callback dlg-submit(string);
+    // The "Edit with" dialog: another program than the system's choice (its path is `dlg-name`), and whether the pick
+    // becomes this device's default.
+    in-out property <bool> ew-external;
+    in-out property <bool> ew-always;
+    callback ew-browse();
 }
 
 component FileRowItem inherits Rectangle {
@@ -1278,14 +1283,14 @@ component PermBox inherits Rectangle {
     }
 }
 
-// Rename and permissions of the Files view; mounted while Ov.modal is "files". Deleting asks through the
+// Rename, permissions and the program picker of the Files view; mounted while Ov.modal is "files". Deleting asks through the
 // text confirm.
 export component FilesDialogs inherits FocusScope {
     preferred-height: body.preferred-height;
     min-height: body.min-height;
     // The permission checkboxes and the conflict questions take no keys; the dialog itself holds the focus so Enter and
     // Esc reach it and nothing reaches the view behind it. Esc on a conflict gives its answer that loses nothing.
-    init => { if FilesBridge.dlg-kind == "perms" || FilesBridge.dlg-kind == "conflict" || FilesBridge.dlg-kind == "edit-conflict" { self.focus(); } }
+    init => { if FilesBridge.dlg-kind == "perms" || FilesBridge.dlg-kind == "conflict" || FilesBridge.dlg-kind == "edit-conflict" || FilesBridge.dlg-kind == "edit-with" { self.focus(); } }
     capture-key-pressed(e) => {
         if e.text == Key.Escape {
             Ov.modal = "";
@@ -1293,6 +1298,14 @@ export component FilesDialogs inherits FocusScope {
         }
         if e.text == Key.Return && FilesBridge.dlg-kind == "perms" {
             FilesBridge.dlg-submit("");
+            return accept;
+        }
+        return reject;
+    }
+    // Enter where nothing in the dialog took it (a radio card or a button does).
+    key-pressed(e) => {
+        if e.text == Key.Return && FilesBridge.dlg-kind == "edit-with" {
+            FilesBridge.dlg-submit(FilesBridge.dlg-name);
             return accept;
         }
         return reject;
@@ -1325,6 +1338,34 @@ export component FilesDialogs inherits FocusScope {
                     init => { self.focus-input(); }
                 }
                 if FilesBridge.dlg-error != "": Text { text: FilesBridge.dlg-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+            }
+            if FilesBridge.dlg-kind == "edit-with": VerticalLayout {
+                spacing: 10px;
+                RadioCard {
+                    title: "Associated program";
+                    text: "What this device opens this kind of file with";
+                    checked: !FilesBridge.ew-external;
+                    picked => { FilesBridge.ew-external = false; }
+                }
+                RadioCard {
+                    title: "External program";
+                    text: "A program you choose";
+                    checked: FilesBridge.ew-external;
+                    picked => { FilesBridge.ew-external = true; }
+                }
+                if FilesBridge.ew-external: HorizontalLayout {
+                    spacing: 8px;
+                    DialogInput {
+                        horizontal-stretch: 1;
+                        placeholder: "Path of the program";
+                        invalid: FilesBridge.dlg-error != "";
+                        text <=> FilesBridge.dlg-name;
+                        accepted => { FilesBridge.dlg-submit(FilesBridge.dlg-name); }
+                    }
+                    Btn { width: 96px; label: "Browse…"; clicked => { FilesBridge.ew-browse(); } }
+                }
+                if FilesBridge.dlg-error != "": Text { text: FilesBridge.dlg-error; color: Theme.danger; font-size: 12px; wrap: word-wrap; }
+                CheckRow { text: "Always use this for server files on this device"; checked <=> FilesBridge.ew-always; }
             }
             if FilesBridge.dlg-kind == "perms": VerticalLayout {
                 spacing: 6px;

@@ -24,7 +24,9 @@
 //! - files: ovh-relay's Files view with made-up listings (`C:\Users\tu\app` and `/srv/app`, none selected, build.tar.gz
 //!   uploading at 62%), files-menu (the same with a server row's context menu open), files-crumbs (the folders menu of
 //!   the server's "srv" crumb), files-edit (the server's address bar being typed in), files-filter (the server pane
-//!   filtered by "sh"), files-new-folder (the server pane's "New folder" row), files-queue (the transfers list open);
+//!   filtered by "sh"), files-new-folder (the server pane's "New folder" row), files-queue (the transfers list open), files-edit-with
+//!   (the program picker over it), files-filter-typed ("sh" typed into the server's filter through the window; ends the
+//!   process with exit code 3 when it does not filter);
 //!   motion: motion-queue (the transfers list opens and closes), motion-file-rows (the server pane opens logs),
 //!   motion-view-swap (ovh-relay's terminal turns to its files and back);
 //! - settings and backup: settings-terminal, settings-sync, settings-security, settings-about, settings-backup (each
@@ -1260,6 +1262,29 @@ fn files_page(ui: &App, ctx: &Rc<AppCtx>, ovh: TabId) {
     ui.global::<FilesBridge>().set_active_side(0);
 }
 
+/// Clicks the server pane's filter and types "sh", then checks that the text stayed there and narrowed the rows.
+fn type_filter(ui: &App) {
+    let geo = ui.global::<FilesBridge>().get_srv_geo();
+    click_at(ui, geo.x + geo.w - 85.0, geo.y + 23.0);
+    // Each step after the focus changes of the one before have run.
+    let step = Duration::from_millis(200);
+    for (n, key) in ["s", "h"].into_iter().enumerate() {
+        later(ui, step * (n as u32 + 1), move |ui| {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        });
+    }
+    later(ui, step * 5, |ui| {
+        let bridge = ui.global::<FilesBridge>();
+        let rows: Vec<String> = bridge.get_server_rows().iter().map(|r| r.name.to_string()).collect();
+        if bridge.get_server_filter() != "sh" || rows.is_empty() || rows.iter().any(|name| !name.contains("sh")) {
+            eprintln!("typed into the filter: {:?}, rows: {rows:?}", bridge.get_server_filter());
+            std::process::exit(3);
+        }
+        eprintln!("the filter took the keys, rows: {rows:?}");
+    });
+}
+
 /// The server pane of the Files view filtered by "sh".
 fn files_filtered(ctx: &Rc<AppCtx>, ovh: TabId) {
     files_page_at(ctx, ovh, "/srv/app", srv_app(), "sh");
@@ -1504,7 +1529,8 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
             let ctx = ctx.clone();
             later(ui, Duration::from_millis(300), move |_| files_menu(&ctx));
         }
-        "files-crumbs" | "files-edit" | "files-filter" | "files-new-folder" | "files-queue" => {
+        "files-crumbs" | "files-edit" | "files-filter" | "files-new-folder" | "files-queue" | "files-filter-typed"
+        | "files-edit-with" => {
             let Some([ovh, ..]) = terms else { return };
             files_page(ui, ctx, ovh);
             let f = ui.global::<FilesBridge>();
@@ -1525,6 +1551,11 @@ fn show(ui: &App, ctx: &Rc<AppCtx>, scale: f32) {
                 "files-edit" => later(ui, settle(scale), |ui| ui.global::<FilesBridge>().set_server_editing(true)),
                 "files-filter" => files_filtered(ctx, ovh),
                 "files-new-folder" => f.set_server_new_folder(true),
+                "files-filter-typed" => later(ui, settle(scale), type_filter),
+                "files-edit-with" => {
+                    let ctx = ctx.clone();
+                    later(ui, Duration::from_millis(300), move |_| crate::files::edit_with_for_harness(&ctx, "/srv/app/deploy.sh"));
+                }
                 _ => f.set_xfer_open(true),
             }
         }

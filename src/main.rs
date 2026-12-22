@@ -9,6 +9,7 @@ mod backup_ui;
 mod device_secrets;
 mod files;
 mod files_address;
+mod files_editor;
 mod forwards;
 mod hosts;
 mod hosts_list;

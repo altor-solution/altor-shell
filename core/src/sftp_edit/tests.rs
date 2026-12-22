@@ -49,10 +49,14 @@ impl Bench {
     }
 
     fn open(&self, remote_path: &str) {
+        self.open_with(remote_path, None);
+    }
+
+    fn open_with(&self, remote_path: &str, program: Option<&str>) {
         let key = self.rig.key.clone();
         let target = Target { host: "h".into(), port: 22, user: "u".into() };
         let (auth, known_key_algs, remote_path) = (Auth::Password(None), Vec::new(), remote_path.to_owned());
-        self.edits.command(EditCmd::Open { key, target, auth, known_key_algs, remote_path });
+        self.edits.command(EditCmd::Open { key, target, auth, known_key_algs, remote_path, program: program.map(PathBuf::from) });
     }
 
     async fn next(&mut self) -> SftpEvent {
@@ -92,7 +96,7 @@ impl Bench {
     async fn opened(&mut self, remote_path: &str) -> (SessionId, PathBuf) {
         self.open(remote_path);
         let update = self.until(|u| matches!(u.state, EditState::Ready { .. })).await;
-        let EditState::Ready { local_path } = update.state else { unreachable!() };
+        let EditState::Ready { local_path, .. } = update.state else { unreachable!() };
         (update.session, local_path)
     }
 
@@ -272,6 +276,39 @@ async fn edit_executables_are_never_opened_from_the_server() {
     b.opened("/ok.txt").await;
     assert!(b.moves.iter().all(|u| u.name == "ok.txt"), "nothing else was fetched: {:?}", b.moves);
     assert!(!b.cache_entry("/setup.exe").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_a_script_opens_in_a_picked_program_and_never_in_the_systems() {
+    let mut b = Bench::new();
+    b.rig.put_remote("page.js", b"alert(1)");
+    b.open_with("/page.js", Some("editor"));
+    let ready = b.until(|u| matches!(u.state, EditState::Ready { .. })).await;
+    let EditState::Ready { local_path, program } = ready.state else { unreachable!() };
+    assert_eq!(program, Some(PathBuf::from("editor")));
+
+    // Open in the editor already, and asked for again without one: the system would run it.
+    b.open("/page.js");
+    let again = b.until(|u| u.remote_path == "/page.js").await;
+    assert!(matches!(&again.state, EditState::Failed(e) if e.kind == FsErrorKind::UnsafeName), "{:?}", again.state);
+
+    // The refusal did not end the edit: a save still reaches the server.
+    save(&local_path, b"alert(2)");
+    b.state(EditState::Synced).await;
+    assert_eq!(std::fs::read(b.rig.remote_path("page.js")).unwrap(), b"alert(2)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_opens_with_the_program_asked_for_last() {
+    let mut b = Bench::new();
+    b.rig.put_remote("notes.txt", b"v1");
+    b.open_with("/notes.txt", Some("first"));
+    b.open_with("/notes.txt", Some("second"));
+    let local_path = b.cache_entry("/notes.txt").join(FILE_DIR).join("notes.txt");
+    b.state(EditState::Ready { local_path: local_path.clone(), program: Some("second".into()) }).await;
+
+    b.open("/notes.txt");
+    b.state(EditState::Ready { local_path, program: None }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

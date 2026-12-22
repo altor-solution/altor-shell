@@ -218,10 +218,10 @@ impl SshSession {
     }
 
     /// Downloads `remote_path` of SSH tab `tab`'s server and watches the local copy for saves.
-    pub fn edit_open(&mut self, tabs: &Tabs, tab: TabId, remote_path: String) -> Result<(), String> {
+    pub fn edit_open(&mut self, tabs: &Tabs, tab: TabId, remote_path: String, program: Option<PathBuf>) -> Result<(), String> {
         let (key, target, auth) = self.connect_args(tabs, tab)?;
         let known_key_algs = self.known_key_algs(&target.host, target.port);
-        self.send(Cmd::Edit(EditCmd::Open { key, target, auth, known_key_algs, remote_path }))
+        self.send(Cmd::Edit(EditCmd::Open { key, target, auth, known_key_algs, remote_path, program }))
     }
 
     /// Starts the SSH runtime unless it already runs; a sender for its commands. Port forwards started without any

@@ -26,7 +26,8 @@ use crate::ssh::{Auth, ConnKey, Target};
 
 pub type SessionId = u64;
 
-/// Extensions that run code when opened. Whatever a server names a file, it is never launched from here.
+/// Extensions that run code when opened. Whatever a server names a file, the system is never asked to open one of these;
+/// a program the user picked may read it.
 const EXECUTABLE: &[&str] = &[
     "exe", "com", "scr", "pif", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp",
     "lnk", "url", "reg", "cpl", "jar", "appref-ms", "application", "inf", "scf",
@@ -49,8 +50,16 @@ pub enum EditChoice {
 /// Requests to the edit sessions.
 pub enum EditCmd {
     /// Downloads `remote_path` and starts watching it; `target`, `auth` and `known_key_algs` are as for
-    /// `Cmd::Connect`. Opening a file that is already open answers `Ready` again with the same local path.
-    Open { key: ConnKey, target: Target, auth: Auth, known_key_algs: Vec<Algorithm>, remote_path: String },
+    /// `Cmd::Connect`. `program` is what the user picked to open it with, `None` for the system's choice; it comes back in
+    /// `Ready`. Opening a file that is already open answers `Ready` again with the same local path.
+    Open {
+        key: ConnKey,
+        target: Target,
+        auth: Auth,
+        known_key_algs: Vec<Algorithm>,
+        remote_path: String,
+        program: Option<PathBuf>,
+    },
     /// Answers a `Conflict`.
     Resolve { session: SessionId, choice: EditChoice },
     /// Stops watching. The local copy stays until it is synced and old enough to be cleaned up.
@@ -60,8 +69,8 @@ pub enum EditCmd {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditState {
     Downloading,
-    /// The local copy is in place: the app opens it.
-    Ready { local_path: PathBuf },
+    /// The local copy is in place: the app opens it, with `program` or the system's choice.
+    Ready { local_path: PathBuf, program: Option<PathBuf> },
     Uploading,
     Synced,
     /// The server copy changed since it was downloaded; nothing is uploaded until `Resolve`.
@@ -190,6 +199,8 @@ struct Session {
     remote_path: String,
     dir: PathBuf,
     path: PathBuf,
+    /// What the last request asked to open the file with.
+    program: Option<PathBuf>,
     /// The server copy as of the last sync; `None` until the first download lands.
     baseline: Option<Sig>,
     /// The local file as of the last sync.
@@ -213,8 +224,8 @@ struct Manager {
 impl Manager {
     fn command(&mut self, cmd: EditCmd) {
         match cmd {
-            EditCmd::Open { key, target, auth, known_key_algs, remote_path } => {
-                self.open(key, Connect { target, auth, known_key_algs }, remote_path);
+            EditCmd::Open { key, target, auth, known_key_algs, remote_path, program } => {
+                self.open(key, Connect { target, auth, known_key_algs }, remote_path, program);
             }
             EditCmd::Resolve { session, choice } => self.resolve(session, choice),
             EditCmd::Close { session } => {
@@ -236,18 +247,27 @@ impl Manager {
         }
     }
 
-    fn open(&mut self, key: ConnKey, connect: Connect, remote_path: String) {
-        let found = self.sessions.iter().find(|(_, s)| s.key == key && s.remote_path == remote_path);
-        if let Some((&id, s)) = found {
+    fn say_ready(&self, id: SessionId) {
+        if let Some(s) = self.sessions.get(&id) {
+            self.say(id, EditState::Ready { local_path: s.path.clone(), program: s.program.clone() });
+        }
+    }
+
+    fn open(&mut self, key: ConnKey, connect: Connect, remote_path: String, program: Option<PathBuf>) {
+        let name = remote_name(&remote_path).to_owned();
+        // Asked on every request: a script open in an editor must not run when it is opened again without one.
+        let runs = program.is_none() && refused(&name);
+        let found = self.sessions.iter_mut().find(|(_, s)| s.key == key && s.remote_path == remote_path);
+        if let (false, Some((&id, s))) = (runs, found) {
+            s.program = program;
             if !matches!(s.phase, Phase::Downloading(_)) {
-                self.say(id, EditState::Ready { local_path: s.path.clone() });
+                self.say_ready(id);
             }
             return;
         }
-        let name = remote_name(&remote_path).to_owned();
         let dir = self.root.join(digest(&key_text(&key))).join(digest(&remote_path));
         let path = match local_child(&dir.join(FILE_DIR), &name) {
-            Ok(path) if !refused(&name) => path,
+            Ok(path) if !runs => path,
             _ => {
                 let error = FsError::new(FsErrorKind::UnsafeName, format!("{name:?} is not opened from a server: download it instead"));
                 return self.announce(0, &key, &remote_path, EditState::Failed(error));
@@ -267,7 +287,8 @@ impl Manager {
             connect,
             remote_path: remote_path.clone(),
             dir,
-            path: path.clone(),
+            path,
+            program,
             baseline: kept.map(|(_, marker)| marker.remote),
             synced: kept.map(|(_, marker)| marker.local),
             gave_up: None,
@@ -276,7 +297,7 @@ impl Manager {
         self.sftp.mark_busy(&key, &remote_path);
         if kept.is_some() {
             self.sessions.insert(id, session);
-            return self.say(id, EditState::Ready { local_path: path });
+            return self.say_ready(id);
         }
         session.phase = Phase::Downloading(After::Ready);
         self.sessions.insert(id, session);
@@ -341,12 +362,11 @@ impl Manager {
                 s.phase = Phase::Idle;
                 s.baseline = Some(remote);
                 s.synced = Some(local);
-                let (dir, path) = (s.dir.clone(), s.path.clone());
-                write_marker(&dir, Marker { local, remote });
-                self.say(id, match after {
-                    After::Ready => EditState::Ready { local_path: path },
-                    After::Synced => EditState::Synced,
-                });
+                write_marker(&s.dir, Marker { local, remote });
+                match after {
+                    After::Ready => self.say_ready(id),
+                    After::Synced => self.say(id, EditState::Synced),
+                }
             }
             (Phase::Downloading(_), EditOutcome::Failed(error)) => self.fail(id, error),
             (Phase::Uploading { copy, .. }, EditOutcome::Uploaded { local, remote }) => {
